@@ -379,6 +379,11 @@
     <property name="title">
      <string>View</string>
     </property>
+    <widget class="QMenu" name="menuInterface">
+     <property name="title">
+      <string>Interface</string>
+     </property>
+    </widget>
     <widget class="QMenu" name="menuTheme">
      <property name="title">
       <string>Theme</string>
@@ -388,6 +393,7 @@
      <addaction name="actionThemeDark"/>
      <addaction name="actionThemeClassic"/>
     </widget>
+    <addaction name="menuInterface"/>
     <addaction name="menuTheme"/>
     <addaction name="actionCompactMode"/>
     <addaction name="actionAlwaysOnTop"/>

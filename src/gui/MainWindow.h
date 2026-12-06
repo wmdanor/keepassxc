@@ -172,6 +172,7 @@ private:
     void dropEvent(QDropEvent* event) override;
 
     void initViewMenu();
+    void syncViewAppearanceMenus();
     void initActionCollection();
 
     const QScopedPointer<Ui::MainWindow> m_ui;
@@ -183,6 +184,8 @@ private:
     QPointer<QActionGroup> m_lastDatabasesActions;
     QPointer<QActionGroup> m_copyAdditionalAttributeActions;
     QPointer<QActionGroup> m_setTagsMenuActions;
+    QPointer<QActionGroup> m_interfaceActions;
+    QPointer<QActionGroup> m_themeActions;
     QPointer<InactivityTimer> m_inactivityTimer;
     int m_countDefaultAttributes;
     QPointer<QSystemTrayIcon> m_trayIcon;
@@ -194,6 +197,7 @@ private:
 
     Q_DISABLE_COPY(MainWindow)
 
+    QString m_startupTheme;
     bool m_windowInformationRestored = false;
     bool m_appExitCalled = false;
     bool m_appExiting = false;

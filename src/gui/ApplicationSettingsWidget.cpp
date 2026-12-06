@@ -30,6 +30,8 @@
 
 #include "autotype/AutoType.h"
 #include "core/Translator.h"
+#include "gui/Application.h"
+#include "gui/GuiFrontend.h"
 #include "gui/GuiTools.h"
 #include "gui/Icons.h"
 #include "gui/MainWindow.h"
@@ -152,6 +154,8 @@ ApplicationSettingsWidget::ApplicationSettingsWidget(QWidget* parent)
         // Custom logic
         {Config::GUI_ToolButtonStyle, m_generalUi->toolButtonStyleComboBox},
         {Config::GUI_Language, m_generalUi->languageComboBox},
+        {Config::GUI_Interface, m_generalUi->interfaceComboBox},
+        {Config::GUI_ApplicationTheme, m_generalUi->themeComboBox},
         {Config::GUI_TrayIconAppearance, m_generalUi->trayIconAppearance},
         {Config::GUI_FontSizeOffset, m_generalUi->fontSizeComboBox},
         {Config::UseDirectWriteSaves, m_generalUi->alternativeSaveComboBox},
@@ -372,6 +376,43 @@ void ApplicationSettingsWidget::loadSettings()
             }
             break;
         }
+        case Config::GUI_Interface: {
+            auto* comboBox = qobject_cast<QComboBox*>(widget);
+            comboBox->clear();
+            const auto frontends = GuiFrontendRegistry::frontends();
+            for (const auto& frontend : frontends) {
+                comboBox->addItem(frontend.displayName, frontend.id);
+            }
+            const bool showSelector = GuiFrontendRegistry::hasMultipleFrontends();
+            m_generalUi->interfaceLabel->setVisible(showSelector);
+            comboBox->setVisible(showSelector);
+            m_generalUi->interfaceRestartLabel->setVisible(showSelector);
+
+            const auto stored = value.toString().trimmed().toLower();
+            const auto active = kpxcApp ? kpxcApp->activeGuiInterface() : stored;
+            const auto initial = GuiFrontendRegistry::isOverriddenByEnv() ? active : stored;
+            const int initialIndex = comboBox->findData(initial);
+            comboBox->setCurrentIndex(initialIndex >= 0 ? initialIndex : 0);
+            m_initialInterface = comboBox->currentData().toString();
+            if (GuiFrontendRegistry::isOverriddenByEnv() && !config()->isManaged(Config::GUI_Interface)) {
+                comboBox->setToolTip(tr("Currently overridden by the KEEPASSXC_GUI environment variable. "
+                                        "Changing this setting saves your choice for future launches."));
+            } else {
+                comboBox->setToolTip({});
+            }
+            break;
+        }
+        case Config::GUI_ApplicationTheme: {
+            auto* comboBox = qobject_cast<QComboBox*>(widget);
+            comboBox->clear();
+            comboBox->addItem(tr("Automatic"), QStringLiteral("auto"));
+            comboBox->addItem(tr("Light"), QStringLiteral("light"));
+            comboBox->addItem(tr("Dark"), QStringLiteral("dark"));
+            comboBox->addItem(tr("Classic (Platform-native)"), QStringLiteral("classic"));
+            const int themeIndex = comboBox->findData(value.toString().trimmed().toLower());
+            comboBox->setCurrentIndex(themeIndex >= 0 ? themeIndex : 0);
+            break;
+        }
         case Config::GUI_TrayIconAppearance: {
             QComboBox* comboBox = qobject_cast<QComboBox*>(widget);
             comboBox->clear();
@@ -481,6 +522,8 @@ void ApplicationSettingsWidget::saveSettings()
     osUtils->setLaunchAtStartup(m_generalUi->launchAtStartup->isChecked());
 #endif
 
+    QString restartMessage;
+
     // Iterate over the config-to-widget map
     for (auto it = m_configWidgetMap.cbegin(); it != m_configWidgetMap.cend(); ++it) {
         Config::ConfigKey configKey = it.key();
@@ -494,13 +537,42 @@ void ApplicationSettingsWidget::saveSettings()
         switch (configKey) {
         case Config::GUI_Language: {
             auto language = qobject_cast<QComboBox*>(widget)->currentData().toString();
-            if (config()->get(Config::GUI_Language) != language) {
-                QTimer::singleShot(200, [] {
-                    getMainWindow()->restartApp(
-                        tr("You must restart the application to set the new language. Would you like to restart now?"));
-                });
+            if (config()->get(Config::GUI_Language) != language && restartMessage.isEmpty()) {
+                restartMessage =
+                    tr("You must restart the application to set the new language. Would you like to restart now?");
             }
             config()->set(configKey, language);
+            break;
+        }
+        case Config::GUI_Interface: {
+            if (!GuiFrontendRegistry::hasMultipleFrontends()) {
+                break;
+            }
+            const auto selected = qobject_cast<QComboBox*>(widget)->currentData().toString();
+            const auto active = kpxcApp ? kpxcApp->activeGuiInterface() : selected;
+            if (selected != m_initialInterface) {
+                GuiFrontendRegistry::persistId(selected);
+                if (selected != active) {
+                    restartMessage = tr("You must restart the application to switch the user interface. Would you like "
+                                        "to restart now?");
+                }
+            }
+            break;
+        }
+        case Config::GUI_ApplicationTheme: {
+            const auto selected = qobject_cast<QComboBox*>(widget)->currentData().toString();
+            const auto previous = config()->get(Config::GUI_ApplicationTheme).toString().trimmed().toLower();
+            if (selected != previous) {
+                config()->set(Config::GUI_ApplicationTheme, selected);
+                if (selected == QLatin1String("classic") || previous == QLatin1String("classic")) {
+                    if (restartMessage.isEmpty()) {
+                        restartMessage = tr(
+                            "You must restart the application to apply the new theme. Would you like to restart now?");
+                    }
+                } else if (kpxcApp) {
+                    kpxcApp->applyTheme();
+                }
+            }
             break;
         }
         case Config::GUI_ToolButtonStyle:
@@ -547,8 +619,12 @@ void ApplicationSettingsWidget::saveSettings()
         const auto preferDesktopPortalsChanged =
             config()->get(Config::AutoTypePreferDesktopPortals).toBool() != preferDesktopPortals;
         if (preferDesktopPortalsChanged) {
-            getMainWindow()->displayGlobalMessage(
-                tr("Restart KeePassXC to apply the Auto-Type desktop portals preference."), MessageWidget::Information);
+            const auto msg = tr("Restart KeePassXC to apply the Auto-Type desktop portals preference.");
+            if (auto* mainWindow = getMainWindow()) {
+                mainWindow->displayGlobalMessage(msg, MessageWidget::Information);
+            } else {
+                MessageBox::information(this, tr("Restart Required"), msg);
+            }
         }
         config()->set(Config::AutoTypePreferDesktopPortals, preferDesktopPortals);
     }
@@ -569,6 +645,19 @@ void ApplicationSettingsWidget::saveSettings()
     // Save settings for additional pages
     for (const ExtraPage& page : asConst(m_extraPages)) {
         page.saveSettings();
+    }
+
+    if (!restartMessage.isEmpty()) {
+        config()->sync();
+        if (getMainWindow()) {
+            QTimer::singleShot(200, [restartMessage] {
+                if (auto* mainWindow = getMainWindow()) {
+                    mainWindow->restartApp(restartMessage);
+                }
+            });
+        } else {
+            emit restartRequested(restartMessage);
+        }
     }
 }
 

@@ -21,7 +21,9 @@
 
 #include <QCheckBox>
 #include <QClipboard>
+#include <QComboBox>
 #include <QDialog>
+#include <QDialogButtonBox>
 #include <QListWidget>
 #include <QMenu>
 #include <QMenuBar>
@@ -46,6 +48,7 @@
 #include "gui/DatabaseTabWidget.h"
 #include "gui/EntryPreviewWidget.h"
 #include "gui/FileDialog.h"
+#include "gui/GuiFrontend.h"
 #include "gui/MessageBox.h"
 #include "gui/PasswordGeneratorWidget.h"
 #include "gui/PasswordWidget.h"
@@ -2690,4 +2693,87 @@ void TestGui::clickIndex(const QModelIndex& index,
 {
     view->scrollTo(index);
     QTest::mouseClick(view->viewport(), button, stateKey, view->visualRect(index).center());
+}
+
+void TestGui::testGuiFrontendRegistryAndThemeSettings()
+{
+    qunsetenv("KEEPASSXC_GUI");
+    config()->set(Config::GUI_Interface, GuiFrontendRegistry::classicId());
+    config()->set(Config::GUI_ApplicationTheme, QStringLiteral("auto"));
+
+    auto* menuView = m_mainWindow->findChild<QMenu*>(QStringLiteral("menuView"));
+    auto* menuInterface = m_mainWindow->findChild<QMenu*>(QStringLiteral("menuInterface"));
+    QVERIFY(menuView && menuInterface);
+
+    // 1. Standalone Classic build hides Interface selectors while keeping Theme available
+    QVERIFY(!GuiFrontendRegistry::hasMultipleFrontends());
+    QMetaObject::invokeMethod(menuView, "aboutToShow");
+    QVERIFY(!menuInterface->menuAction()->isVisible());
+
+    triggerAction("actionSettings");
+    auto* settingsWidget = m_mainWindow->findChild<ApplicationSettingsWidget*>();
+    QVERIFY(settingsWidget);
+    QVERIFY(!settingsWidget->findChild<QComboBox*>(QStringLiteral("interfaceComboBox"))->isVisibleTo(settingsWidget));
+    QVERIFY(settingsWidget->findChild<QComboBox*>(QStringLiteral("themeComboBox"))->isVisibleTo(settingsWidget));
+    QTest::keyClick(settingsWidget, Qt::Key::Key_Escape);
+
+    // 2. Register temporary secondary frontend and verify resolution matrix + switchers
+    struct AltFrontendGuard
+    {
+        ~AltFrontendGuard()
+        {
+            GuiFrontendRegistry::unregisterFrontend(QStringLiteral("alt"));
+        }
+    } guard;
+    GuiFrontendRegistry::registerFrontend({QStringLiteral("alt"), QStringLiteral("Alternative"), {}});
+    QVERIFY(GuiFrontendRegistry::hasMultipleFrontends());
+
+    QCOMPARE(GuiFrontendRegistry::resolveId({}, {}), QStringLiteral("classic"));
+    QCOMPARE(GuiFrontendRegistry::resolveId({}, QStringLiteral("alt")), QStringLiteral("alt"));
+    QCOMPARE(GuiFrontendRegistry::resolveId(QStringLiteral("classic"), QStringLiteral("alt")),
+             QStringLiteral("classic"));
+    QCOMPARE(GuiFrontendRegistry::resolveId(QStringLiteral("alt"), QStringLiteral("classic")), QStringLiteral("alt"));
+    QCOMPARE(GuiFrontendRegistry::resolveId(QStringLiteral("unknown"), QStringLiteral("alt")), QStringLiteral("alt"));
+    QCOMPARE(GuiFrontendRegistry::resolveId({}, QStringLiteral("unknown")), QStringLiteral("classic"));
+
+    triggerAction("actionSettings");
+    QVERIFY(settingsWidget->isVisible());
+    auto* interfaceCombo = settingsWidget->findChild<QComboBox*>(QStringLiteral("interfaceComboBox"));
+    auto* themeCombo = settingsWidget->findChild<QComboBox*>(QStringLiteral("themeComboBox"));
+    QVERIFY(interfaceCombo && interfaceCombo->isVisibleTo(settingsWidget));
+    QVERIFY(themeCombo && themeCombo->isVisibleTo(settingsWidget));
+    QCOMPARE(interfaceCombo->count(), 2);
+    QCOMPARE(themeCombo->count(), 4);
+
+    const int darkIdx = themeCombo->findData(QStringLiteral("dark"));
+    QVERIFY(darkIdx >= 0);
+    themeCombo->setCurrentIndex(darkIdx);
+    auto* buttonBox = settingsWidget->findChild<QDialogButtonBox*>();
+    QVERIFY(buttonBox && buttonBox->button(QDialogButtonBox::Ok));
+    buttonBox->button(QDialogButtonBox::Ok)->click();
+    QTRY_VERIFY(!settingsWidget->isVisible());
+
+    QCOMPARE(config()->get(Config::GUI_ApplicationTheme).toString(), QStringLiteral("dark"));
+    QVERIFY(kpxcApp->isDarkTheme());
+    QVERIFY(m_mainWindow->findChild<QAction*>(QStringLiteral("actionThemeDark"))->isChecked());
+
+    QMetaObject::invokeMethod(menuView, "aboutToShow");
+    QVERIFY(menuInterface->menuAction()->isVisible());
+    auto* actionAlt = m_mainWindow->findChild<QAction*>(QStringLiteral("actionInterface_alt"));
+    QVERIFY(actionAlt);
+
+    qputenv("KEEPASSXC_GUI", "classic");
+    QVERIFY(GuiFrontendRegistry::isOverriddenByEnv());
+    MessageBox::setNextAnswer(MessageBox::No);
+    actionAlt->trigger();
+    QTRY_COMPARE(config()->get(Config::GUI_Interface).toString(), QStringLiteral("alt"));
+    QVERIFY(!GuiFrontendRegistry::isOverriddenByEnv());
+    QVERIFY(actionAlt->isChecked());
+
+    MessageBox::setNextAnswer(MessageBox::NoButton);
+    qunsetenv("KEEPASSXC_GUI");
+    config()->set(Config::GUI_Interface, GuiFrontendRegistry::classicId());
+    config()->set(Config::GUI_ApplicationTheme, QStringLiteral("auto"));
+    kpxcApp->applyTheme();
+    QMetaObject::invokeMethod(menuView, "aboutToShow");
 }

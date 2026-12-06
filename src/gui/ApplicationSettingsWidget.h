@@ -54,6 +54,7 @@ public:
 
 signals:
     void settingsReset();
+    void restartRequested(const QString& message);
 
 private slots:
     void saveSettings();
@@ -80,6 +81,7 @@ private:
     QSet<Config::ConfigKey> m_configValueInverted;
     Qt::Key m_globalAutoTypeKey;
     Qt::KeyboardModifiers m_globalAutoTypeModifiers;
+    QString m_initialInterface;
     class ExtraPage;
     QList<ExtraPage> m_extraPages;
 };

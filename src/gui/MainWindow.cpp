@@ -26,6 +26,7 @@
 #include <QList>
 #include <QMimeData>
 #include <QShortcut>
+#include <QSignalBlocker>
 #include <QStatusBar>
 #include <QTimer>
 #include <QToolButton>
@@ -43,6 +44,7 @@
 #include "core/Tools.h"
 #include "gui/AboutDialog.h"
 #include "gui/ActionCollection.h"
+#include "gui/GuiFrontend.h"
 #include "gui/Icons.h"
 #include "gui/MessageBox.h"
 #include "gui/SearchWidget.h"
@@ -88,6 +90,9 @@ MainWindow::MainWindow()
     : m_ui(new Ui::MainWindow())
 {
     g_MainWindow = this;
+    if (kpxcApp) {
+        kpxcApp->setActiveGuiInterface(GuiFrontendRegistry::classicId());
+    }
 
     m_ui->setupUi(this);
 
@@ -1683,6 +1688,7 @@ void MainWindow::applySettingsChanges()
     }
 
     updateTrayIcon();
+    syncViewAppearanceMenus();
 
     kpxcApp->applyFontSize();
 }
@@ -1981,18 +1987,31 @@ void MainWindow::initViewMenu()
     themeActions->addAction(m_ui->actionThemeLight);
     themeActions->addAction(m_ui->actionThemeDark);
     themeActions->addAction(m_ui->actionThemeClassic);
+    m_themeActions = themeActions;
+    m_startupTheme = config()->get(Config::GUI_ApplicationTheme).toString();
 
-    auto theme = config()->get(Config::GUI_ApplicationTheme).toString();
-    for (auto action : themeActions->actions()) {
-        if (action->data() == theme) {
-            action->setChecked(true);
-            break;
+    m_interfaceActions = new QActionGroup(this);
+    connect(m_ui->menuView, &QMenu::aboutToShow, this, &MainWindow::syncViewAppearanceMenus);
+    connect(m_ui->menuInterface, &QMenu::aboutToShow, this, &MainWindow::syncViewAppearanceMenus);
+    syncViewAppearanceMenus();
+
+    connect(m_interfaceActions, &QActionGroup::triggered, this, [this](QAction* action) {
+        const auto selected = action->data().toString();
+        const auto active = kpxcApp ? kpxcApp->activeGuiInterface() : GuiFrontendRegistry::classicId();
+        GuiFrontendRegistry::persistId(selected);
+        syncViewAppearanceMenus();
+        if (selected != active) {
+            restartApp(
+                tr("You must restart the application to switch to the %1 interface. Would you like to restart now?")
+                    .arg(action->text()));
         }
-    }
+    });
 
-    connect(themeActions, &QActionGroup::triggered, this, [this, theme](QAction* action) {
-        config()->set(Config::GUI_ApplicationTheme, action->data());
-        if ((action->data() == "classic" || theme == "classic") && action->data() != theme) {
+    connect(themeActions, &QActionGroup::triggered, this, [this](QAction* action) {
+        const auto selected = action->data().toString();
+        config()->set(Config::GUI_ApplicationTheme, selected);
+        syncViewAppearanceMenus();
+        if ((selected == "classic" || m_startupTheme == "classic") && selected != m_startupTheme) {
             restartApp(tr("You must restart the application to apply this setting. Would you like to restart now?"));
         } else {
             kpxcApp->applyTheme();
@@ -2055,6 +2074,56 @@ void MainWindow::initViewMenu()
     connect(m_ui->actionHidePasswords, &QAction::toggled, this, [](bool checked) {
         config()->set(Config::GUI_HidePasswords, checked);
     });
+}
+
+void MainWindow::syncViewAppearanceMenus()
+{
+    if (m_themeActions) {
+        const QSignalBlocker blocker(m_themeActions);
+        const auto theme = config()->get(Config::GUI_ApplicationTheme).toString();
+        for (auto* action : m_themeActions->actions()) {
+            const QSignalBlocker actionBlocker(action);
+            action->setChecked(action->data().toString() == theme);
+        }
+    }
+    if (m_interfaceActions) {
+        const QSignalBlocker blocker(m_interfaceActions);
+        const auto frontends = GuiFrontendRegistry::frontends();
+        const auto existing = m_interfaceActions->actions();
+        bool rebuild = existing.size() != frontends.size();
+        if (!rebuild) {
+            for (int i = 0; i < frontends.size(); ++i) {
+                if (existing.at(i)->data().toString() != frontends.at(i).id
+                    || existing.at(i)->text() != frontends.at(i).displayName) {
+                    rebuild = true;
+                    break;
+                }
+            }
+        }
+        if (rebuild) {
+            for (auto* action : existing) {
+                m_interfaceActions->removeAction(action);
+            }
+            m_ui->menuInterface->clear();
+            for (const auto& frontend : frontends) {
+                auto* action = m_ui->menuInterface->addAction(frontend.displayName);
+                action->setObjectName(QStringLiteral("actionInterface_%1").arg(frontend.id));
+                action->setCheckable(true);
+                action->setData(frontend.id);
+                m_interfaceActions->addAction(action);
+            }
+        }
+        m_ui->menuInterface->menuAction()->setVisible(GuiFrontendRegistry::hasMultipleFrontends());
+        m_ui->menuInterface->setEnabled(!config()->isManaged(Config::GUI_Interface));
+
+        const auto active = kpxcApp ? kpxcApp->activeGuiInterface() : GuiFrontendRegistry::classicId();
+        const auto configured = config()->get(Config::GUI_Interface).toString().trimmed().toLower();
+        const auto selected = GuiFrontendRegistry::isOverriddenByEnv() ? active : configured;
+        for (auto* action : m_interfaceActions->actions()) {
+            const QSignalBlocker actionBlocker(action);
+            action->setChecked(action->data().toString() == selected);
+        }
+    }
 }
 
 void MainWindow::initActionCollection()
