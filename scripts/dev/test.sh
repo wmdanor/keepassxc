@@ -1,0 +1,192 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
+BUILD_DIR="${BUILD_DIR:-$REPO_ROOT/build}"
+
+mode="quick"
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+    quick | unit | gui | smoke | all)
+        mode="$1"
+        shift
+        ;;
+    --build-dir)
+        BUILD_DIR="$2"
+        shift 2
+        ;;
+    -h | --help)
+        cat <<'EOF'
+Usage: ./scripts/dev/test.sh [quick|unit|gui|smoke|all] [--build-dir <dir>]
+
+Modes:
+  quick  Build & run fast switcher/session tests (testconfig, testvaultsession if built,
+         plus testgui and testguimodern if built under Xvfb). Default.
+  unit   Run all non-GUI/CLI CTests.
+  gui    Run Xvfb GUI/CLI CTests (excludes testguifdosecrets, which hangs in bare Xvfb).
+  smoke  Launch KeePassXC cleanly under Xvfb across default_classic, config_modern,
+         and env_override_classic configs and verify clean SIGTERM shutdown.
+  all    Run unit + gui + smoke.
+EOF
+        exit 0
+        ;;
+    *)
+        echo "Unknown argument: $1" >&2
+        exit 2
+        ;;
+    esac
+done
+
+if [[ ! -d "$BUILD_DIR" ]]; then
+    echo "Build directory $BUILD_DIR not found. Run ./scripts/dev/configure.sh first." >&2
+    exit 1
+fi
+
+run_xvfb() {
+    if command -v xvfb-run >/dev/null 2>&1; then
+        xvfb-run -a --server-args="-screen 0 1280x800x24" "$@"
+    elif [[ -n "${DISPLAY:-}" ]]; then
+        "$@"
+    else
+        echo "Error: xvfb-run is required for headless GUI tests." >&2
+        exit 1
+    fi
+}
+
+target_exists() {
+    local t="$1"
+    if [[ -f "$BUILD_DIR/build.ninja" ]]; then
+        grep -qE "(^|/)tests(/gui)?/$t:" "$BUILD_DIR/build.ninja" || grep -q "^build $t:" "$BUILD_DIR/build.ninja"
+    else
+        ctest --test-dir "$BUILD_DIR" -N -R "^${t}$" | grep -q "Test #[0-9]"
+    fi
+}
+
+run_quick() {
+    local targets=(testconfig testgui)
+    if target_exists testvaultsession; then
+        targets+=(testvaultsession)
+    fi
+    if target_exists testguimodern; then
+        targets+=(testguimodern)
+    fi
+    cmake --build "$BUILD_DIR" --target "${targets[@]}" -j"$(nproc)"
+    "$BUILD_DIR/tests/testconfig"
+    if [[ -x "$BUILD_DIR/tests/testvaultsession" ]]; then
+        "$BUILD_DIR/tests/testvaultsession"
+    fi
+    if [[ -x "$BUILD_DIR/tests/gui/testguimodern" ]]; then
+        run_xvfb "$BUILD_DIR/tests/gui/testguimodern"
+    fi
+    run_xvfb "$BUILD_DIR/tests/gui/testgui"
+}
+
+run_unit() {
+    ctest --test-dir "$BUILD_DIR" --output-on-failure -E "test(cli|gui)"
+}
+
+run_gui() {
+    echo "Note: excluding testguifdosecrets in bare Xvfb (TestGuiFdoSecrets::testServiceSearchBlockingUnlock hangs without a secret service daemon)."
+    run_xvfb ctest --test-dir "$BUILD_DIR" --output-on-failure \
+        -R "^(testcli|testgui|testguimodern|testguipixmaps|testguiattachments|testguibrowser)$"
+}
+
+run_smoke() {
+    local bin="$BUILD_DIR/src/keepassxc"
+    if [[ ! -x "$bin" ]]; then
+        cmake --build "$BUILD_DIR" --target keepassxc -j"$(nproc)"
+    fi
+
+    run_xvfb python3 - "$bin" <<'PY'
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+bin_path = sys.argv[1]
+cases = [
+    ("default_classic", None, ""),
+    ("config_modern", None, "[GUI]\nInterface=modern\n"),
+    ("env_override_classic", "classic", "[GUI]\nInterface=modern\n"),
+]
+
+for name, env_override, ini_content in cases:
+    root = tempfile.mkdtemp(prefix=f"kpxc_smoke_{name}_")
+    try:
+        for sub in ("home", "cfg", "run", "tmp"):
+            path = os.path.join(root, sub)
+            os.makedirs(path, exist_ok=True)
+            if sub == "run":
+                os.chmod(path, 0o700)
+
+        cfg_file = os.path.join(root, "keepassxc.ini")
+        local_cfg = os.path.join(root, "keepassxc-local.ini")
+        with open(cfg_file, "w", encoding="utf-8") as fh:
+            fh.write(ini_content)
+        with open(local_cfg, "w", encoding="utf-8") as fh:
+            fh.write("")
+
+        env = os.environ.copy()
+        env.pop("KEEPASSXC_GUI", None)
+        if env_override is not None:
+            env["KEEPASSXC_GUI"] = env_override
+        env["HOME"] = os.path.join(root, "home")
+        env["XDG_CONFIG_HOME"] = os.path.join(root, "cfg")
+        env["XDG_RUNTIME_DIR"] = os.path.join(root, "run")
+        env["TMPDIR"] = os.path.join(root, "tmp")
+
+        proc = subprocess.Popen(
+            [bin_path, "--config", cfg_file, "--localconfig", local_cfg],
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        time.sleep(2.0)
+        early = proc.poll()
+        if early is not None:
+            out, err = proc.communicate(timeout=2)
+            print(f"FAIL [{name}]: exited early with code {early}\nstdout:\n{out}\nstderr:\n{err}", file=sys.stderr)
+            sys.exit(1)
+
+        proc.terminate()
+        try:
+            rc = proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+            print(f"FAIL [{name}]: timed out waiting for clean SIGTERM exit", file=sys.stderr)
+            sys.exit(1)
+
+        _, err = proc.communicate()
+        if rc != 0:
+            print(f"FAIL [{name}]: exited on SIGTERM with rc={rc}\nstderr:\n{err}", file=sys.stderr)
+            sys.exit(1)
+        print(f"PASS smoke [{name}]: alive >2.0s, clean SIGTERM rc=0")
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+PY
+}
+
+case "$mode" in
+quick)
+    run_quick
+    ;;
+unit)
+    run_unit
+    ;;
+gui)
+    run_gui
+    ;;
+smoke)
+    run_smoke
+    ;;
+all)
+    run_unit
+    run_gui
+    run_smoke
+    ;;
+esac

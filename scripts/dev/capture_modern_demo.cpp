@@ -1,0 +1,507 @@
+#include "config-keepassx-tests.h"
+#include "core/Config.h"
+#include "core/Database.h"
+#include "core/Entry.h"
+#include "core/Group.h"
+#include "core/Metadata.h"
+#include "core/Totp.h"
+#include "core/VaultSession.h"
+#include "crypto/Crypto.h"
+#include "gui/Application.h"
+#include "gui/Clipboard.h"
+#include "gui2/EntryEditorWidget.h"
+#include "gui2/ModernWindow.h"
+#include "gui2/PasswordGeneratorPanel.h"
+#include "keys/CompositeKey.h"
+#include "keys/PasswordKey.h"
+
+#include <QBuffer>
+#include <QCheckBox>
+#include <QCommandLineOption>
+#include <QCommandLineParser>
+#include <QDialog>
+#include <QDir>
+#include <QGroupBox>
+#include <QImage>
+#include <QLabel>
+#include <QLineEdit>
+#include <QListWidget>
+#include <QMenu>
+#include <QPainter>
+#include <QPushButton>
+#include <QRadioButton>
+#include <QScrollArea>
+#include <QScrollBar>
+#include <QStackedWidget>
+#include <QTemporaryDir>
+#include <QTest>
+#include <QTimer>
+#include <QTreeWidget>
+
+namespace
+{
+    QTreeWidgetItem* findGroupByName(QTreeWidget* tree, const QString& name)
+    {
+        if (!tree) {
+            return nullptr;
+        }
+        QList<QTreeWidgetItem*> stack;
+        for (int i = 0; i < tree->topLevelItemCount(); ++i) {
+            stack.append(tree->topLevelItem(i));
+        }
+        while (!stack.isEmpty()) {
+            auto* item = stack.takeFirst();
+            if (item->text(0) == name) {
+                return item;
+            }
+            for (int c = 0; c < item->childCount(); ++c) {
+                stack.append(item->child(c));
+            }
+        }
+        return nullptr;
+    }
+
+    QListWidgetItem* findEntryStartingWith(QListWidget* list, const QString& prefix)
+    {
+        if (!list) {
+            return nullptr;
+        }
+        for (int i = 0; i < list->count(); ++i) {
+            auto* item = list->item(i);
+            if (item->text().startsWith(prefix)) {
+                return item;
+            }
+        }
+        return nullptr;
+    }
+
+    void pumpUi(int waitMs = 80)
+    {
+        QApplication::processEvents();
+        QTest::qWait(waitMs);
+        QApplication::processEvents();
+    }
+
+    struct CaptureRecorder
+    {
+        QString framesDir;
+        int frameIndex = 0;
+
+        void record(QWidget* widget, int count, int intervalMs = 200)
+        {
+            if (framesDir.isEmpty() || !widget) {
+                pumpUi(count * intervalMs);
+                return;
+            }
+            QDir().mkpath(framesDir);
+            for (int i = 0; i < count; ++i) {
+                pumpUi(intervalMs);
+                const auto fileName =
+                    QStringLiteral("%1/frame_%2.png").arg(framesDir).arg(frameIndex++, 4, 10, QLatin1Char('0'));
+                widget->grab().save(fileName);
+            }
+        }
+
+        void snap(QWidget* widget, const QString& path)
+        {
+            pumpUi(100);
+            if (widget) {
+                widget->grab().save(path);
+            }
+        }
+    };
+
+    QByteArray makeGitHubFaviconPng()
+    {
+        QImage img(32, 32, QImage::Format_ARGB32);
+        img.fill(Qt::transparent);
+        QPainter p(&img);
+        p.setRenderHint(QPainter::Antialiasing, true);
+        p.setBrush(QColor(QStringLiteral("#24292f")));
+        p.setPen(Qt::NoPen);
+        p.drawRoundedRect(1, 1, 30, 30, 8, 8);
+        p.setPen(Qt::white);
+        QFont font = p.font();
+        font.setBold(true);
+        font.setPointSize(10);
+        p.setFont(font);
+        p.drawText(QRect(0, 0, 32, 32), Qt::AlignCenter, QStringLiteral("GH"));
+        p.end();
+
+        QByteArray bytes;
+        QBuffer buffer(&bytes);
+        buffer.open(QIODevice::WriteOnly);
+        img.save(&buffer, "PNG");
+        return bytes;
+    }
+
+    QString createDemoVault(const QString& path)
+    {
+        auto key = QSharedPointer<CompositeKey>::create();
+        key->addKey(QSharedPointer<PasswordKey>::create(QStringLiteral("disposable")));
+
+        Database db;
+        if (!db.setKey(key)) {
+            return QStringLiteral("Failed to set key");
+        }
+        db.rootGroup()->setName(QStringLiteral("Personal Vault"));
+
+        auto* work = new Group();
+        work->setUuid(QUuid::createUuid());
+        work->setName(QStringLiteral("Work"));
+        work->setIcon(48);
+        work->setParent(db.rootGroup());
+
+        auto* personal = new Group();
+        personal->setUuid(QUuid::createUuid());
+        personal->setName(QStringLiteral("Personal"));
+        personal->setIcon(49);
+        personal->setParent(db.rootGroup());
+
+        auto* finance = new Group();
+        finance->setUuid(QUuid::createUuid());
+        finance->setName(QStringLiteral("Finance"));
+        finance->setIcon(37);
+        finance->setParent(db.rootGroup());
+
+        const auto ghIconUuid = QUuid::createUuid();
+        db.metadata()->addCustomIcon(ghIconUuid, makeGitHubFaviconPng(), QStringLiteral("github"));
+
+        auto* github = new Entry();
+        github->setUuid(QUuid::createUuid());
+        github->setTitle(QStringLiteral("GitHub (Demo)"));
+        github->setIcon(ghIconUuid);
+        github->setUsername(QStringLiteral("dev@example.com"));
+        github->setPassword(QStringLiteral("v9!K2#mQ7@pL4$xR8zT1"));
+        github->setUrl(QStringLiteral("https://github.com/example/demo"));
+        github->setNotes(QStringLiteral("Disposable demo entry for KeePassXC Modern."));
+        github->setTags(QStringLiteral("work, dev, 2fa"));
+        github->setTotp(Totp::createSettings(QStringLiteral("GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ")));
+        github->attributes()->set(QStringLiteral("Recovery PIN"), QStringLiteral("482910"), true);
+        github->attributes()->set(QStringLiteral("SSH Key"), QStringLiteral("ed25519-demo"), false);
+        github->setGroup(work);
+
+        auto* cloud = new Entry();
+        cloud->setUuid(QUuid::createUuid());
+        cloud->setTitle(QStringLiteral("Cloud Console"));
+        cloud->setIcon(3);
+        cloud->setUsername(QStringLiteral("ops@example.org"));
+        cloud->setPassword(QStringLiteral("C7$qM2!nB9@xT4#wP1kL"));
+        cloud->setUrl(QStringLiteral("https://console.example.org"));
+        cloud->setTags(QStringLiteral("work, infra"));
+        cloud->setTotp(Totp::createSettings(QStringLiteral("JBSWY3DPEHPK3PXP")));
+        cloud->setGroup(work);
+
+        auto* legacy = new Entry();
+        legacy->setUuid(QUuid::createUuid());
+        legacy->setTitle(QStringLiteral("Legacy FTP"));
+        legacy->setIcon(1);
+        legacy->setUsername(QStringLiteral("ftp-ro"));
+        legacy->setPassword(QStringLiteral("password123"));
+        legacy->setTags(QStringLiteral("work, legacy"));
+        legacy->setGroup(work);
+
+        auto* email = new Entry();
+        email->setUuid(QUuid::createUuid());
+        email->setTitle(QStringLiteral("Email Account"));
+        email->setIcon(19);
+        email->setUsername(QStringLiteral("alex@example.net"));
+        email->setPassword(QStringLiteral("P4@sW8!rT2#mN6$vB9xQ"));
+        email->setUrl(QStringLiteral("https://mail.example.net"));
+        email->setTags(QStringLiteral("personal"));
+        email->setGroup(personal);
+
+        auto* checking = new Entry();
+        checking->setUuid(QUuid::createUuid());
+        checking->setTitle(QStringLiteral("Checking Account"));
+        checking->setIcon(37);
+        checking->setUsername(QStringLiteral("alex.demo"));
+        checking->setPassword(QStringLiteral("F8#nL3$kP6!mR2@vQ9wX"));
+        checking->attributes()->set(QStringLiteral("Account Number"), QStringLiteral("0000-1234-5678"), true);
+        checking->setTags(QStringLiteral("finance"));
+        checking->setGroup(finance);
+
+        QString error;
+        if (!db.saveAs(path, Database::Atomic, {}, &error)) {
+            return error;
+        }
+        return {};
+    }
+} // namespace
+
+int main(int argc, char* argv[])
+{
+    Application app(argc, argv);
+    app.setApplicationName(QStringLiteral("KeePassXC-DemoCapture"));
+    app.setApplicationVersion(KEEPASSXC_VERSION);
+    app.setQuitOnLastWindowClosed(false);
+    app.setAttribute(Qt::AA_Use96Dpi, true);
+
+    QCommandLineParser parser;
+    parser.addHelpOption();
+    QCommandLineOption themeOpt(
+        QStringLiteral("theme"), QStringLiteral("light or dark"), QStringLiteral("theme"), QStringLiteral("light"));
+    QCommandLineOption outOpt(QStringLiteral("out"), QStringLiteral("Output directory"), QStringLiteral("dir"));
+    QCommandLineOption framesOpt(QStringLiteral("frames"), QStringLiteral("Frames directory"), QStringLiteral("dir"));
+    parser.addOption(themeOpt);
+    parser.addOption(outOpt);
+    parser.addOption(framesOpt);
+    parser.process(app);
+
+    const auto theme = parser.value(themeOpt);
+    const auto outDir = parser.value(outOpt);
+    const auto framesDir = parser.value(framesOpt);
+    if (outDir.isEmpty()) {
+        qWarning("--out is required");
+        return 1;
+    }
+    QDir().mkpath(outDir);
+
+    if (!Crypto::init()) {
+        qWarning("Crypto::init failed");
+        return 1;
+    }
+
+    QTemporaryDir tempDir;
+    if (!tempDir.isValid()) {
+        qWarning("Failed to create temp dir");
+        return 1;
+    }
+
+    const auto cfgPath = tempDir.filePath(QStringLiteral("demo.ini"));
+    Config::createConfigFromFile(cfgPath, cfgPath);
+    config()->set(Config::GUI_ApplicationTheme, theme);
+    config()->set(Config::GUI_Interface, QStringLiteral("modern"));
+    config()->set(Config::AutoSaveAfterEveryChange, false);
+    config()->set(Config::AutoSaveOnExit, false);
+    config()->set(Config::UseAtomicSaves, false);
+    config()->set(Config::Security_ClearClipboard, true);
+    config()->set(Config::Security_ClearClipboardTimeout, 10);
+    config()->set(Config::Security_NoConfirmMoveEntryToRecycleBin, true);
+
+    app.applyTheme();
+    Application::bootstrap();
+
+    const auto vaultPath = tempDir.filePath(QStringLiteral("DemoVault.kdbx"));
+    const auto vaultError = createDemoVault(vaultPath);
+    if (!vaultError.isEmpty()) {
+        qWarning("Failed to create demo vault: %s", qPrintable(vaultError));
+        return 1;
+    }
+
+    ModernWindow window(true);
+    window.resize(1180, 740);
+    window.show();
+    window.activateWindow();
+    QTest::qWaitForWindowActive(&window);
+    pumpUi(100);
+
+    CaptureRecorder rec{framesDir};
+
+    auto selectDemoEntry = [&window]() {
+        auto* groups = window.findChild<QTreeWidget*>(QStringLiteral("groupTree"));
+        auto* entries = window.findChild<QListWidget*>(QStringLiteral("entryList"));
+        if (groups) {
+            groups->expandAll();
+            if (auto* allItems = findGroupByName(groups, QStringLiteral("All Items"))) {
+                groups->setCurrentItem(allItems);
+            }
+        }
+        pumpUi(60);
+        if (entries) {
+            if (auto* ghItem = findEntryStartingWith(entries, QStringLiteral("GitHub (Demo)"))) {
+                entries->setCurrentItem(ghItem);
+            }
+        }
+        pumpUi(80);
+    };
+
+    if (theme == QStringLiteral("light")) {
+        // 1. Unlock screen
+        window.openDatabase(vaultPath);
+        rec.snap(&window, outDir + QStringLiteral("/modern_01_unlock.png"));
+        rec.record(&window, 6);
+
+        // 2. Unlocked 3-pane vault + live TOTP + icons + filters
+        window.openDatabase(vaultPath, QStringLiteral("disposable"));
+        selectDemoEntry();
+        rec.snap(&window, outDir + QStringLiteral("/modern_02_vault_light.png"));
+        rec.record(&window, 10);
+
+        // Showcase live sidebar filtering in walkthrough video
+        if (auto* groups = window.findChild<QTreeWidget*>(QStringLiteral("groupTree"))) {
+            if (auto* totpFilter = findGroupByName(groups, QStringLiteral("One-time passwords"))) {
+                groups->setCurrentItem(totpFilter);
+                rec.record(&window, 5);
+            }
+            if (auto* devTag = findGroupByName(groups, QStringLiteral("dev"))) {
+                groups->setCurrentItem(devTag);
+                rec.record(&window, 5);
+            }
+        }
+        selectDemoEntry();
+        rec.record(&window, 4);
+
+        // 3. Reveal password + protected custom field
+        if (auto* pwReveal = window.findChild<QPushButton*>(QStringLiteral("viewPasswordReveal"))) {
+            pwReveal->click();
+        }
+        if (auto* pinReveal = window.findChild<QPushButton*>(QStringLiteral("viewCustomReveal_Recovery PIN"))) {
+            pinReveal->click();
+        }
+        rec.snap(&window, outDir + QStringLiteral("/modern_03_revealed_secrets.png"));
+        rec.record(&window, 8);
+
+        // 4. In-pane Edit mode
+        if (auto* editBtn = window.findChild<QPushButton*>(QStringLiteral("viewEditButton"))) {
+            editBtn->click();
+        }
+        rec.snap(&window, outDir + QStringLiteral("/modern_04_in_pane_edit.png"));
+        rec.record(&window, 10);
+
+        // 5. Cancel and open + New entry with inline password generator drawer
+        if (auto* cancelBtn = window.findChild<QPushButton*>(QStringLiteral("editorCancel"))) {
+            cancelBtn->click();
+        }
+        pumpUi(60);
+        if (auto* newBtn = window.findChild<QPushButton*>(QStringLiteral("newEntryButton"))) {
+            newBtn->click();
+        }
+        pumpUi(60);
+        if (auto* editor = window.findChild<EntryEditorWidget*>()) {
+            if (auto* titleEdit = editor->findChild<QLineEdit*>(QStringLiteral("editorTitle"))) {
+                titleEdit->setFocus();
+                QTest::keyClicks(titleEdit, QStringLiteral("Staging API"));
+            }
+            if (auto* userEdit = editor->findChild<QLineEdit*>(QStringLiteral("editorUsername"))) {
+                userEdit->setFocus();
+                QTest::keyClicks(userEdit, QStringLiteral("ci-bot@example.com"));
+            }
+            if (auto* urlEdit = editor->findChild<QLineEdit*>(QStringLiteral("editorUrl"))) {
+                urlEdit->setFocus();
+                QTest::keyClicks(urlEdit, QStringLiteral("https://api.example.com"));
+            }
+            if (auto* tagsEdit = editor->findChild<QLineEdit*>(QStringLiteral("editorTags"))) {
+                tagsEdit->setFocus();
+                QTest::keyClicks(tagsEdit, QStringLiteral("work, dev"));
+            }
+            if (auto* genToggle = editor->findChild<QPushButton*>(QStringLiteral("editorGenerateToggle"))) {
+                genToggle->click();
+            }
+        }
+        rec.snap(&window, outDir + QStringLiteral("/modern_05_new_entry_generator.png"));
+        rec.record(&window, 8);
+
+        // 6. Regenerate, use password, save entry, duplicate, and lock
+        if (auto* regenBtn = window.findChild<QPushButton*>(QStringLiteral("generatorRegenerate"))) {
+            regenBtn->click();
+        }
+        rec.record(&window, 4);
+        if (auto* useBtn = window.findChild<QPushButton*>(QStringLiteral("generatorUsePassword"))) {
+            useBtn->click();
+        }
+        rec.record(&window, 4);
+        if (auto* saveBtn = window.findChild<QPushButton*>(QStringLiteral("editorSave"))) {
+            saveBtn->click();
+        }
+        rec.record(&window, 8);
+        if (auto* entries = window.findChild<QListWidget*>(QStringLiteral("entryList"))) {
+            entries->setFocus();
+            QTest::keyClick(entries, Qt::Key_D, Qt::ControlModifier);
+        }
+        rec.record(&window, 6);
+        if (auto* lockBtn = window.findChild<QPushButton*>(QStringLiteral("lockButton"))) {
+            lockBtn->click();
+        }
+        rec.record(&window, 6);
+
+        // 7. Standalone Generator dialog
+        window.openDatabase(vaultPath, QStringLiteral("disposable"));
+        pumpUi(80);
+        if (auto* genBtn = window.findChild<QPushButton*>(QStringLiteral("generatorButton"))) {
+            genBtn->click();
+        }
+        pumpUi(150);
+        if (auto* dlg = window.findChild<QDialog*>()) {
+            const auto radios = dlg->findChildren<QRadioButton*>();
+            if (VaultSession::isPassphraseAvailable() && radios.size() >= 2 && !radios.at(1)->isChecked()) {
+                radios.at(1)->click();
+                pumpUi(80);
+            }
+            dlg->adjustSize();
+            rec.snap(dlg, outDir + QStringLiteral("/modern_06_standalone_generator.png"));
+            dlg->accept();
+            pumpUi(60);
+        }
+        if (auto* lockBtn = window.findChild<QPushButton*>(QStringLiteral("lockButton"))) {
+            lockBtn->click();
+            pumpUi(60);
+        }
+    } else {
+        // Dark theme captures
+        window.openDatabase(vaultPath, QStringLiteral("disposable"));
+        selectDemoEntry();
+        rec.snap(&window, outDir + QStringLiteral("/modern_07_vault_dark.png"));
+
+        if (auto* editBtn = window.findChild<QPushButton*>(QStringLiteral("viewEditButton"))) {
+            editBtn->click();
+        }
+        pumpUi(80);
+        if (auto* replacePw = window.findChild<QCheckBox*>(QStringLiteral("editorReplacePassword"))) {
+            replacePw->click();
+        }
+        if (auto* genToggle = window.findChild<QPushButton*>(QStringLiteral("editorGenerateToggle"))) {
+            genToggle->click();
+        }
+        rec.snap(&window, outDir + QStringLiteral("/modern_08_edit_dark.png"));
+
+        if (auto* settingsBtn = window.findChild<QPushButton*>(QStringLiteral("settingsButton"))) {
+            settingsBtn->click();
+            pumpUi(200);
+            auto* dlg = window.findChild<QDialog*>(QStringLiteral("classicAppSettingsDialog"));
+            if (!dlg) {
+                dlg = window.findChild<QDialog*>();
+            }
+            if (dlg && dlg->isVisible()) {
+                if (auto* generalGroup = dlg->findChild<QGroupBox*>(QStringLiteral("generalGroup"))) {
+                    QWidget* p = generalGroup->parentWidget();
+                    while (p) {
+                        if (auto* scroll = qobject_cast<QScrollArea*>(p)) {
+                            scroll->ensureWidgetVisible(generalGroup, 0, 24);
+                            scroll->verticalScrollBar()->setValue(scroll->verticalScrollBar()->maximum());
+                            pumpUi(80);
+                            break;
+                        }
+                        p = p->parentWidget();
+                    }
+                }
+                rec.snap(dlg, outDir + QStringLiteral("/modern_09_settings_dark.png"));
+                dlg->reject();
+                pumpUi(60);
+            }
+        }
+
+        if (auto* themeBtn = window.findChild<QPushButton*>(QStringLiteral("themeButton"))) {
+            if (auto* menu = themeBtn->menu()) {
+                menu->popup(themeBtn->mapToGlobal(QPoint(0, themeBtn->height())));
+                pumpUi(150);
+                QPixmap shot = window.grab();
+                const QPixmap menuShot = menu->grab();
+                QPainter painter(&shot);
+                painter.drawPixmap(themeBtn->mapTo(&window, QPoint(0, themeBtn->height())), menuShot);
+                painter.end();
+                shot.save(outDir + QStringLiteral("/modern_10_theme_menu_dark.png"));
+                menu->close();
+                pumpUi(60);
+            }
+        }
+
+        if (auto* lockBtn = window.findChild<QPushButton*>(QStringLiteral("lockButton"))) {
+            lockBtn->click();
+            pumpUi(60);
+        }
+    }
+
+    clipboard()->clearCopiedText();
+    return 0;
+}
