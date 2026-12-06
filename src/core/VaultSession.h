@@ -1,0 +1,295 @@
+/*
+ *  Copyright (C) 2026 KeePassXC Team <team@keepassxc.org>
+ *
+ *  This program is free software: you can redistribute it and/or modify
+ *  it under the terms of the GNU General Public License as published by
+ *  the Free Software Foundation, either version 2 or (at your option)
+ *  version 3 of the License.
+ *
+ *  This program is distributed in the hope that it will be useful,
+ *  but WITHOUT ANY WARRANTY; without even the implied warranty of
+ *  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ *  GNU General Public License for more details.
+ *
+ *  You should have received a copy of the GNU General Public License
+ *  along with this program.  If not, see <http://www.gnu.org/licenses/>.
+ */
+
+#ifndef KEEPASSXC_VAULTSESSION_H
+#define KEEPASSXC_VAULTSESSION_H
+
+#include <QByteArray>
+#include <QDateTime>
+#include <QMap>
+#include <QObject>
+#include <QSharedPointer>
+#include <QStringList>
+#include <QUrl>
+#include <QUuid>
+
+#include <optional>
+
+class Database;
+
+class VaultSession : public QObject
+{
+    Q_OBJECT
+
+public:
+    struct GroupItem
+    {
+        QUuid id;
+        QUuid parent;
+        QString name;
+        bool isRecycleBin = false;
+        int iconNumber = 0;
+        QUuid iconUuid;
+        int entryCount = 0;
+        bool isTemplatesGroup = false;
+    };
+
+    struct EntryItem
+    {
+        QUuid id;
+        QString title;
+        QString username;
+        bool hasTotp = false;
+        bool recycled = false;
+        int iconNumber = 0;
+        QUuid iconUuid;
+        QString url;
+        QString groupName;
+        QStringList tags;
+        bool expired = false;
+        bool hasAttachments = false;
+        QDateTime creationTime;
+        QDateTime lastModificationTime;
+    };
+
+    struct Field
+    {
+        QString key;
+        QString label;
+        QString value;
+        bool protectedValue;
+        bool hasValue;
+        bool custom;
+        bool canRename;
+    };
+
+    struct PasswordStrength
+    {
+        enum class Quality
+        {
+            Empty,
+            Bad,
+            Poor,
+            Weak,
+            Good,
+            Excellent
+        };
+
+        Quality quality = Quality::Empty;
+        double entropy = 0.0;
+        int score = 0;
+    };
+
+    struct TotpInfo
+    {
+        bool configured = false;
+        bool valid = false;
+        uint step = 30;
+        uint digits = 6;
+        bool steam = false;
+        int algorithm = 0;
+    };
+
+    struct TotpCode
+    {
+        bool valid = false;
+        QString code;
+        uint remainingSeconds = 0;
+        uint stepSeconds = 30;
+        bool steam = false;
+    };
+
+    struct TotpEdit
+    {
+        enum class Action
+        {
+            Keep,
+            Set,
+            Remove
+        };
+
+        Action action = Action::Keep;
+        QString secretOrUri;
+        bool steam = false;
+        bool custom = false;
+        uint digits = 6;
+        uint step = 30;
+        int algorithm = 0;
+    };
+
+    struct EntryDetails
+    {
+        QString templateName;
+        QUuid groupId;
+        bool recycled = false;
+        bool canRestore = false;
+        QStringList tags;
+        PasswordStrength passwordStrength;
+        TotpInfo totp;
+        QDateTime creationTime;
+        QDateTime lastModificationTime;
+        QList<Field> fields;
+        int iconNumber = 0;
+        QUuid iconUuid;
+        QString groupName;
+        bool expired = false;
+        QDateTime expiryTime;
+    };
+
+    struct TagItem
+    {
+        QString name;
+        int count = 0;
+    };
+
+    struct VaultSummary
+    {
+        int totalEntries = 0;
+        int totpEntries = 0;
+        int weakEntries = 0;
+        int expiredEntries = 0;
+        int recycledEntries = 0;
+    };
+
+    enum class SmartFilter
+    {
+        None,
+        AllItems,
+        WithTotp,
+        Weak,
+        Expired,
+        Tag,
+        RecycleBin
+    };
+
+    enum class SortOrder
+    {
+        Default,
+        TitleAsc,
+        TitleDesc,
+        ModifiedDesc,
+        CreatedDesc
+    };
+
+    struct EntryFilter
+    {
+        SmartFilter smart = SmartFilter::None;
+        QUuid groupId;
+        QString tag;
+        QString query;
+        bool onlyWithTotp = false;
+        bool onlyWithUrl = false;
+        SortOrder sort = SortOrder::Default;
+    };
+
+    struct CustomFieldEdit
+    {
+        std::optional<QString> originalKey;
+        QString key;
+        std::optional<QString> value;
+        bool protect = false;
+    };
+
+    struct EntryEdit
+    {
+        QMap<QString, QString> standardFields;
+        QList<CustomFieldEdit> customFields;
+        bool rememberCustomFieldOrder = false;
+        std::optional<QStringList> tags;
+        TotpEdit totp;
+    };
+
+    enum class ReferenceHandling
+    {
+        Keep,
+        Overwrite
+    };
+
+    struct PasswordOptions
+    {
+        int length = 24;
+        bool lower = true;
+        bool upper = true;
+        bool numbers = true;
+        bool symbols = true;
+        bool excludeLookAlike = true;
+    };
+
+    struct PassphraseOptions
+    {
+        int wordCount = 6;
+        QString separator = QStringLiteral("-");
+        int wordCase = 0;
+    };
+
+    explicit VaultSession(QObject* parent = nullptr);
+    ~VaultSession() override;
+
+    bool unlock(const QString& path, const QString& password, const QString& keyFile, QString* error);
+    bool adoptDatabase(const QSharedPointer<Database>& database, QString* error = nullptr);
+    void lock();
+    bool isUnlocked() const;
+    bool isBusy() const;
+    bool hasChanges() const;
+    bool canEdit() const;
+    bool recycleBinEnabled() const;
+    QString filePath() const;
+
+    /// Internal bridge returning the live Database for staged Classic dialogs.
+    QSharedPointer<Database> legacyDatabase() const;
+
+    QList<GroupItem> groups() const;
+    QUuid defaultCreateGroup(const QUuid& preferredGroup = {}) const;
+    QString defaultUserName() const;
+    QStringList tags() const;
+    VaultSummary summary() const;
+    QList<TagItem> tagItems() const;
+
+    QList<EntryItem> entries(const QUuid& group, const QString& query = {}) const;
+    QList<EntryItem> entries(const EntryFilter& filter) const;
+    EntryDetails details(const QUuid& entry) const;
+    QByteArray customIconData(const QUuid& iconUuid) const;
+    QString fieldValue(const QUuid& entry, const QString& key) const;
+    TotpCode totpCode(const QUuid& entry) const;
+    QUrl launchUrl(const QUuid& entry, QString* error = nullptr) const;
+
+    QUuid createEntry(const QUuid& group, const EntryEdit& edit, QString* error);
+    bool updateEntry(const QUuid& entry, const EntryEdit& edit, QString* error);
+    QUuid duplicateEntry(const QUuid& entry, QString* error);
+    int referenceCount(const QUuid& entry) const;
+    bool recycleEntry(const QUuid& entry, QString* error);
+    bool restoreEntry(const QUuid& entry, QString* error);
+    bool deleteEntryPermanently(const QUuid& entry, ReferenceHandling references, QString* error);
+    bool save(QString* error);
+    bool saveAs(const QString& filePath, QString* error);
+
+    static PasswordStrength evaluatePassword(const QString& password);
+    static PasswordOptions defaultPasswordOptions();
+    static QString generatePassword(const PasswordOptions& options, QString* error = nullptr);
+    static bool isPassphraseAvailable();
+    static QString generatePassphrase(const PassphraseOptions& options, QString* error = nullptr);
+
+signals:
+    void unlockedChanged(bool unlocked);
+
+private:
+    QSharedPointer<Database> m_database;
+    bool m_busy = false;
+    bool m_lockPending = false;
+};
+
+#endif // KEEPASSXC_VAULTSESSION_H

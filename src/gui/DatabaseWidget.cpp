@@ -33,6 +33,7 @@
 
 #include "autotype/AutoType.h"
 #include "core/AsyncTask.h"
+#include "core/DatabaseSave.h"
 #include "core/EntrySearcher.h"
 #include "core/Merger.h"
 #include "core/Tools.h"
@@ -2599,41 +2600,7 @@ bool DatabaseWidget::performSave(QString& errorMessage, const QString& fileName)
     }
     QApplication::processEvents();
 
-    Database::SaveAction saveAction = Database::Atomic;
-    if (!config()->get(Config::UseAtomicSaves).toBool()) {
-        if (config()->get(Config::UseDirectWriteSaves).toBool()) {
-            saveAction = Database::DirectWrite;
-        } else {
-            saveAction = Database::TempFile;
-        }
-    }
-
-    QString backupFilePath;
-    if (config()->get(Config::BackupBeforeSave).toBool()) {
-        backupFilePath = config()->get(Config::BackupFilePathPattern).toString();
-        // Fall back to default
-        if (backupFilePath.isEmpty()) {
-            backupFilePath = config()->getDefault(Config::BackupFilePathPattern).toString();
-        }
-
-        QFileInfo dbFileInfo(m_db->filePath());
-        backupFilePath = Tools::substituteBackupFilePath(backupFilePath, dbFileInfo.canonicalFilePath());
-        if (!backupFilePath.isNull()) {
-            // Note that we cannot guarantee that backupFilePath is actually a valid filename. QT currently provides
-            // no function for this. Moreover, we don't check if backupFilePath is a file and not a directory.
-            // If this isn't the case, just let the backup fail.
-            if (QDir::isRelativePath(backupFilePath)) {
-                backupFilePath = QDir::cleanPath(dbFileInfo.absolutePath() + QDir::separator() + backupFilePath);
-            }
-        }
-    }
-
-    bool ok;
-    if (fileName.isEmpty()) {
-        ok = m_db->save(saveAction, backupFilePath, &errorMessage);
-    } else {
-        ok = m_db->saveAs(fileName, saveAction, backupFilePath, &errorMessage);
-    }
+    const auto ok = saveDatabaseWithSettings(*m_db, fileName, &errorMessage);
 
     // Return control
     if (mainWindow) {

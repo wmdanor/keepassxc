@@ -1,0 +1,939 @@
+/*
+ *  Copyright (C) 2026 KeePassXC Team <team@keepassxc.org>
+ *
+ *  This program is free software: you can redistribute it and/or modify
+ *  it under the terms of the GNU General Public License as published by
+ *  the Free Software Foundation, either version 2 or (at your option)
+ *  version 3 of the License.
+ *
+ *  This program is distributed in the hope that it will be useful,
+ *  but WITHOUT ANY WARRANTY; without even the implied warranty of
+ *  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ *  GNU General Public License for more details.
+ *
+ *  You should have received a copy of the GNU General Public License
+ *  along with this program.  If not, see <http://www.gnu.org/licenses/>.
+ */
+
+#include "config-keepassx-tests.h"
+#include "core/Config.h"
+#include "core/CustomData.h"
+#include "core/Database.h"
+#include "core/Group.h"
+#include "core/Metadata.h"
+#include "core/Tools.h"
+#include "core/Totp.h"
+#include "core/VaultSession.h"
+#include "crypto/Crypto.h"
+#include "format/BitwardenReader.h"
+#include "format/OPUXReader.h"
+#include "mock/MockClock.h"
+
+#include <QDir>
+#include <QTemporaryDir>
+#include <QTest>
+
+namespace
+{
+    struct ClockResetGuard
+    {
+        ~ClockResetGuard()
+        {
+            MockClock::teardown();
+        }
+    };
+} // namespace
+
+class TestVaultSession : public QObject
+{
+    Q_OBJECT
+
+private slots:
+    void initTestCase();
+    void testTemplateRoundTrip();
+    void testBatchCustomFieldEdit();
+    void testImportedFields_data();
+    void testImportedFields();
+    void testConcurrentSave();
+    void testCreateDuplicateRecycleRestoreDelete();
+    void testTotpLifecycleAndPreservation();
+    void testPasswordGeneratorAndStrength();
+    void testLaunchUrlAndTags();
+    void testSmartFiltersIconsAndSorting();
+    void testAdoptDatabaseSaveAsAndLegacyBridge();
+
+private:
+    QTemporaryDir m_dir;
+    QSharedPointer<CompositeKey> m_key;
+};
+
+QTEST_GUILESS_MAIN(TestVaultSession)
+
+void TestVaultSession::initTestCase()
+{
+    QVERIFY(Crypto::init());
+    QVERIFY(m_dir.isValid());
+    Config::createConfigFromFile(m_dir.filePath("keepassxc.ini"));
+    m_key = QSharedPointer<CompositeKey>::create();
+    m_key->addKey(QSharedPointer<PasswordKey>::create("disposable"));
+}
+
+void TestVaultSession::testTemplateRoundTrip()
+{
+    const auto path = m_dir.filePath("templates.kdbx");
+    Database database;
+    QVERIFY(database.setKey(m_key));
+    auto* templates = new Group;
+    templates->setUuid(QUuid::createUuid());
+    templates->setName("Templates");
+    templates->setParent(database.rootGroup());
+    database.metadata()->setEntryTemplatesGroup(templates);
+
+    auto* definition = new Entry;
+    definition->setUuid(QUuid::createUuid());
+    definition->setGroup(templates);
+    definition->setTitle("Equipment");
+    definition->attributes()->set("_etm_template", "1");
+    definition->attributes()->set("_etm_position_AssetID", "1");
+    definition->attributes()->set("_etm_title_AssetID", "Asset ID");
+    definition->attributes()->set("_etm_type_AssetID", "Inline");
+    auto* child = new Group;
+    child->setUuid(QUuid::createUuid());
+    child->setName("Inventory");
+    child->setParent(database.rootGroup());
+
+    auto* entry = new Entry;
+    entry->setUuid(QUuid::createUuid());
+    entry->setGroup(child);
+    entry->setTitle("Disposable item");
+    const auto uuid = entry->uuid();
+    const auto root = database.rootGroup()->uuid();
+    const auto group = child->uuid();
+    const auto link = QString::fromLatin1(definition->uuid().toRfc4122().toHex().toUpper());
+    entry->attributes()->set("_etm_template_uuid", link);
+    entry->attributes()->set("AssetID", "A-100");
+    entry->attributes()->set("Unknown Mobile Field", "keep me", true);
+    entry->customData()->set("other-client", "metadata");
+    QString error;
+    QVERIFY2(database.saveAs(path, Database::Atomic, {}, &error), qPrintable(error));
+
+    VaultSession session;
+    QVERIFY(!session.unlock(path, "wrong", {}, &error));
+    QVERIFY(!session.isUnlocked());
+    QVERIFY2(session.unlock(path, "disposable", {}, &error), qPrintable(error));
+    QCOMPARE(session.groups().size(), 3);
+    QVERIFY(session.entries(root).isEmpty());
+    const auto browsed = session.entries(group);
+    QCOMPARE(browsed.size(), 1);
+    QCOMPARE(browsed.first().id, uuid);
+    const auto matches = session.entries(root, "title:disposable");
+    QCOMPARE(matches.size(), 1);
+    QCOMPARE(matches.first().id, uuid);
+    QVERIFY(session.entries(root, "title:missing").isEmpty());
+    QVERIFY(session.entries(root, "attribute:\"keep me\"").isEmpty());
+
+    const auto details = session.details(uuid);
+    QCOMPARE(details.templateName, "Equipment");
+    QCOMPARE(details.fields.size(), 7);
+    QCOMPARE(details.fields.at(5).label, "Asset ID");
+    QCOMPARE(details.fields.at(6).key, "Unknown Mobile Field");
+    QVERIFY(details.fields.at(6).protectedValue);
+    QVERIFY(details.fields.at(6).value.isEmpty());
+
+    VaultSession::EntryEdit edit;
+    edit.customFields = {{QString("AssetID"), "Renamed template field", QString("bad"), false},
+                         {QString("Unknown Mobile Field"), "Unknown Mobile Field", std::nullopt, true}};
+    QVERIFY(!session.updateEntry(uuid, edit, &error));
+    QCOMPARE(session.fieldValue(uuid, "AssetID"), "A-100");
+    edit.customFields[0] = {QString("AssetID"), "AssetID", QString("A-200"), false};
+    edit.customFields.append({std::nullopt, "Service PIN", QString("4321"), true});
+    QVERIFY2(session.updateEntry(uuid, edit, &error), qPrintable(error));
+    QVERIFY2(session.save(&error), qPrintable(error));
+    session.lock();
+    QVERIFY(!session.isUnlocked());
+    QVERIFY(session.groups().isEmpty());
+    QVERIFY(session.fieldValue(uuid, "Unknown Mobile Field").isEmpty());
+
+    Database reopened;
+    QVERIFY2(reopened.open(path, m_key, &error), qPrintable(error));
+    const auto* saved = reopened.rootGroup()->findEntryByUuid(uuid);
+    QVERIFY(saved);
+    QCOMPARE(saved->attributes()->value("AssetID"), "A-200");
+    QCOMPARE(saved->attributes()->value("Unknown Mobile Field"), "keep me");
+    QVERIFY(saved->attributes()->isProtected("Unknown Mobile Field"));
+    QCOMPARE(saved->attributes()->value("Service PIN"), "4321");
+    QVERIFY(saved->attributes()->isProtected("Service PIN"));
+    QCOMPARE(saved->attributes()->value("_etm_template_uuid"), link);
+    QCOMPARE(saved->customData()->value("other-client"), "metadata");
+    QCOMPARE(saved->historyItems().last()->attributes()->value("AssetID"), "A-100");
+    const auto* savedGroup = reopened.metadata()->entryTemplatesGroup();
+    QVERIFY(savedGroup);
+    QCOMPARE(savedGroup->uuid(), templates->uuid());
+    QCOMPARE(savedGroup->entries().first()->attributes()->value("_etm_type_AssetID"), "Inline");
+}
+
+void TestVaultSession::testBatchCustomFieldEdit()
+{
+    const auto path = m_dir.filePath("field-editor.kdbx");
+    Database database;
+    QVERIFY(database.setKey(m_key));
+    auto* entry = new Entry;
+    const auto id = QUuid::createUuid();
+    entry->setUuid(id);
+    entry->setGroup(database.rootGroup());
+    entry->attributes()->set("Old name", "fixture secret", true);
+    entry->attributes()->set("Delete me", "fixture");
+    entry->attributes()->set("Unchanged", "some text");
+    entry->attributes()->set("_etm_unrecognized", "untouched", true);
+    QString error;
+    QVERIFY2(database.saveAs(path, Database::Atomic, {}, &error), qPrintable(error));
+
+    VaultSession session;
+    QVERIFY2(session.unlock(path, "disposable", {}, &error), qPrintable(error));
+    VaultSession::EntryEdit edit;
+    edit.standardFields.insert("Title", "Edited");
+    edit.customFields = {{std::nullopt, "Z field", QString("new value"), false},
+                         {QString("Old name"), "Renamed", std::nullopt, true},
+                         {std::nullopt, "A field", QString("protected value"), true},
+                         {QString("Unchanged"), "Unchanged", std::nullopt, false}};
+    edit.rememberCustomFieldOrder = true;
+    auto invalid = edit;
+    invalid.customFields[2].key = "Z field";
+    QVERIFY(!session.updateEntry(id, invalid, &error));
+    QVERIFY(!session.hasChanges());
+    QCOMPARE(session.fieldValue(id, "Delete me"), "fixture");
+    invalid.customFields[2].key = "_etm_unrecognized";
+    QVERIFY(!session.updateEntry(id, invalid, &error));
+    QVERIFY(!session.hasChanges());
+
+    QVERIFY2(session.updateEntry(id, edit, &error), qPrintable(error));
+    QVERIFY2(session.save(&error), qPrintable(error));
+    session.lock();
+    QVERIFY2(session.unlock(path, "disposable", {}, &error), qPrintable(error));
+    QStringList order;
+    for (const auto& field : session.details(id).fields) {
+        if (field.custom) {
+            order.append(field.key);
+        }
+    }
+    QCOMPARE(order, (QStringList{"Z field", "Renamed", "A field", "Unchanged"}));
+    QCOMPARE(session.fieldValue(id, "Title"), "Edited");
+    QCOMPARE(session.fieldValue(id, "Renamed"), "fixture secret");
+    QCOMPARE(session.fieldValue(id, "A field"), "protected value");
+    QCOMPARE(session.fieldValue(id, "Z field"), "new value");
+    QVERIFY(session.fieldValue(id, "Delete me").isEmpty());
+    QVERIFY(session.fieldValue(id, "Old name").isEmpty());
+
+    Database reopened;
+    QVERIFY2(reopened.open(path, m_key, &error), qPrintable(error));
+    const auto* saved = reopened.rootGroup()->findEntryByUuid(id);
+    QVERIFY(saved);
+    QVERIFY(saved->attributes()->isProtected("Renamed"));
+    QVERIFY(saved->attributes()->isProtected("A field"));
+    QVERIFY(saved->attributes()->isProtected("_etm_unrecognized"));
+    QCOMPARE(saved->attributes()->value("_etm_unrecognized"), "untouched");
+    QCOMPARE(saved->historyItems().size(), 1);
+    QVERIFY(saved->historyItems().first()->attributes()->hasKey("Delete me"));
+}
+
+void TestVaultSession::testImportedFields_data()
+{
+    QTest::addColumn<bool>("opux");
+    QTest::addColumn<QString>("entryPath");
+    QTest::addColumn<QString>("field");
+    QTest::addColumn<QString>("originalValue");
+    QTest::newRow("1Password") << true << "/Personal/Credit Card" << "Credit Card Fields_verification number" << "123";
+    QTest::newRow("Bitwarden") << false << "/Second Folder/Card Name" << "card_code" << "123";
+}
+
+void TestVaultSession::testImportedFields()
+{
+    QFETCH(bool, opux);
+    QFETCH(QString, entryPath);
+    QFETCH(QString, field);
+    QFETCH(QString, originalValue);
+    const QDir fixtures(KEEPASSX_TEST_DATA_DIR);
+    const auto path = m_dir.filePath(opux ? "opux.kdbx" : "bitwarden.kdbx");
+    OPUXReader opuxReader;
+    BitwardenReader bitwardenReader;
+    const auto source = opux ? opuxReader.convert(fixtures.filePath("1PasswordExport.1pux"))
+                             : bitwardenReader.convert(fixtures.filePath("bitwarden_export.json"));
+    QVERIFY(source);
+    const auto* imported = source->rootGroup()->findEntryByPath(entryPath);
+    QVERIFY(imported);
+    QCOMPARE(imported->attributes()->value(field), originalValue);
+    QVERIFY(imported->attributes()->isProtected(field));
+    const auto id = imported->uuid();
+    QString error;
+    QVERIFY(source->setKey(m_key));
+    QVERIFY2(source->saveAs(path, Database::Atomic, {}, &error), qPrintable(error));
+
+    VaultSession session;
+    QVERIFY2(session.unlock(path, "disposable", {}, &error), qPrintable(error));
+    VaultSession::EntryEdit edit;
+    for (const auto& current : session.details(id).fields) {
+        if (!current.custom) {
+            continue;
+        }
+        const auto value = current.key == field ? std::optional<QString>(QString("765")) : std::nullopt;
+        edit.customFields.append({current.key, current.key, value, current.protectedValue});
+    }
+    QVERIFY2(session.updateEntry(id, edit, &error), qPrintable(error));
+    QVERIFY2(session.save(&error), qPrintable(error));
+    session.lock();
+    Database saved;
+    QVERIFY2(saved.open(path, m_key, &error), qPrintable(error));
+    const auto* entry = saved.rootGroup()->findEntryByUuid(id);
+    QVERIFY(entry);
+    QCOMPARE(entry->attributes()->keys(), imported->attributes()->keys());
+    for (const auto& key : imported->attributes()->customKeys()) {
+        QCOMPARE(entry->attributes()->value(key), key == field ? QString("765") : imported->attributes()->value(key));
+        QCOMPARE(entry->attributes()->isProtected(key), imported->attributes()->isProtected(key));
+    }
+}
+
+void TestVaultSession::testConcurrentSave()
+{
+    const auto path = m_dir.filePath("conflict.kdbx");
+    Database database;
+    QVERIFY(database.setKey(m_key));
+    auto* entry = new Entry;
+    entry->setUuid(QUuid::createUuid());
+    entry->setTitle("Original");
+    entry->setGroup(database.rootGroup());
+    QString error;
+    QVERIFY2(database.saveAs(path, Database::Atomic, {}, &error), qPrintable(error));
+
+    VaultSession session;
+    QVERIFY2(session.unlock(path, "disposable", {}, &error), qPrintable(error));
+    VaultSession::EntryEdit edit;
+    edit.standardFields.insert("Title", "Modern edit");
+    QVERIFY2(session.updateEntry(entry->uuid(), edit, &error), qPrintable(error));
+    entry->setTitle("External edit");
+    QVERIFY2(database.save(Database::Atomic, {}, &error), qPrintable(error));
+    QVERIFY(!session.save(&error));
+    QVERIFY(session.hasChanges());
+    QCOMPARE(session.fieldValue(entry->uuid(), "Title"), "Modern edit");
+
+    Database reopened;
+    QVERIFY2(reopened.open(path, m_key, &error), qPrintable(error));
+    QCOMPARE(reopened.rootGroup()->findEntryByUuid(entry->uuid())->title(), "External edit");
+}
+
+void TestVaultSession::testCreateDuplicateRecycleRestoreDelete()
+{
+    const auto path = m_dir.filePath("crud.kdbx");
+    Database database;
+    QVERIFY(database.setKey(m_key));
+    database.metadata()->setDefaultUserName("default-user");
+    auto* workGroup = new Group;
+    workGroup->setUuid(QUuid::createUuid());
+    workGroup->setName("Work");
+    workGroup->setParent(database.rootGroup());
+    const auto workId = workGroup->uuid();
+    QString error;
+    QVERIFY2(database.saveAs(path, Database::Atomic, {}, &error), qPrintable(error));
+
+    VaultSession session;
+    QVERIFY2(session.unlock(path, "disposable", {}, &error), qPrintable(error));
+    QCOMPARE(session.defaultUserName(), QString("default-user"));
+    QCOMPARE(session.defaultCreateGroup(workId), workId);
+
+    // Invalid creates must fail cleanly without dirtying the database.
+    VaultSession::EntryEdit badEdit;
+    badEdit.standardFields.insert("Title", "Should fail");
+    badEdit.customFields.append({std::nullopt, "", QString("val"), false});
+    QVERIFY(session.createEntry(workId, badEdit, &error).isNull());
+    QVERIFY(!session.hasChanges());
+    QVERIFY(session.entries(workId).isEmpty());
+
+    VaultSession::EntryEdit createEdit;
+    createEdit.standardFields.insert("Title", "Primary Account");
+    createEdit.standardFields.insert("Password", "Tr0ub4dor&3!Extra");
+    createEdit.standardFields.insert("URL", "https://example.org");
+    createEdit.standardFields.insert("Notes", "Created in Modern");
+    createEdit.customFields.append({std::nullopt, "Account ID", QString("ACC-42"), false});
+    createEdit.customFields.append({std::nullopt, "Recovery Pin", QString("9876"), true});
+    createEdit.tags = QStringList{"work", "sso"};
+    createEdit.totp.action = VaultSession::TotpEdit::Action::Set;
+    createEdit.totp.secretOrUri = QString("GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ");
+
+    const auto createdId = session.createEntry(workId, createEdit, &error);
+    QVERIFY2(!createdId.isNull(), qPrintable(error));
+    QVERIFY(session.hasChanges());
+    QCOMPARE(session.tags(), (QStringList{"sso", "work"}));
+
+    const auto createdDetails = session.details(createdId);
+    QCOMPARE(createdDetails.groupId, workId);
+    QVERIFY(!createdDetails.recycled);
+    QCOMPARE(createdDetails.tags, (QStringList{"sso", "work"}));
+    QVERIFY(createdDetails.totp.configured);
+    QVERIFY(createdDetails.totp.valid);
+    QVERIFY(createdDetails.passwordStrength.entropy > 0.0);
+    QCOMPARE(session.fieldValue(createdId, "UserName"), QString("default-user"));
+    QCOMPARE(session.fieldValue(createdId, "Password"), QString("Tr0ub4dor&3!Extra"));
+    QCOMPARE(session.fieldValue(createdId, "Recovery Pin"), QString("9876"));
+
+    QVERIFY2(session.save(&error), qPrintable(error));
+    {
+        Database checkDb;
+        QVERIFY2(checkDb.open(path, m_key, &error), qPrintable(error));
+        const auto* saved = checkDb.rootGroup()->findEntryByUuid(createdId);
+        QVERIFY(saved);
+        QCOMPARE(saved->historyItems().size(), 0);
+        QCOMPARE(saved->title(), QString("Primary Account"));
+        QCOMPARE(saved->username(), QString("default-user"));
+        QCOMPARE(saved->password(), QString("Tr0ub4dor&3!Extra"));
+        QCOMPARE(saved->attributes()->value("Recovery Pin"), QString("9876"));
+        QVERIFY(saved->attributes()->isProtected("Recovery Pin"));
+        QVERIFY(saved->hasValidTotp());
+    }
+
+    // Duplicate entry
+    const auto clonedId = session.duplicateEntry(createdId, &error);
+    QVERIFY2(!clonedId.isNull(), qPrintable(error));
+    QVERIFY(clonedId != createdId);
+    QCOMPARE(session.fieldValue(clonedId, "Title"), QString("Primary Account - Clone"));
+    QCOMPARE(session.fieldValue(clonedId, "Recovery Pin"), QString("9876"));
+    QVERIFY(session.details(clonedId).totp.valid);
+
+    // Create another entry referencing the primary entry's password.
+    VaultSession::EntryEdit refEdit;
+    refEdit.standardFields.insert("Title", "Referencing Service");
+    refEdit.standardFields.insert("Password", QString("{REF:P@I:%1}").arg(Tools::uuidToHex(createdId).toUpper()));
+    const auto refId = session.createEntry(workId, refEdit, &error);
+    QVERIFY2(!refId.isNull(), qPrintable(error));
+    QCOMPARE(session.referenceCount(createdId), 1);
+
+    // Recycle primary entry
+    QVERIFY2(session.recycleEntry(createdId, &error), qPrintable(error));
+    QUuid recycleBinId;
+    for (const auto& group : session.groups()) {
+        if (group.isRecycleBin) {
+            recycleBinId = group.id;
+        }
+    }
+    QVERIFY(!recycleBinId.isNull());
+    QCOMPARE(session.defaultCreateGroup(recycleBinId), session.groups().first().id);
+
+    const auto recycledDetails = session.details(createdId);
+    QCOMPARE(recycledDetails.groupId, recycleBinId);
+    QVERIFY(recycledDetails.recycled);
+    QVERIFY(recycledDetails.canRestore);
+
+    // Creating directly inside the Recycle Bin must fail.
+    QVERIFY(session.createEntry(recycleBinId, createEdit, &error).isNull());
+
+    // Restore back to Work group
+    QVERIFY2(session.restoreEntry(createdId, &error), qPrintable(error));
+    const auto restoredDetails = session.details(createdId);
+    QCOMPARE(restoredDetails.groupId, workId);
+    QVERIFY(!restoredDetails.recycled);
+    QVERIFY(!restoredDetails.canRestore);
+
+    // Permanently delete with Overwrite reference handling
+    QVERIFY2(session.deleteEntryPermanently(createdId, VaultSession::ReferenceHandling::Overwrite, &error),
+             qPrintable(error));
+    QCOMPARE(session.fieldValue(refId, "Password"), QString("Tr0ub4dor&3!Extra"));
+    QVERIFY(session.details(createdId).groupId.isNull());
+
+    QVERIFY2(session.save(&error), qPrintable(error));
+    session.lock();
+
+    Database reopened;
+    QVERIFY2(reopened.open(path, m_key, &error), qPrintable(error));
+    QVERIFY(!reopened.rootGroup()->findEntryByUuid(createdId));
+    QVERIFY(reopened.containsDeletedObject(createdId));
+    const auto* reopenedRef = reopened.rootGroup()->findEntryByUuid(refId);
+    QVERIFY(reopenedRef);
+    QCOMPARE(reopenedRef->password(), QString("Tr0ub4dor&3!Extra"));
+}
+
+void TestVaultSession::testTotpLifecycleAndPreservation()
+{
+    ClockResetGuard clockGuard;
+    auto* clock = new MockClock(QDateTime::fromSecsSinceEpoch(59, Qt::UTC));
+    MockClock::setup(clock);
+
+    const auto path = m_dir.filePath("totp.kdbx");
+    Database database;
+    QVERIFY(database.setKey(m_key));
+    auto* entry = new Entry;
+    entry->setUuid(QUuid::createUuid());
+    entry->setGroup(database.rootGroup());
+    entry->setTitle("TOTP Entry");
+    entry->setUsername("alice");
+    const auto id = entry->uuid();
+
+    auto* kp2Entry = new Entry;
+    kp2Entry->setUuid(QUuid::createUuid());
+    kp2Entry->setGroup(database.rootGroup());
+    kp2Entry->setTitle("KeePass2 Entry");
+    kp2Entry->attributes()->set(Totp::KP2_TOTP_SECRET, "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ", true);
+    kp2Entry->attributes()->set(Totp::KP2_TOTP_ALGORITHM, "HMAC-SHA-1");
+    kp2Entry->attributes()->set(Totp::KP2_TOTP_LENGTH, "6");
+    kp2Entry->attributes()->set(Totp::KP2_TOTP_PERIOD, "30");
+    const auto kp2Id = kp2Entry->uuid();
+
+    QString error;
+    QVERIFY2(database.saveAs(path, Database::Atomic, {}, &error), qPrintable(error));
+
+    VaultSession session;
+    QVERIFY2(session.unlock(path, "disposable", {}, &error), qPrintable(error));
+
+    // Set RFC 6238 secret and test countdown + rollover
+    VaultSession::EntryEdit edit;
+    edit.totp.action = VaultSession::TotpEdit::Action::Set;
+    edit.totp.secretOrUri = QString("GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ");
+    QVERIFY2(session.updateEntry(id, edit, &error), qPrintable(error));
+
+    const auto codeAt59 = session.totpCode(id);
+    QVERIFY(codeAt59.valid);
+    QCOMPARE(codeAt59.code, QString("287082"));
+    QCOMPARE(codeAt59.remainingSeconds, 1u);
+    QCOMPARE(codeAt59.stepSeconds, 30u);
+
+    clock->advanceSecond(1); // t = 60
+    const auto codeAt60 = session.totpCode(id);
+    QVERIFY(codeAt60.valid);
+    QVERIFY(codeAt60.code != codeAt59.code);
+    QCOMPARE(codeAt60.remainingSeconds, 30u);
+
+    // TOTP attributes must be hidden from EntryDetails::fields and fieldValue(), and blocked as custom fields
+    for (const auto& field : session.details(id).fields) {
+        QVERIFY(field.key != Totp::ATTRIBUTE_OTP);
+        QVERIFY(field.key != Totp::ATTRIBUTE_SEED);
+        QVERIFY(field.key != Totp::ATTRIBUTE_SETTINGS);
+    }
+    QVERIFY(session.fieldValue(id, Totp::ATTRIBUTE_OTP).isEmpty());
+
+    VaultSession::EntryEdit reservedFieldEdit;
+    reservedFieldEdit.customFields.append({std::nullopt, Totp::ATTRIBUTE_OTP, QString("hack"), true});
+    QVERIFY(!session.updateEntry(id, reservedFieldEdit, &error));
+
+    // Invalid Base32 must fail without mutating existing TOTP
+    VaultSession::EntryEdit invalidTotp;
+    invalidTotp.totp.action = VaultSession::TotpEdit::Action::Set;
+    invalidTotp.totp.secretOrUri = QString("NOT-VALID-0189!");
+    QVERIFY(!session.updateEntry(id, invalidTotp, &error));
+    QCOMPARE(session.totpCode(id).code, codeAt60.code);
+
+    // Combined standard + custom + tags + Steam TOTP update must produce exactly 1 history item (no nested beginUpdate)
+    VaultSession::EntryEdit combined;
+    combined.standardFields.insert("Notes", "Updated notes");
+    combined.customFields.append({std::nullopt, "Note2", QString("extra"), false});
+    combined.tags = QStringList{"2fa"};
+    combined.totp.action = VaultSession::TotpEdit::Action::Set;
+    combined.totp.secretOrUri = QString("63BEDWCQZKTQWPESARIERL5DTTQFCJTK");
+    combined.totp.steam = true;
+    QVERIFY2(session.updateEntry(id, combined, &error), qPrintable(error));
+
+    const auto steamDetails = session.details(id);
+    QVERIFY(steamDetails.totp.valid);
+    QVERIFY(steamDetails.totp.steam);
+    QCOMPARE(steamDetails.totp.digits, 5u);
+    const auto steamCode = session.totpCode(id);
+    QVERIFY(steamCode.valid);
+    QVERIFY(steamCode.steam);
+    QCOMPARE(steamCode.code.size(), 5);
+
+    // Editing custom fields with Keep must preserve TOTP and otpauth:// import works
+    VaultSession::EntryEdit keepTotp;
+    keepTotp.customFields.append({std::nullopt, "Note2", QString("still extra"), false});
+    QVERIFY2(session.updateEntry(id, keepTotp, &error), qPrintable(error));
+    QVERIFY(session.details(id).totp.valid);
+    QVERIFY(session.details(id).totp.steam);
+
+    VaultSession::EntryEdit uriEdit;
+    uriEdit.totp.action = VaultSession::TotpEdit::Action::Set;
+    uriEdit.totp.secretOrUri =
+        QString("otpauth://totp/"
+                "Acme:alice@example.com?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ&digits=8&period=30&algorithm=SHA256");
+    QVERIFY2(session.updateEntry(id, uriEdit, &error), qPrintable(error));
+    QCOMPARE(session.details(id).totp.digits, 8u);
+    QCOMPARE(session.details(id).totp.algorithm, static_cast<int>(Totp::Sha256));
+
+    // KeePass2 format entry must parse, preserve on Keep, and remove cleanly on Remove
+    QVERIFY(session.details(kp2Id).totp.valid);
+    for (const auto& field : session.details(kp2Id).fields) {
+        QVERIFY(!field.key.startsWith(QStringLiteral("TimeOtp-")));
+    }
+    VaultSession::EntryEdit kp2Keep;
+    kp2Keep.standardFields.insert("Notes", "keep kp2 totp");
+    QVERIFY2(session.updateEntry(kp2Id, kp2Keep, &error), qPrintable(error));
+    QVERIFY(session.details(kp2Id).totp.valid);
+
+    VaultSession::EntryEdit removeTotp;
+    removeTotp.totp.action = VaultSession::TotpEdit::Action::Remove;
+    QVERIFY2(session.updateEntry(kp2Id, removeTotp, &error), qPrintable(error));
+    QVERIFY(!session.details(kp2Id).totp.configured);
+    QVERIFY(!session.totpCode(kp2Id).valid);
+
+    QVERIFY2(session.save(&error), qPrintable(error));
+    session.lock();
+
+    Database reopened;
+    QVERIFY2(reopened.open(path, m_key, &error), qPrintable(error));
+    const auto* saved = reopened.rootGroup()->findEntryByUuid(id);
+    QVERIFY(saved);
+    QVERIFY(saved->hasValidTotp());
+    // 4 successful updateEntry calls on `id` -> 4 history items (each update adds 1, not 2!)
+    QCOMPARE(saved->historyItems().size(), 4);
+    const auto* savedKp2 = reopened.rootGroup()->findEntryByUuid(kp2Id);
+    QVERIFY(savedKp2);
+    QVERIFY(!savedKp2->hasTotp());
+    QVERIFY(!savedKp2->attributes()->contains(Totp::KP2_TOTP_SECRET));
+}
+
+void TestVaultSession::testPasswordGeneratorAndStrength()
+{
+    QCOMPARE(VaultSession::evaluatePassword(QString()).quality, VaultSession::PasswordStrength::Quality::Empty);
+    const auto weak = VaultSession::evaluatePassword(QStringLiteral("password"));
+    QVERIFY(weak.quality == VaultSession::PasswordStrength::Quality::Bad
+            || weak.quality == VaultSession::PasswordStrength::Quality::Poor
+            || weak.quality == VaultSession::PasswordStrength::Quality::Weak);
+    const auto strong = VaultSession::evaluatePassword(QStringLiteral("cV9$mK2!pL8@qR4#zW7^xN5&"));
+    QCOMPARE(strong.quality, VaultSession::PasswordStrength::Quality::Excellent);
+    QVERIFY(strong.entropy > 80.0);
+
+    VaultSession::PasswordOptions opts;
+    opts.length = 8;
+    opts.lower = true;
+    opts.upper = true;
+    opts.numbers = true;
+    opts.symbols = true;
+    opts.excludeLookAlike = true;
+    QString error;
+    const auto shortWithAll = VaultSession::generatePassword(opts, &error);
+    QCOMPARE(shortWithAll.size(), 8);
+
+    opts.length = 32;
+    opts.symbols = false;
+    const auto alnum = VaultSession::generatePassword(opts, &error);
+    QCOMPARE(alnum.size(), 32);
+    for (const QChar ch : alnum) {
+        QVERIFY(ch.isLetterOrNumber());
+        QVERIFY(ch != 'l' && ch != 'I' && ch != 'O' && ch != '0' && ch != '1');
+    }
+
+    VaultSession::PasswordOptions invalidOpts;
+    invalidOpts.lower = false;
+    invalidOpts.upper = false;
+    invalidOpts.numbers = false;
+    invalidOpts.symbols = false;
+    QVERIFY(VaultSession::generatePassword(invalidOpts, &error).isEmpty());
+    QVERIFY(!error.isEmpty());
+
+    if (VaultSession::isPassphraseAvailable()) {
+        VaultSession::PassphraseOptions phraseOpts;
+        phraseOpts.wordCount = 5;
+        phraseOpts.separator = QStringLiteral("-");
+        phraseOpts.wordCase = 2; // UPPERCASE
+        const auto phrase = VaultSession::generatePassphrase(phraseOpts, &error);
+        const auto parts = phrase.split(QLatin1Char('-'));
+        QCOMPARE(parts.size(), 5);
+        QCOMPARE(phrase, phrase.toUpper());
+    }
+}
+
+void TestVaultSession::testLaunchUrlAndTags()
+{
+    const auto path = m_dir.filePath("urls-tags.kdbx");
+    Database database;
+    QVERIFY(database.setKey(m_key));
+    const auto rootId = database.rootGroup()->uuid();
+    QString error;
+    QVERIFY2(database.saveAs(path, Database::Atomic, {}, &error), qPrintable(error));
+
+    VaultSession session;
+    QVERIFY2(session.unlock(path, "disposable", {}, &error), qPrintable(error));
+
+    const auto makeEntry = [&](const QString& title, const QString& url, const QStringList& tags) {
+        VaultSession::EntryEdit edit;
+        edit.standardFields.insert("Title", title);
+        edit.standardFields.insert("URL", url);
+        edit.tags = tags;
+        return session.createEntry(rootId, edit, &error);
+    };
+
+    const auto httpsId = makeEntry("HTTPS", "https://example.com/login", {"Work", "alpha", "Work"});
+    const auto httpId = makeEntry("Local", "http://localhost:8080/auth", {"local"});
+    const auto bareId = makeEntry("Bare", "example.org", {});
+    const auto cmdId = makeEntry("Cmd", "cmd://echo hi", {});
+    const auto kdbxId = makeEntry("Kdbx", "kdbx://other.kdbx", {});
+    const auto fileId = makeEntry("File", "file:///etc/passwd", {});
+    const auto jsId = makeEntry("JS", "javascript:alert(1)", {});
+
+    QCOMPARE(session.launchUrl(httpsId, &error), QUrl("https://example.com/login"));
+    QCOMPARE(session.launchUrl(httpId, &error), QUrl("http://localhost:8080/auth"));
+    QCOMPARE(session.launchUrl(bareId, &error), QUrl("https://example.org"));
+
+    QVERIFY(!session.launchUrl(cmdId, &error).isValid());
+    QVERIFY(!session.launchUrl(kdbxId, &error).isValid());
+    QVERIFY(!session.launchUrl(fileId, &error).isValid());
+    QVERIFY(!session.launchUrl(jsId, &error).isValid());
+
+    QCOMPARE(session.details(httpsId).tags, (QStringList{"Work", "alpha"}));
+    QCOMPARE(session.tags(), (QStringList{"alpha", "local", "Work"}));
+    const auto workMatches = session.entries(rootId, "tags:Work");
+    QCOMPARE(workMatches.size(), 1);
+    QCOMPARE(workMatches.first().id, httpsId);
+
+    QVERIFY2(session.save(&error), qPrintable(error));
+    session.lock();
+
+    Database reopened;
+    QVERIFY2(reopened.open(path, m_key, &error), qPrintable(error));
+    QCOMPARE(reopened.rootGroup()->findEntryByUuid(httpsId)->tagList(), (QStringList{"Work", "alpha"}));
+}
+
+void TestVaultSession::testSmartFiltersIconsAndSorting()
+{
+    const auto path = m_dir.filePath("filters-icons.kdbx");
+    Database database;
+    QVERIFY(database.setKey(m_key));
+
+    const QByteArray samplePng = QByteArray::fromBase64(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO7+fX8AAAAASUVORK5CYII=");
+    const auto customIconId = QUuid::createUuid();
+    database.metadata()->addCustomIcon(customIconId, samplePng, QStringLiteral("CustomBadge"));
+
+    auto* work = new Group;
+    work->setUuid(QUuid::createUuid());
+    work->setName(QStringLiteral("Work"));
+    work->setIcon(42);
+    work->setParent(database.rootGroup());
+
+    auto* templates = new Group;
+    templates->setUuid(QUuid::createUuid());
+    templates->setName(QStringLiteral("Templates"));
+    templates->setParent(database.rootGroup());
+    database.metadata()->setEntryTemplatesGroup(templates);
+
+    auto* tmplEntry = new Entry;
+    tmplEntry->setUuid(QUuid::createUuid());
+    tmplEntry->setTitle(QStringLiteral("Template Definition"));
+    tmplEntry->attributes()->set(QStringLiteral("_etm_template"), QStringLiteral("1"));
+    tmplEntry->setGroup(templates);
+
+    const auto now = QDateTime::currentDateTimeUtc();
+
+    auto* alpha = new Entry;
+    alpha->setUuid(QUuid::createUuid());
+    alpha->setTitle(QStringLiteral("Alpha Service"));
+    alpha->setUsername(QStringLiteral("alpha@example.com"));
+    alpha->setPassword(QStringLiteral("k9#Vp4!xQ7@mR2$zL8wN"));
+    alpha->setUrl(QStringLiteral("https://alpha.example"));
+    alpha->setTags(QStringLiteral("work, dev"));
+    alpha->setTotp(Totp::createSettings(QStringLiteral("GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ")));
+    alpha->setIcon(customIconId);
+    {
+        TimeInfo ti = alpha->timeInfo();
+        ti.setCreationTime(now.addDays(-3));
+        ti.setLastModificationTime(now.addDays(-1));
+        alpha->setTimeInfo(ti);
+    }
+    alpha->setGroup(work);
+
+    auto* beta = new Entry;
+    beta->setUuid(QUuid::createUuid());
+    beta->setTitle(QStringLiteral("Beta Legacy"));
+    beta->setUsername(QStringLiteral("beta@example.com"));
+    beta->setPassword(QStringLiteral("123456"));
+    beta->setUrl(QStringLiteral("https://beta.example"));
+    beta->setIcon(19);
+    {
+        TimeInfo ti = beta->timeInfo();
+        ti.setExpires(true);
+        ti.setExpiryTime(now.addDays(-2));
+        ti.setCreationTime(now.addDays(-1));
+        ti.setLastModificationTime(now.addDays(-3));
+        beta->setTimeInfo(ti);
+    }
+    beta->setGroup(database.rootGroup());
+
+    auto* gamma = new Entry;
+    gamma->setUuid(QUuid::createUuid());
+    gamma->setTitle(QStringLiteral("gamma Notes"));
+    gamma->setUsername(QStringLiteral("gamma"));
+    gamma->setPassword(QStringLiteral("q8@M3!nV6#pL9$xR4zT2"));
+    gamma->setTags(QStringLiteral("work"));
+    {
+        TimeInfo ti = gamma->timeInfo();
+        ti.setCreationTime(now.addDays(-2));
+        ti.setLastModificationTime(now);
+        gamma->setTimeInfo(ti);
+    }
+    gamma->setGroup(database.rootGroup());
+
+    auto* recycled = new Entry;
+    recycled->setUuid(QUuid::createUuid());
+    recycled->setTitle(QStringLiteral("Old Secret"));
+    recycled->setPassword(QStringLiteral("password"));
+    recycled->setGroup(database.rootGroup());
+    database.recycleEntry(recycled);
+
+    QString error;
+    QVERIFY2(database.saveAs(path, Database::Atomic, {}, &error), qPrintable(error));
+
+    VaultSession session;
+    QVERIFY2(session.unlock(path, "disposable", {}, &error), qPrintable(error));
+
+    const auto stats = session.summary();
+    QCOMPARE(stats.totalEntries, 3);
+    QCOMPARE(stats.totpEntries, 1);
+    QCOMPARE(stats.weakEntries, 1);
+    QCOMPARE(stats.expiredEntries, 1);
+    QCOMPARE(stats.recycledEntries, 1);
+
+    const auto tags = session.tagItems();
+    QCOMPARE(tags.size(), 2);
+    QCOMPARE(tags.at(0).name, QStringLiteral("dev"));
+    QCOMPARE(tags.at(0).count, 1);
+    QCOMPARE(tags.at(1).name, QStringLiteral("work"));
+    QCOMPARE(tags.at(1).count, 2);
+
+    const auto groups = session.groups();
+    bool sawWork = false;
+    bool sawTemplates = false;
+    bool sawBin = false;
+    for (const auto& group : groups) {
+        if (group.id == work->uuid()) {
+            sawWork = true;
+            QCOMPARE(group.iconNumber, 42);
+            QCOMPARE(group.entryCount, 1);
+            QVERIFY(!group.isTemplatesGroup);
+        } else if (group.id == templates->uuid()) {
+            sawTemplates = true;
+            QVERIFY(group.isTemplatesGroup);
+            QCOMPARE(group.entryCount, 1);
+        } else if (group.isRecycleBin) {
+            sawBin = true;
+            QCOMPARE(group.entryCount, 1);
+        }
+    }
+    QVERIFY(sawWork && sawTemplates && sawBin);
+
+    QCOMPARE(session.customIconData(customIconId), samplePng);
+    const auto alphaDetails = session.details(alpha->uuid());
+    QCOMPARE(alphaDetails.iconUuid, customIconId);
+    QCOMPARE(alphaDetails.groupName, QStringLiteral("Work"));
+    QVERIFY(!alphaDetails.expired);
+
+    const auto betaDetails = session.details(beta->uuid());
+    QVERIFY(betaDetails.expired);
+    QVERIFY(betaDetails.expiryTime.isValid());
+    QCOMPARE(betaDetails.iconNumber, 19);
+
+    VaultSession::EntryFilter filter;
+    filter.smart = VaultSession::SmartFilter::AllItems;
+    filter.sort = VaultSession::SortOrder::TitleAsc;
+    const auto asc = session.entries(filter);
+    QCOMPARE(asc.size(), 3);
+    QCOMPARE(asc.at(0).id, alpha->uuid());
+    QCOMPARE(asc.at(0).iconUuid, customIconId);
+    QCOMPARE(asc.at(1).id, beta->uuid());
+    QCOMPARE(asc.at(2).id, gamma->uuid());
+
+    filter.sort = VaultSession::SortOrder::TitleDesc;
+    const auto desc = session.entries(filter);
+    QCOMPARE(desc.size(), 3);
+    QCOMPARE(desc.at(0).id, gamma->uuid());
+    QCOMPARE(desc.at(2).id, alpha->uuid());
+
+    filter.sort = VaultSession::SortOrder::ModifiedDesc;
+    const auto modDesc = session.entries(filter);
+    QCOMPARE(modDesc.at(0).id, gamma->uuid());
+    QCOMPARE(modDesc.at(1).id, alpha->uuid());
+    QCOMPARE(modDesc.at(2).id, beta->uuid());
+
+    filter.sort = VaultSession::SortOrder::CreatedDesc;
+    const auto createdDesc = session.entries(filter);
+    QCOMPARE(createdDesc.at(0).id, beta->uuid());
+    QCOMPARE(createdDesc.at(1).id, gamma->uuid());
+    QCOMPARE(createdDesc.at(2).id, alpha->uuid());
+
+    VaultSession::EntryFilter urlOnly;
+    urlOnly.smart = VaultSession::SmartFilter::AllItems;
+    urlOnly.onlyWithUrl = true;
+    QCOMPARE(session.entries(urlOnly).size(), 2);
+
+    VaultSession::EntryFilter totpOnly = urlOnly;
+    totpOnly.onlyWithTotp = true;
+    const auto totpMatches = session.entries(totpOnly);
+    QCOMPARE(totpMatches.size(), 1);
+    QCOMPARE(totpMatches.first().id, alpha->uuid());
+
+    QCOMPARE(session
+                 .entries(VaultSession::EntryFilter{
+                     VaultSession::SmartFilter::WithTotp, {}, {}, {}, false, false, VaultSession::SortOrder::Default})
+                 .size(),
+             1);
+    QCOMPARE(session
+                 .entries(VaultSession::EntryFilter{
+                     VaultSession::SmartFilter::Weak, {}, {}, {}, false, false, VaultSession::SortOrder::Default})
+                 .first()
+                 .id,
+             beta->uuid());
+    QCOMPARE(session
+                 .entries(VaultSession::EntryFilter{
+                     VaultSession::SmartFilter::Expired, {}, {}, {}, false, false, VaultSession::SortOrder::Default})
+                 .first()
+                 .id,
+             beta->uuid());
+    QCOMPARE(session
+                 .entries(VaultSession::EntryFilter{VaultSession::SmartFilter::Tag,
+                                                    {},
+                                                    QStringLiteral("work"),
+                                                    {},
+                                                    false,
+                                                    false,
+                                                    VaultSession::SortOrder::Default})
+                 .size(),
+             2);
+    const auto binEntries = session.entries(VaultSession::EntryFilter{
+        VaultSession::SmartFilter::RecycleBin, {}, {}, {}, false, false, VaultSession::SortOrder::Default});
+    QCOMPARE(binEntries.size(), 1);
+    QCOMPARE(binEntries.first().id, recycled->uuid());
+}
+
+void TestVaultSession::testAdoptDatabaseSaveAsAndLegacyBridge()
+{
+    auto db = QSharedPointer<Database>::create();
+    QVERIFY(db->setKey(m_key));
+    db->metadata()->setName(QStringLiteral("Adopted Vault"));
+
+    auto* entry = new Entry;
+    entry->setUuid(QUuid::createUuid());
+    entry->setTitle(QStringLiteral("Adopted Entry"));
+    entry->setUsername(QStringLiteral("adopted-user"));
+    entry->setPassword(QStringLiteral("AdoptedPass!99"));
+    entry->setGroup(db->rootGroup());
+
+    VaultSession session;
+    QString error;
+    QVERIFY(session.adoptDatabase(db, &error));
+    QVERIFY2(error.isEmpty(), qPrintable(error));
+    QVERIFY(session.isUnlocked());
+    QCOMPARE(session.legacyDatabase().data(), db.data());
+    QVERIFY(session.filePath().isEmpty());
+
+    QString duplicateError;
+    QVERIFY(!session.adoptDatabase(db, &duplicateError));
+    QVERIFY(!duplicateError.isEmpty());
+
+    const auto targetPath = m_dir.filePath(QStringLiteral("adopted.kdbx"));
+    QVERIFY2(session.saveAs(targetPath, &error), qPrintable(error));
+    QCOMPARE(QFileInfo(session.filePath()).canonicalFilePath(), QFileInfo(targetPath).canonicalFilePath());
+
+    session.lock();
+    QVERIFY(!session.isUnlocked());
+    QVERIFY(!session.legacyDatabase());
+
+    VaultSession reopened;
+    QVERIFY2(reopened.unlock(targetPath, QStringLiteral("disposable"), {}, &error), qPrintable(error));
+    QCOMPARE(reopened.summary().totalEntries, 1);
+    QCOMPARE(reopened.fieldValue(entry->uuid(), EntryAttributes::PasswordKey), QStringLiteral("AdoptedPass!99"));
+}
+
+#include "TestVaultSession.moc"

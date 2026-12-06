@@ -19,14 +19,18 @@
 #include "Database.h"
 
 #include "core/AsyncTask.h"
+#include "core/Config.h"
+#include "core/DatabaseSave.h"
 #include "core/FileWatcher.h"
 #include "core/Group.h"
+#include "core/Tools.h"
 #include "crypto/Random.h"
 #include "format/KdbxXmlReader.h"
 #include "format/KeePass2Reader.h"
 #include "format/KeePass2Writer.h"
 #include "streams/HashingStream.h"
 
+#include <QDir>
 #include <QFileInfo>
 #include <QJsonObject>
 #include <QRegularExpression>
@@ -245,6 +249,30 @@ bool Database::save(SaveAction action, const QString& backupFilePath, QString* e
     }
 
     return saveAs(m_data.filePath, action, backupFilePath, error);
+}
+
+bool saveDatabaseWithSettings(Database& database, const QString& filePath, QString* error)
+{
+    auto action = Database::Atomic;
+    if (!config()->get(Config::UseAtomicSaves).toBool()) {
+        action = config()->get(Config::UseDirectWriteSaves).toBool() ? Database::DirectWrite : Database::TempFile;
+    }
+
+    QString backupPath;
+    if (config()->get(Config::BackupBeforeSave).toBool()) {
+        auto pattern = config()->get(Config::BackupFilePathPattern).toString();
+        if (pattern.isEmpty()) {
+            pattern = config()->getDefault(Config::BackupFilePathPattern).toString();
+        }
+        const QFileInfo current(database.filePath());
+        backupPath = Tools::substituteBackupFilePath(pattern, current.canonicalFilePath());
+        if (!backupPath.isNull() && QDir::isRelativePath(backupPath)) {
+            backupPath = QDir::cleanPath(current.absolutePath() + QDir::separator() + backupPath);
+        }
+    }
+
+    return filePath.isEmpty() ? database.save(action, backupPath, error)
+                              : database.saveAs(filePath, action, backupPath, error);
 }
 
 /**

@@ -144,8 +144,21 @@ bool EntrySearcher::isCaseSensitive() const
 bool EntrySearcher::searchEntryImpl(const Entry* entry)
 {
     // Pre-load in case they are needed
-    auto attributes_keys = entry->attributes()->customKeys();
-    auto attributes = QStringList(attributes_keys + entry->attributes()->values(attributes_keys));
+    const auto* entryAttributes = entry->attributes();
+    auto attributes = QStringList(entryAttributes->customKeys());
+    const auto customKeys = attributes;
+    for (const auto& key : customKeys) {
+        if (!m_skipProtected || !entryAttributes->isProtected(key)) {
+            attributes.append(entryAttributes->value(key));
+        }
+    }
+    const auto matchesAttribute = [&](const QString& key, const QRegularExpression& regex, bool resolve = true) {
+        if (m_skipProtected && entryAttributes->isProtected(key)) {
+            return false;
+        }
+        const auto value = entryAttributes->value(key);
+        return regex.match(resolve && !m_skipProtected ? entry->resolvePlaceholder(value) : value).hasMatch();
+    };
     auto attachments = QStringList(entry->attachments()->keys());
     // Build a group hierarchy to allow searching for e.g. /group1/subgroup*
     QString hierarchy;
@@ -159,10 +172,10 @@ bool EntrySearcher::searchEntryImpl(const Entry* entry)
     for (const auto& term : m_searchTerms) {
         switch (term.field) {
         case Field::Title:
-            found = term.regex.match(entry->resolvePlaceholder(entry->title())).hasMatch();
+            found = matchesAttribute(EntryAttributes::TitleKey, term.regex);
             break;
         case Field::Username:
-            found = term.regex.match(entry->resolvePlaceholder(entry->username())).hasMatch();
+            found = matchesAttribute(EntryAttributes::UserNameKey, term.regex);
             break;
         case Field::Password:
             if (m_skipProtected) {
@@ -171,10 +184,10 @@ bool EntrySearcher::searchEntryImpl(const Entry* entry)
             found = term.regex.match(entry->resolvePlaceholder(entry->password())).hasMatch();
             break;
         case Field::Url:
-            found = term.regex.match(entry->resolvePlaceholder(entry->url())).hasMatch();
+            found = matchesAttribute(EntryAttributes::URLKey, term.regex);
             break;
         case Field::Notes:
-            found = term.regex.match(entry->notes()).hasMatch();
+            found = matchesAttribute(EntryAttributes::NotesKey, term.regex, false);
             break;
         case Field::AttributeKV:
             found = !attributes.filter(term.regex).empty();
@@ -233,10 +246,11 @@ bool EntrySearcher::searchEntryImpl(const Entry* entry)
             break;
         default:
             // Terms without a specific field try to match title, username, url, and notes
-            found = term.regex.match(entry->resolvePlaceholder(entry->title())).hasMatch()
-                    || term.regex.match(entry->resolvePlaceholder(entry->username())).hasMatch()
-                    || term.regex.match(entry->resolvePlaceholder(entry->url())).hasMatch()
-                    || entry->tagList().indexOf(term.regex) != -1 || term.regex.match(entry->notes()).hasMatch();
+            found = matchesAttribute(EntryAttributes::TitleKey, term.regex)
+                    || matchesAttribute(EntryAttributes::UserNameKey, term.regex)
+                    || matchesAttribute(EntryAttributes::URLKey, term.regex)
+                    || entry->tagList().indexOf(term.regex) != -1
+                    || matchesAttribute(EntryAttributes::NotesKey, term.regex, false);
         }
 
         // negate the result if exclude:
