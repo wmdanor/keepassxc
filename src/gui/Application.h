@@ -45,6 +45,8 @@ public:
     static void applyFontSize();
 
     void applyTheme();
+    QString activeGuiInterface() const;
+    void setActiveGuiInterface(const QString& interfaceName);
 
     bool event(QEvent* event) override;
     bool isAlreadyRunning() const;
@@ -80,6 +82,7 @@ private:
 #endif
     bool m_alreadyRunning;
     bool m_darkTheme = false;
+    QString m_activeGuiInterface = QStringLiteral("classic");
     QLockFile* m_lockFile;
     QLocalServer m_lockServer;
     QString m_socketName;

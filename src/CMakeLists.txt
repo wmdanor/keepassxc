@@ -122,6 +122,7 @@ set(gui_SOURCES
         gui/EditWidgetProperties.cpp
         gui/FileDialog.cpp
         gui/Font.cpp
+        gui/GuiFrontend.cpp
         gui/GuiTools.cpp
         gui/HtmlGuiExporter.cpp
         gui/IconModels.cpp

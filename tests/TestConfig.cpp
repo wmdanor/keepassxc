@@ -82,3 +82,22 @@ void TestConfig::testURLDoubleClickMigration()
 
     tempFile2.remove();
 }
+
+void TestConfig::testGuiInterfaceConfig()
+{
+    TemporaryFile tempFile;
+    tempFile.open();
+    tempFile.close();
+
+    Config::createConfigFromFile(tempFile.fileName());
+    QCOMPARE(config()->getDefault(Config::GUI_Interface).toString(), QStringLiteral("classic"));
+    QCOMPARE(config()->get(Config::GUI_Interface).toString(), QStringLiteral("classic"));
+
+    config()->set(Config::GUI_Interface, QStringLiteral("modern"));
+    config()->sync();
+
+    Config::createConfigFromFile(tempFile.fileName());
+    QCOMPARE(config()->get(Config::GUI_Interface).toString(), QStringLiteral("modern"));
+
+    tempFile.remove();
+}

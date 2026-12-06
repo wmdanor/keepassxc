@@ -28,6 +28,7 @@ private slots:
 
     void testUpgrade();
     void testURLDoubleClickMigration();
+    void testGuiInterfaceConfig();
 };
 
 #endif // KEEPASSX_TESTCONFIG_H

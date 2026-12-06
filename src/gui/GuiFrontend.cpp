@@ -1,0 +1,157 @@
+/*
+ *  Copyright (C) 2026 KeePassXC Team <team@keepassxc.org>
+ *
+ *  This program is free software: you can redistribute it and/or modify
+ *  it under the terms of the GNU General Public License as published by
+ *  the Free Software Foundation, either version 2 or (at your option)
+ *  version 3 of the License.
+ *
+ *  This program is distributed in the hope that it will be useful,
+ *  but WITHOUT ANY WARRANTY; without even the implied warranty of
+ *  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ *  GNU General Public License for more details.
+ *
+ *  You should have received a copy of the GNU General Public License
+ *  along with this program.  If not, see <http://www.gnu.org/licenses/>.
+ */
+
+#include "GuiFrontend.h"
+
+#include "core/Config.h"
+
+#include <QCoreApplication>
+#include <QWidget>
+
+namespace
+{
+    QString normalizeId(const QString& id)
+    {
+        return id.trimmed().toLower();
+    }
+
+    QVector<GuiFrontendDescriptor>& registryStorage()
+    {
+        static QVector<GuiFrontendDescriptor> registry;
+        return registry;
+    }
+
+    void ensureClassicEntry(QVector<GuiFrontendDescriptor>& registry)
+    {
+        const auto classic = GuiFrontendRegistry::classicId();
+        for (const auto& entry : registry) {
+            if (entry.id == classic) {
+                return;
+            }
+        }
+        registry.prepend({classic, QCoreApplication::translate("GuiFrontend", "Classic"), {}});
+    }
+} // namespace
+
+QString GuiFrontendRegistry::classicId()
+{
+    return QStringLiteral("classic");
+}
+
+void GuiFrontendRegistry::registerFrontend(GuiFrontendDescriptor descriptor)
+{
+    descriptor.id = normalizeId(descriptor.id);
+    if (descriptor.id.isEmpty()) {
+        return;
+    }
+    if (descriptor.displayName.trimmed().isEmpty()) {
+        descriptor.displayName = descriptor.id;
+    }
+
+    auto& registry = registryStorage();
+    ensureClassicEntry(registry);
+    for (auto& existing : registry) {
+        if (existing.id == descriptor.id) {
+            existing = std::move(descriptor);
+            return;
+        }
+    }
+    registry.append(std::move(descriptor));
+}
+
+void GuiFrontendRegistry::unregisterFrontend(const QString& id)
+{
+    const auto normalized = normalizeId(id);
+    if (normalized.isEmpty()) {
+        return;
+    }
+    auto& registry = registryStorage();
+    for (int i = 0; i < registry.size(); ++i) {
+        if (registry.at(i).id == normalized) {
+            registry.removeAt(i);
+            return;
+        }
+    }
+}
+
+QVector<GuiFrontendDescriptor> GuiFrontendRegistry::frontends()
+{
+    auto& registry = registryStorage();
+    ensureClassicEntry(registry);
+    return registry;
+}
+
+const GuiFrontendDescriptor* GuiFrontendRegistry::find(const QString& id)
+{
+    const auto normalized = normalizeId(id);
+    if (normalized.isEmpty()) {
+        return nullptr;
+    }
+    auto& registry = registryStorage();
+    ensureClassicEntry(registry);
+    for (const auto& entry : registry) {
+        if (entry.id == normalized) {
+            return &entry;
+        }
+    }
+    return nullptr;
+}
+
+bool GuiFrontendRegistry::hasMultipleFrontends()
+{
+    return frontends().size() > 1;
+}
+
+QString GuiFrontendRegistry::resolveId(const QString& envOverride, const QString& configuredId)
+{
+    const auto env = normalizeId(envOverride);
+    if (!env.isEmpty() && find(env)) {
+        return env;
+    }
+    const auto configured = normalizeId(configuredId);
+    if (!configured.isEmpty() && find(configured)) {
+        return configured;
+    }
+    if (find(classicId())) {
+        return classicId();
+    }
+    const auto list = frontends();
+    return !list.isEmpty() ? list.constFirst().id : classicId();
+}
+
+QString GuiFrontendRegistry::resolveId()
+{
+    const auto configured = config() ? config()->get(Config::GUI_Interface).toString() : QString();
+    return resolveId(qEnvironmentVariable("KEEPASSXC_GUI"), configured);
+}
+
+bool GuiFrontendRegistry::isOverriddenByEnv()
+{
+    const auto env = normalizeId(qEnvironmentVariable("KEEPASSXC_GUI"));
+    return !env.isEmpty() && find(env) != nullptr;
+}
+
+void GuiFrontendRegistry::persistId(const QString& id)
+{
+    const auto normalized = normalizeId(id);
+    const auto resolved = (!normalized.isEmpty() && find(normalized)) ? normalized : classicId();
+    if (config()) {
+        config()->set(Config::GUI_Interface, resolved);
+        config()->sync();
+    }
+    qunsetenv("KEEPASSXC_GUI");
+}

@@ -22,11 +22,15 @@
 #include <QThreadPool>
 #include <QWindow>
 
+#include <memory>
+
 #include "cli/Utils.h"
 #include "config-keepassx.h"
+#include "core/Config.h"
 #include "core/Tools.h"
 #include "crypto/Crypto.h"
 #include "gui/Application.h"
+#include "gui/GuiFrontend.h"
 #include "gui/MainWindow.h"
 #include "gui/MessageBox.h"
 #include "gui/osutils/OSUtils.h"
@@ -194,34 +198,57 @@ int main(int argc, char** argv)
 
     Application::bootstrap(config()->get(Config::GUI_Language).toString());
 
-    MainWindow mainWindow;
+    GuiFrontendRegistry::registerFrontend({GuiFrontendRegistry::classicId(),
+                                           QObject::tr("Classic"),
+                                           [](const GuiFrontendLaunchOptions& options) -> std::unique_ptr<QWidget> {
+                                               auto mainWindow = std::make_unique<MainWindow>();
 #ifdef Q_OS_WIN
-    // Qt Hack - Prevent white flicker when showing window
-    mainWindow.setProperty("windowOpacity", 0.0);
+                                               // Qt Hack - Prevent white flicker when showing window
+                                               mainWindow->setProperty("windowOpacity", 0.0);
 #endif
+                                               // Disable screen capture if not explicitly allowed
+                                               // This ensures any top-level windows (Main Window, Modal Dialogs, etc.)
+                                               // are excluded from screenshots
+                                               mainWindow->setAllowScreenCapture(options.allowScreenCapture);
 
-    // Disable screen capture if not explicitly allowed
-    // This ensures any top-level windows (Main Window, Modal Dialogs, etc.) are excluded from screenshots
-    mainWindow.setAllowScreenCapture(parser.isSet(allowScreenCaptureOption));
+                                               for (const QString& filename : options.files) {
+                                                   QString password;
+                                                   if (options.readPasswordFromStdin) {
+                                                       // we always need consume a line of STDIN if --pw-stdin is set
+                                                       // to clear out the buffer for native messaging, even if the
+                                                       // specified file does not exist
+                                                       QTextStream out(stdout, QIODevice::WriteOnly);
+                                                       out << QObject::tr("Database password: ") << Qt::flush;
+                                                       password = Utils::getPassword();
+                                                   }
+                                                   mainWindow->openDatabase(filename, password, options.keyFile);
+                                               }
 
-    const bool pwstdin = parser.isSet(pwstdinOption);
-    for (const QString& filename : fileNames) {
-        QString password;
-        if (pwstdin) {
-            // we always need consume a line of STDIN if --pw-stdin is set to clear out the
-            // buffer for native messaging, even if the specified file does not exist
-            QTextStream out(stdout, QIODevice::WriteOnly);
-            out << QObject::tr("Database password: ") << Qt::flush;
-            password = Utils::getPassword();
-        }
-        mainWindow.openDatabase(filename, password, parser.value(keyfileOption));
+                                               if (options.startMinimized) {
+                                                   mainWindow->hideWindow();
+                                               } else {
+                                                   mainWindow->bringToFront();
+                                               }
+                                               return mainWindow;
+                                           }});
+
+    GuiFrontendLaunchOptions launchOptions;
+    launchOptions.files = fileNames;
+    launchOptions.keyFile = parser.value(keyfileOption);
+    launchOptions.readPasswordFromStdin = parser.isSet(pwstdinOption);
+    launchOptions.allowScreenCapture = parser.isSet(allowScreenCaptureOption);
+    launchOptions.startMinimized =
+        parser.isSet(startMinimized) || config()->get(Config::GUI_MinimizeOnStartup).toBool();
+
+    const auto guiInterface = GuiFrontendRegistry::resolveId();
+    app.setActiveGuiInterface(guiInterface);
+    const auto* descriptor = GuiFrontendRegistry::find(guiInterface);
+    if (!descriptor || !descriptor->create) {
+        app.setActiveGuiInterface(GuiFrontendRegistry::classicId());
+        descriptor = GuiFrontendRegistry::find(GuiFrontendRegistry::classicId());
     }
-
-    // start minimized if configured
-    if (parser.isSet(startMinimized) || config()->get(Config::GUI_MinimizeOnStartup).toBool()) {
-        mainWindow.hideWindow();
-    } else {
-        mainWindow.bringToFront();
+    std::unique_ptr<QWidget> mainWindow = descriptor->create(launchOptions);
+    if (!launchOptions.startMinimized) {
         Application::processEvents();
     }
 
@@ -229,7 +256,19 @@ int main(int argc, char** argv)
 
     // Check if restart was requested
     if (exitCode == RESTART_EXITCODE) {
-        QProcess::startDetached(QCoreApplication::applicationFilePath(), {});
+        config()->sync();
+        mainWindow.reset();
+        QStringList restartArgs;
+        if (parser.isSet(configOption)) {
+            restartArgs << QStringLiteral("--config") << parser.value(configOption);
+        }
+        if (parser.isSet(localConfigOption)) {
+            restartArgs << QStringLiteral("--localconfig") << parser.value(localConfigOption);
+        }
+        if (parser.isSet(allowScreenCaptureOption)) {
+            restartArgs << QStringLiteral("--allow-screencapture");
+        }
+        QProcess::startDetached(QCoreApplication::applicationFilePath(), restartArgs);
     }
 
 #if defined(WITH_ASAN) && defined(WITH_LSAN)

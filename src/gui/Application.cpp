@@ -433,6 +433,17 @@ bool Application::isDarkTheme() const
     return m_darkTheme;
 }
 
+QString Application::activeGuiInterface() const
+{
+    return m_activeGuiInterface;
+}
+
+void Application::setActiveGuiInterface(const QString& interfaceName)
+{
+    const auto normalized = interfaceName.trimmed().toLower();
+    m_activeGuiInterface = normalized.isEmpty() ? QStringLiteral("classic") : normalized;
+}
+
 void Application::restart()
 {
     // Disable single instance
