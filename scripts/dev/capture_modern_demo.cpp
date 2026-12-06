@@ -4,6 +4,7 @@
 #include "core/Entry.h"
 #include "core/Group.h"
 #include "core/Metadata.h"
+#include "core/Tools.h"
 #include "core/Totp.h"
 #include "core/VaultSession.h"
 #include "crypto/Crypto.h"
@@ -27,6 +28,7 @@
 #include <QLineEdit>
 #include <QListWidget>
 #include <QMenu>
+#include <QMessageBox>
 #include <QPainter>
 #include <QPushButton>
 #include <QRadioButton>
@@ -172,7 +174,7 @@ namespace
         github->setTitle(QStringLiteral("GitHub (Demo)"));
         github->setIcon(ghIconUuid);
         github->setUsername(QStringLiteral("dev@example.com"));
-        github->setPassword(QStringLiteral("v9!K2#mQ7@pL4$xR8zT1"));
+        github->setPassword(QStringLiteral("v9!K2#mQ7@pL4$xR8zT1wB5^yH3&cJ6*pD0(fG9)sA2_xE7+nM4=uK8/rV5?bC3~"));
         github->setUrl(QStringLiteral("https://github.com/example/demo"));
         github->setNotes(QStringLiteral("Disposable demo entry for KeePassXC Modern."));
         github->setTags(QStringLiteral("work, dev, 2fa"));
@@ -211,15 +213,48 @@ namespace
         email->setTags(QStringLiteral("personal"));
         email->setGroup(personal);
 
-        auto* checking = new Entry();
-        checking->setUuid(QUuid::createUuid());
-        checking->setTitle(QStringLiteral("Checking Account"));
-        checking->setIcon(37);
-        checking->setUsername(QStringLiteral("alex.demo"));
-        checking->setPassword(QStringLiteral("F8#nL3$kP6!mR2@vQ9wX"));
-        checking->attributes()->set(QStringLiteral("Account Number"), QStringLiteral("0000-1234-5678"), true);
-        checking->setTags(QStringLiteral("finance"));
-        checking->setGroup(finance);
+        auto* templatesGroup = new Group();
+        templatesGroup->setUuid(QUuid::createUuid());
+        templatesGroup->setName(QStringLiteral("Templates"));
+        templatesGroup->setIcon(48);
+        templatesGroup->setParent(db.rootGroup());
+        db.metadata()->setEntryTemplatesGroup(templatesGroup);
+
+        auto* ccTemplate = new Entry();
+        ccTemplate->setUuid(QUuid::createUuid());
+        ccTemplate->setTitle(QStringLiteral("Credit Card"));
+        ccTemplate->setIcon(66);
+        ccTemplate->setGroup(templatesGroup);
+        ccTemplate->attributes()->set(QStringLiteral("_etm_template"), QStringLiteral("1"));
+        ccTemplate->attributes()->set(QStringLiteral("_etm_position_Cardholder"), QStringLiteral("0"));
+        ccTemplate->attributes()->set(QStringLiteral("_etm_title_Cardholder"), QStringLiteral("Cardholder"));
+        ccTemplate->attributes()->set(QStringLiteral("_etm_type_Cardholder"), QStringLiteral("Inline"));
+        ccTemplate->attributes()->set(QStringLiteral("_etm_position_Card Number"), QStringLiteral("1"));
+        ccTemplate->attributes()->set(QStringLiteral("_etm_title_Card Number"), QStringLiteral("Card Number"));
+        ccTemplate->attributes()->set(QStringLiteral("_etm_type_Card Number"), QStringLiteral("Inline"));
+        ccTemplate->attributes()->set(QStringLiteral("_etm_position_Expiration Date"), QStringLiteral("2"));
+        ccTemplate->attributes()->set(QStringLiteral("_etm_title_Expiration Date"), QStringLiteral("Expiration Date"));
+        ccTemplate->attributes()->set(QStringLiteral("_etm_type_Expiration Date"), QStringLiteral("Date Time"));
+        ccTemplate->attributes()->set(QStringLiteral("_etm_position_CVV"), QStringLiteral("3"));
+        ccTemplate->attributes()->set(QStringLiteral("_etm_title_CVV"), QStringLiteral("CVV"));
+        ccTemplate->attributes()->set(QStringLiteral("_etm_type_CVV"), QStringLiteral("Protected Inline"));
+        ccTemplate->attributes()->set(QStringLiteral("_etm_position_PIN"), QStringLiteral("4"));
+        ccTemplate->attributes()->set(QStringLiteral("_etm_title_PIN"), QStringLiteral("PIN"));
+        ccTemplate->attributes()->set(QStringLiteral("_etm_type_PIN"), QStringLiteral("Protected Inline"));
+
+        auto* debitCard = new Entry();
+        debitCard->setUuid(QUuid::createUuid());
+        debitCard->setTitle(QStringLiteral("[Lloyds GBP] Debit"));
+        debitCard->setIcon(66);
+        debitCard->attributes()->set(QStringLiteral("_etm_template_uuid"),
+                                     Tools::uuidToHex(ccTemplate->uuid()).toUpper());
+        debitCard->attributes()->set(QStringLiteral("Cardholder"), QStringLiteral("ALEX DEMO"), false);
+        debitCard->attributes()->set(QStringLiteral("Card Number"), QStringLiteral("4539 1284 5509 8412"), false);
+        debitCard->attributes()->set(QStringLiteral("Expiration Date"), QStringLiteral("09/28"), false);
+        debitCard->attributes()->set(QStringLiteral("CVV"), QStringLiteral("742"), true);
+        debitCard->attributes()->set(QStringLiteral("PIN"), QStringLiteral("5190"), true);
+        debitCard->setTags(QStringLiteral("finance"));
+        debitCard->setGroup(finance);
 
         QString error;
         if (!db.saveAs(path, Database::Atomic, {}, &error)) {
@@ -293,7 +328,7 @@ int main(int argc, char* argv[])
     window.resize(1180, 740);
     window.show();
     window.activateWindow();
-    QTest::qWaitForWindowActive(&window);
+    Q_UNUSED(QTest::qWaitForWindowActive(&window));
     pumpUi(100);
 
     CaptureRecorder rec{framesDir};
@@ -493,6 +528,46 @@ int main(int argc, char* argv[])
                 shot.save(outDir + QStringLiteral("/modern_10_theme_menu_dark.png"));
                 menu->close();
                 pumpUi(60);
+            }
+        }
+
+        if (auto* cancelBtn = window.findChild<QPushButton*>(QStringLiteral("editorCancel"))) {
+            QTimer discardTimer;
+            discardTimer.setInterval(25);
+            QObject::connect(&discardTimer, &QTimer::timeout, [&discardTimer]() {
+                auto* box = qobject_cast<QMessageBox*>(QApplication::activeModalWidget());
+                if (!box) {
+                    for (auto* w : QApplication::topLevelWidgets()) {
+                        if (auto* mb = qobject_cast<QMessageBox*>(w); mb && mb->isVisible()) {
+                            box = mb;
+                            break;
+                        }
+                    }
+                }
+                if (box) {
+                    discardTimer.stop();
+                    if (auto* discard = box->button(QMessageBox::Discard)) {
+                        discard->click();
+                    }
+                }
+            });
+            discardTimer.start();
+            cancelBtn->click();
+            discardTimer.stop();
+            pumpUi(80);
+        }
+
+        if (auto* groups = window.findChild<QTreeWidget*>(QStringLiteral("groupTree"))) {
+            if (auto* allItems = findGroupByName(groups, QStringLiteral("All Items"))) {
+                groups->setCurrentItem(allItems);
+                pumpUi(60);
+            }
+        }
+        if (auto* entries = window.findChild<QListWidget*>(QStringLiteral("entryList"))) {
+            if (auto* cardItem = findEntryStartingWith(entries, QStringLiteral("[Lloyds GBP]"))) {
+                entries->setCurrentItem(cardItem);
+                pumpUi(80);
+                rec.snap(&window, outDir + QStringLiteral("/modern_11_credit_card_dark.png"));
             }
         }
 

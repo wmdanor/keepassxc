@@ -17,6 +17,7 @@
 
 #include "PasswordGeneratorPanel.h"
 
+#include "ModernTheme.h"
 #include "gui/Clipboard.h"
 #include "gui/Icons.h"
 
@@ -44,7 +45,9 @@ PasswordGeneratorPanel::PasswordGeneratorPanel(Mode mode, QWidget* parent)
 {
     auto* layout = new QVBoxLayout(this);
     if (mode == Mode::Inline) {
-        layout->setContentsMargins(10, 10, 10, 10);
+        setProperty("role", QStringLiteral("generatorDrawer"));
+        setAttribute(Qt::WA_StyledBackground, true);
+        layout->setContentsMargins(12, 10, 12, 12);
     }
 
     auto* modeRow = new QHBoxLayout;
@@ -69,9 +72,10 @@ PasswordGeneratorPanel::PasswordGeneratorPanel(Mode mode, QWidget* parent)
 
     auto* strengthRow = new QHBoxLayout;
     m_strengthBar = new QProgressBar(this);
+    m_strengthBar->setObjectName(QStringLiteral("strengthProgressBar"));
     m_strengthBar->setRange(0, 100);
     m_strengthBar->setTextVisible(false);
-    m_strengthBar->setMaximumHeight(8);
+    m_strengthBar->setFixedHeight(6);
     m_strengthLabel = new QLabel(this);
     m_strengthLabel->setTextFormat(Qt::PlainText);
     strengthRow->addWidget(m_strengthBar, 1);
@@ -151,10 +155,13 @@ PasswordGeneratorPanel::PasswordGeneratorPanel(Mode mode, QWidget* parent)
     auto* actions = new QHBoxLayout;
     auto* regenerateButton = new QPushButton(tr("Regenerate"), this);
     regenerateButton->setObjectName(QStringLiteral("generatorRegenerate"));
+    regenerateButton->setProperty("role", QStringLiteral("subtleAction"));
+    regenerateButton->setAutoDefault(false);
     regenerateButton->setIcon(icons()->icon(QStringLiteral("refresh")));
     m_copyButton = new QPushButton(tr("Copy"), this);
     m_copyButton->setObjectName(QStringLiteral("generatorCopy"));
-    m_copyButton->setProperty("role", QStringLiteral("subtleAction"));
+    m_copyButton->setProperty(
+        "role", mode == Mode::Standalone ? QStringLiteral("primaryAction") : QStringLiteral("subtleAction"));
     m_copyButton->setIcon(icons()->icon(QStringLiteral("password-copy")));
     actions->addWidget(regenerateButton);
     actions->addWidget(m_copyButton);
@@ -162,7 +169,7 @@ PasswordGeneratorPanel::PasswordGeneratorPanel(Mode mode, QWidget* parent)
     if (mode == Mode::Inline) {
         m_useButton = new QPushButton(tr("Use password"), this);
         m_useButton->setObjectName(QStringLiteral("generatorUsePassword"));
-        m_useButton->setProperty("role", QStringLiteral("subtleAction"));
+        m_useButton->setProperty("role", QStringLiteral("primaryAction"));
         m_useButton->setIcon(icons()->icon(QStringLiteral("dialog-ok")));
         actions->addWidget(m_useButton);
         connect(m_useButton, &QPushButton::clicked, this, [this] {
@@ -271,6 +278,8 @@ void PasswordGeneratorPanel::updateStrength(const QString& password)
 {
     const auto strength = VaultSession::evaluatePassword(password);
     m_strengthBar->setValue(strengthPercent(strength));
+    m_strengthBar->setStyleSheet(
+        ModernTheme::strengthProgressBarStylesheet(ModernTheme::colors(palette()), strength.quality));
     m_strengthLabel->setText(strengthText(strength));
 }
 

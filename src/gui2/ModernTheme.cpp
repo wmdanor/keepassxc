@@ -24,6 +24,11 @@
 
 #include <algorithm>
 
+static void ensureModernResources()
+{
+    Q_INIT_RESOURCE(modern);
+}
+
 namespace
 {
     QColor blend(const QColor& a, const QColor& b, qreal weightA)
@@ -99,10 +104,32 @@ namespace ModernTheme
         return c.infoText;
     }
 
+    QString strengthPillStylesheet(const ModernColors& c, VaultSession::PasswordStrength::Quality quality)
+    {
+        return QStringLiteral("background: %1; color: %2; border: 1px solid %3; border-radius: %4px; "
+                              "padding: 2px 8px; font-size: 8.5pt; font-weight: 600;")
+            .arg(c.pillBg.name(), strengthColor(c, quality).name(), c.cardBorder.name())
+            .arg(RadiusControl);
+    }
+
+    QString strengthProgressBarStylesheet(const ModernColors& c, VaultSession::PasswordStrength::Quality quality)
+    {
+        return QStringLiteral("QProgressBar { background: %1; border: none; border-radius: %3px; }"
+                              "QProgressBar::chunk { background: %2; border-radius: %3px; }")
+            .arg(c.divider.name(), strengthColor(c, quality).name())
+            .arg(RadiusTrack);
+    }
+
     QString buildStylesheet(const ModernColors& c)
     {
-        return QStringLiteral(R"(
-            QWidget#modernBody {
+        ensureModernResources();
+        const QString chevronDown = c.dark ? QStringLiteral(":/modern/icons/chevron-down-dark.svg")
+                                           : QStringLiteral(":/modern/icons/chevron-down-light.svg");
+        const QString chevronUp = c.dark ? QStringLiteral(":/modern/icons/chevron-up-dark.svg")
+                                         : QStringLiteral(":/modern/icons/chevron-up-light.svg");
+
+        const auto baseCss = QStringLiteral(R"(
+            QWidget#modernBody, QDialog#modernDialog {
                 background: %1;
                 color: %2;
             }
@@ -154,9 +181,28 @@ namespace ModernTheme
             QTreeWidget#groupTree, QListWidget#entryList {
                 background: %6;
                 border: 1px solid %7;
-                border-radius: 8px;
+                border-radius: 10px;
                 padding: 6px 4px;
                 outline: 0;
+            }
+            QListWidget#customFieldsList {
+                background: %6;
+                color: %2;
+                border: 1px solid %7;
+                border-radius: 6px;
+                padding: 4px;
+                outline: 0;
+            }
+            QListWidget#customFieldsList::item {
+                border-radius: 5px;
+                padding: 4px 8px;
+            }
+            QListWidget#customFieldsList::item:hover {
+                background: %14;
+            }
+            QListWidget#customFieldsList::item:selected {
+                background: %12;
+                color: %15;
             }
             QScrollArea#detailScroll, QWidget#detailViewport, QWidget#entryDetails {
                 background: transparent;
@@ -208,7 +254,7 @@ namespace ModernTheme
             QFrame#fieldCard {
                 background: %8;
                 border: 1px solid %7;
-                border-radius: 8px;
+                border-radius: 10px;
             }
             QFrame#fieldDivider {
                 background: %9;
@@ -221,6 +267,11 @@ namespace ModernTheme
                 border: 1px solid %7;
                 border-radius: 8px;
             }
+            QWidget[role="generatorDrawer"] {
+                background: %6;
+                border: 1px solid %7;
+                border-radius: 8px;
+            }
             QLineEdit, QPlainTextEdit, QComboBox, QSpinBox {
                 background: %6;
                 color: %2;
@@ -228,14 +279,22 @@ namespace ModernTheme
                 border-radius: 6px;
                 padding: 5px 8px;
             }
-            QComboBox#entrySortCombo {
-                border-radius: 10px;
-                padding: 3px 10px;
-                font-size: 8.5pt;
+            QPlainTextEdit {
+                background-color: %6;
+                padding: 6px 8px;
             }
-            QComboBox#entrySortCombo::drop-down {
-                border: none;
-                width: 18px;
+            QLineEdit:disabled, QPlainTextEdit:disabled, QComboBox:disabled, QSpinBox:disabled {
+                color: %4;
+                border: 1px solid %9;
+            }
+            QComboBox QAbstractItemView {
+                background: %8;
+                color: %2;
+                border: 1px solid %7;
+                padding: 4px;
+                outline: 0;
+                selection-background-color: %12;
+                selection-color: %15;
             }
             QLineEdit:focus, QPlainTextEdit:focus, QComboBox:focus, QSpinBox:focus {
                 border: 1px solid %12;
@@ -244,7 +303,7 @@ namespace ModernTheme
                 background: %10;
                 color: %3;
                 border: 1px solid %7;
-                border-radius: 10px;
+                border-radius: 6px;
                 padding: 2px 8px;
                 font-size: 8.5pt;
             }
@@ -252,7 +311,7 @@ namespace ModernTheme
                 background: %13;
                 color: %11;
                 border: 1px solid %11;
-                border-radius: 10px;
+                border-radius: 6px;
                 padding: 2px 8px;
                 font-size: 8.5pt;
                 font-weight: 600;
@@ -260,12 +319,28 @@ namespace ModernTheme
             QLabel#strengthPill {
                 background: %10;
                 border: 1px solid %7;
-                border-radius: 9px;
-                padding: 1px 7px;
+                border-radius: 6px;
+                padding: 2px 8px;
                 font-size: 8.5pt;
                 font-weight: 600;
             }
-            QPushButton[role="primaryAction"] {
+            QPushButton {
+                background: %10;
+                color: %2;
+                border: 1px solid %7;
+                border-radius: 6px;
+                padding: 4px 10px;
+            }
+            QPushButton:hover {
+                background: %14;
+                border: 1px solid %12;
+            }
+            QPushButton:disabled {
+                background: transparent;
+                color: %4;
+                border: 1px solid %9;
+            }
+            QPushButton[role="primaryAction"], QPushButton:default {
                 background: %12;
                 color: %15;
                 border: 1px solid %12;
@@ -273,11 +348,11 @@ namespace ModernTheme
                 padding: 5px 12px;
                 font-weight: 600;
             }
-            QPushButton[role="primaryAction"]:hover {
+            QPushButton[role="primaryAction"]:hover, QPushButton:default:hover {
                 background: %16;
                 border: 1px solid %16;
             }
-            QPushButton[role="primaryAction"]:disabled {
+            QPushButton[role="primaryAction"]:disabled, QPushButton:default:disabled {
                 background: %10;
                 color: %4;
                 border: 1px solid %9;
@@ -307,8 +382,9 @@ namespace ModernTheme
                 background: %10;
                 color: %3;
                 border: 1px solid %7;
-                border-radius: 12px;
+                border-radius: 6px;
                 padding: 3px 10px;
+                min-height: 20px;
                 font-size: 8.5pt;
             }
             QPushButton[role="filterChip"]:hover {
@@ -321,32 +397,218 @@ namespace ModernTheme
                 border: 1px solid %12;
                 font-weight: 600;
             }
-            QProgressBar#totpProgressBar {
+            QProgressBar#totpProgressBar, QProgressBar#strengthProgressBar {
+                background: %9;
+                border: none;
+                border-radius: 3px;
+            }
+            QProgressBar#totpProgressBar::chunk, QProgressBar#strengthProgressBar::chunk {
+                background: %12;
+                border-radius: 3px;
+            }
+            QSlider::groove:horizontal {
+                height: 4px;
                 background: %9;
                 border: none;
                 border-radius: 2px;
             }
-            QProgressBar#totpProgressBar::chunk {
+            QSlider::sub-page:horizontal {
+                height: 4px;
                 background: %12;
+                border: none;
                 border-radius: 2px;
             }
+            QSlider::handle:horizontal {
+                width: 14px;
+                height: 14px;
+                margin: -5px 0;
+                background: %8;
+                border: 2px solid %12;
+                border-radius: 7px;
+            }
+            QSlider::handle:horizontal:hover {
+                background: %12;
+            }
+            QMenu {
+                background: %8;
+                color: %2;
+                border: 1px solid %7;
+                padding: 5px;
+            }
+            QMenu::item {
+                padding: 5px 22px 5px 10px;
+                border-radius: 5px;
+                background: transparent;
+            }
+            QMenu::item:selected {
+                background: %12;
+                color: %15;
+            }
+            QMenu::item:disabled {
+                color: %4;
+                font-weight: 600;
+                font-size: 8.5pt;
+                padding: 4px 10px 2px 10px;
+            }
+            QMenu::separator {
+                height: 1px;
+                background: %9;
+                margin: 5px 8px;
+            }
         )")
-            .arg(c.windowBg.name(),
-                 c.primaryText.name(),
-                 c.labelText.name(),
-                 c.infoText.name(),
-                 c.linkText.name(),
-                 c.paneBg.name(),
-                 c.cardBorder.name(),
-                 c.cardBg.name(),
-                 c.divider.name(),
-                 c.pillBg.name(),
-                 c.dangerText.name(),
-                 c.accent.name(),
-                 rgbaCss(c.dangerText, c.dark ? 0.18 : 0.10),
-                 c.hoverBg.name(),
-                 c.accentText.name(),
-                 (c.dark ? c.accent.lighter(114) : c.accent.darker(108)).name());
+                                 .arg(c.windowBg.name(),
+                                      c.primaryText.name(),
+                                      c.labelText.name(),
+                                      c.infoText.name(),
+                                      c.linkText.name(),
+                                      c.paneBg.name(),
+                                      c.cardBorder.name(),
+                                      c.cardBg.name(),
+                                      c.divider.name(),
+                                      c.pillBg.name(),
+                                      c.dangerText.name(),
+                                      c.accent.name(),
+                                      rgbaCss(c.dangerText, c.dark ? 0.18 : 0.10),
+                                      c.hoverBg.name(),
+                                      c.accentText.name(),
+                                      (c.dark ? c.accent.lighter(114) : c.accent.darker(108)).name());
+
+        const auto controlsCss = QStringLiteral(R"(
+            QComboBox {
+                padding: 5px 26px 5px 8px;
+            }
+            QComboBox#entrySortCombo {
+                border-radius: 6px;
+                padding: 3px 22px 3px 8px;
+                font-size: 8.5pt;
+                min-height: 20px;
+            }
+            QComboBox::drop-down {
+                subcontrol-origin: padding;
+                subcontrol-position: top right;
+                width: 22px;
+                border: none;
+                border-top-right-radius: 6px;
+                border-bottom-right-radius: 6px;
+                background: transparent;
+            }
+            QComboBox::down-arrow {
+                image: url(%1);
+                width: 10px;
+                height: 10px;
+            }
+            QSpinBox {
+                padding: 4px 22px 4px 8px;
+            }
+            QSpinBox::up-button {
+                subcontrol-origin: border;
+                subcontrol-position: top right;
+                width: 20px;
+                border: none;
+                border-left: 1px solid %4;
+                border-top-right-radius: 5px;
+                background: transparent;
+            }
+            QSpinBox::down-button {
+                subcontrol-origin: border;
+                subcontrol-position: bottom right;
+                width: 20px;
+                border: none;
+                border-left: 1px solid %4;
+                border-bottom-right-radius: 5px;
+                background: transparent;
+            }
+            QSpinBox::up-button:hover, QSpinBox::down-button:hover {
+                background: %8;
+            }
+            QSpinBox::up-arrow {
+                image: url(%2);
+                width: 9px;
+                height: 9px;
+            }
+            QSpinBox::down-arrow {
+                image: url(%1);
+                width: 9px;
+                height: 9px;
+            }
+            QCheckBox {
+                spacing: 7px;
+                color: %3;
+            }
+            QCheckBox:disabled {
+                color: %9;
+            }
+            QCheckBox::indicator {
+                width: 16px;
+                height: 16px;
+                border: 1px solid %5;
+                border-radius: 4px;
+                background: %6;
+            }
+            QCheckBox::indicator:hover {
+                border: 1px solid %7;
+            }
+            QCheckBox::indicator:checked {
+                background: %7;
+                border: 1px solid %7;
+                image: url(:/modern/icons/checkmark-light.svg);
+            }
+            QCheckBox::indicator:disabled {
+                background: transparent;
+                border: 1px solid %4;
+            }
+            QRadioButton {
+                spacing: 7px;
+                color: %3;
+            }
+            QRadioButton:disabled {
+                color: %9;
+            }
+            QRadioButton::indicator {
+                width: 16px;
+                height: 16px;
+                border: 1px solid %5;
+                border-radius: 8px;
+                background: %6;
+            }
+            QRadioButton::indicator:hover {
+                border: 1px solid %7;
+            }
+            QRadioButton::indicator:checked {
+                width: 6px;
+                height: 6px;
+                border: 5px solid %7;
+                border-radius: 8px;
+                background: %10;
+            }
+            QRadioButton::indicator:disabled {
+                background: transparent;
+                border: 1px solid %4;
+            }
+            QPushButton[hasMenu="true"] {
+                padding-right: 22px;
+            }
+            QPushButton::menu-indicator {
+                image: url(%1);
+                subcontrol-origin: padding;
+                subcontrol-position: right center;
+                width: 10px;
+                height: 10px;
+                right: 6px;
+            }
+        )")
+                                     .arg(chevronDown,
+                                          chevronUp,
+                                          c.primaryText.name(),
+                                          c.divider.name(),
+                                          c.cardBorder.name(),
+                                          c.paneBg.name(),
+                                          c.accent.name(),
+                                          c.hoverBg.name(),
+                                          c.infoText.name(),
+                                          c.accentText.name());
+
+        return baseCss + controlsCss;
     }
 } // namespace ModernTheme
 
@@ -383,11 +645,11 @@ void SidebarDelegate::paint(QPainter* painter, const QStyleOptionViewItem& optio
         const auto fill = option.state.testFlag(QStyle::State_Active) ? c.accent : blend(c.accent, c.paneBg, 0.72);
         painter->setPen(Qt::NoPen);
         painter->setBrush(fill);
-        painter->drawRoundedRect(pillRect, 6, 6);
+        painter->drawRoundedRect(pillRect, ModernTheme::RadiusControl, ModernTheme::RadiusControl);
     } else if (hovered) {
         painter->setPen(Qt::NoPen);
         painter->setBrush(c.hoverBg);
-        painter->drawRoundedRect(pillRect, 6, 6);
+        painter->drawRoundedRect(pillRect, ModernTheme::RadiusControl, ModernTheme::RadiusControl);
     }
 
     const auto contentRect = pillRect.adjusted(6, 0, -8, 0);
@@ -457,11 +719,11 @@ void EntryListDelegate::paint(QPainter* painter, const QStyleOptionViewItem& opt
         const auto fill = option.state.testFlag(QStyle::State_Active) ? c.accent : blend(c.accent, c.paneBg, 0.72);
         painter->setPen(Qt::NoPen);
         painter->setBrush(fill);
-        painter->drawRoundedRect(itemRect, 7, 7);
+        painter->drawRoundedRect(itemRect, ModernTheme::RadiusControl, ModernTheme::RadiusControl);
     } else if (hovered) {
         painter->setPen(Qt::NoPen);
         painter->setBrush(c.hoverBg);
-        painter->drawRoundedRect(itemRect, 7, 7);
+        painter->drawRoundedRect(itemRect, ModernTheme::RadiusControl, ModernTheme::RadiusControl);
     }
 
     const auto contentRect = itemRect.adjusted(8, 6, -8, -6);
@@ -471,7 +733,7 @@ void EntryListDelegate::paint(QPainter* painter, const QStyleOptionViewItem& opt
     const QRect tileRect(contentRect.left(), contentRect.center().y() - tileSize / 2, tileSize, tileSize);
     painter->setPen(selected ? blend(c.accentText, c.accent, 0.25) : c.cardBorder);
     painter->setBrush(selected ? blend(c.accentText, c.accent, 0.16) : c.pillBg);
-    painter->drawRoundedRect(tileRect, 7, 7);
+    painter->drawRoundedRect(tileRect, ModernTheme::RadiusControl, ModernTheme::RadiusControl);
 
     const auto pixmap = index.data(ModernTheme::IconPixmapRole).value<QPixmap>();
     if (!pixmap.isNull()) {
@@ -493,7 +755,7 @@ void EntryListDelegate::paint(QPainter* painter, const QStyleOptionViewItem& opt
         const QRect badgeRect(rightEdge - w, contentRect.center().y() - h / 2, w, h);
         painter->setPen(border);
         painter->setBrush(bg);
-        painter->drawRoundedRect(badgeRect, 6, 6);
+        painter->drawRoundedRect(badgeRect, ModernTheme::RadiusControl, ModernTheme::RadiusControl);
         painter->setFont(badgeFont);
         painter->setPen(fg);
         painter->drawText(badgeRect, Qt::AlignCenter, text);

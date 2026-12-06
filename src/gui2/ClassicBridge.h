@@ -19,16 +19,25 @@
 #define KEEPASSXC_CLASSICBRIDGE_H
 
 #include <QSharedPointer>
+#include <QString>
+#include <QStringList>
 
 #include <functional>
 
 class Database;
 class QDialog;
-class QString;
 class QWidget;
 
 namespace ClassicBridge
 {
+    struct RemoteSyncResult
+    {
+        bool success = false;
+        bool canceled = false;
+        bool localChanged = false;
+        QString errorMessage;
+    };
+
     QDialog* createApplicationSettingsDialog(QWidget* parent,
                                              std::function<void()> onSettingsApplied,
                                              std::function<void(const QString&)> onRestartRequested = {});
@@ -43,6 +52,19 @@ namespace ClassicBridge
 
     QSharedPointer<Database> runNewDatabaseWizard(QWidget* parent);
     QSharedPointer<Database> runImportWizard(QWidget* parent);
+
+    QStringList remoteSyncProfileNames(const QSharedPointer<Database>& db);
+    QSharedPointer<Database> promptUnlockDatabase(QWidget* parent, const QString& filePath, const QString& title = {});
+    RemoteSyncResult syncWithRemote(QWidget* parent,
+                                    const QSharedPointer<Database>& db,
+                                    const QString& profileName,
+                                    std::function<bool(QString*)> saveLocalDb,
+                                    std::function<void(const QString&)> onProgress = {});
+    bool mergeDatabaseFromFile(QWidget* parent,
+                               const QSharedPointer<Database>& db,
+                               const QString& filePath,
+                               bool* changed,
+                               QString* message);
 
     bool exportDatabaseCsv(QWidget* parent, const QSharedPointer<Database>& db, QString* error);
     void exportDatabaseHtml(QWidget* parent,

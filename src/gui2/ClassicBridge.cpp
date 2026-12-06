@@ -25,11 +25,15 @@
 #include "format/CsvExporter.h"
 #include "gui/AboutDialog.h"
 #include "gui/ApplicationSettingsWidget.h"
+#include "gui/DatabaseOpenWidget.h"
 #include "gui/FileDialog.h"
 #include "gui/Icons.h"
+#include "gui/MergeDialog.h"
 #include "gui/MessageBox.h"
 #include "gui/dbsettings/DatabaseSettingsDialog.h"
 #include "gui/export/ExportDialog.h"
+#include "gui/remote/RemoteHandler.h"
+#include "gui/remote/RemoteSettings.h"
 #include "gui/reports/ReportsDialog.h"
 #include "gui/wizard/ImportWizard.h"
 #include "gui/wizard/NewDatabaseWizard.h"
@@ -40,8 +44,12 @@
 
 #include <QDialog>
 #include <QFile>
+#include <QFileInfo>
+#include <QScopeGuard>
 #include <QTimer>
 #include <QVBoxLayout>
+
+#include <algorithm>
 
 namespace
 {
@@ -165,6 +173,8 @@ namespace ClassicBridge
         settings->load(db);
         if (initialPage == 1) {
             settings->showDatabaseKeySettings(securityTab);
+        } else if (initialPage == 2) {
+            settings->showRemoteSettings();
         }
         layout->addWidget(settings);
 
@@ -252,6 +262,230 @@ namespace ClassicBridge
         newDb->rootGroup()->setNotes(db->rootGroup()->notes());
         newDb->markAsModified();
         return newDb;
+    }
+
+    QStringList remoteSyncProfileNames(const QSharedPointer<Database>& db)
+    {
+        if (!db) {
+            return {};
+        }
+        RemoteSettings settings(db);
+        const auto params = settings.getAllRemoteParams();
+        const auto cleanup = qScopeGuard([&params] { qDeleteAll(params); });
+        QStringList names;
+        names.reserve(params.size());
+        for (const auto* item : params) {
+            if (item && !item->name.isEmpty()) {
+                names.append(item->name);
+            }
+        }
+        std::sort(names.begin(), names.end(), [](const QString& a, const QString& b) {
+            return QString::compare(a, b, Qt::CaseInsensitive) < 0;
+        });
+        return names;
+    }
+
+    QSharedPointer<Database> promptUnlockDatabase(QWidget* parent, const QString& filePath, const QString& title)
+    {
+        if (filePath.isEmpty()) {
+            return {};
+        }
+        QDialog dialog(parent);
+        dialog.setObjectName(QStringLiteral("classicUnlockDialog"));
+        dialog.setWindowTitle(title.isEmpty() ? QObject::tr("Unlock database") : title);
+        dialog.resize(620, 460);
+
+        auto* layout = new QVBoxLayout(&dialog);
+        layout->setContentsMargins(0, 0, 0, 0);
+        auto* openWidget = new DatabaseOpenWidget(&dialog);
+        openWidget->load(filePath);
+        layout->addWidget(openWidget);
+
+        QObject::connect(openWidget, &DatabaseOpenWidget::dialogFinished, &dialog, [&](bool accepted) {
+            if (accepted) {
+                dialog.accept();
+            } else {
+                dialog.reject();
+            }
+        });
+
+        if (dialog.exec() != QDialog::Accepted) {
+            openWidget->clearForms();
+            return {};
+        }
+        return openWidget->database();
+    }
+
+    RemoteSyncResult syncWithRemote(QWidget* parent,
+                                    const QSharedPointer<Database>& db,
+                                    const QString& profileName,
+                                    std::function<bool(QString*)> saveLocalDb,
+                                    std::function<void(const QString&)> onProgress)
+    {
+        RemoteSyncResult result;
+        if (!db) {
+            result.errorMessage = QObject::tr("No current database.");
+            return result;
+        }
+
+        RemoteSettings settings(db);
+        const auto allParams = settings.getAllRemoteParams();
+        const auto paramsCleanup = qScopeGuard([&allParams] { qDeleteAll(allParams); });
+        const auto* params = settings.getRemoteParams(profileName);
+        if (!params) {
+            result.errorMessage = QObject::tr("Remote Sync profile '%1' was not found.").arg(profileName);
+            return result;
+        }
+        if (params->downloadCommand.isEmpty() && params->uploadCommand.isEmpty()) {
+            result.errorMessage = QObject::tr("Remote Sync did not contain any download or upload commands.");
+            return result;
+        }
+
+        QString tempFilePath;
+        const auto tempCleanup = qScopeGuard([&tempFilePath] {
+            if (!tempFilePath.isEmpty()) {
+                QFile::remove(tempFilePath);
+            }
+        });
+
+        RemoteHandler remoteHandler(parent);
+        QString uploadPath;
+
+        if (!params->downloadCommand.isEmpty()) {
+            if (onProgress) {
+                onProgress(QObject::tr("Downloading '%1'…").arg(params->name));
+            }
+            const auto dl = remoteHandler.download(params);
+            if (!dl.success) {
+                result.errorMessage = dl.errorMessage;
+                return result;
+            }
+            tempFilePath = dl.filePath;
+
+            QString openError;
+            auto remoteDb = QSharedPointer<Database>::create();
+            if (!remoteDb->open(dl.filePath, db->key(), &openError)) {
+                remoteDb = promptUnlockDatabase(parent, dl.filePath, QObject::tr("Unlock remote database"));
+                if (!remoteDb) {
+                    result.canceled = true;
+                    result.errorMessage = QObject::tr("Remote database unlock canceled.");
+                    return result;
+                }
+            }
+            remoteDb->markAsTemporaryDatabase();
+
+            if (onProgress) {
+                onProgress(QObject::tr("Merging changes…"));
+            }
+            Merger localToRemote(db.data(), remoteDb.data());
+            Merger remoteToLocal(remoteDb.data(), db.data());
+            const auto remoteChanges = localToRemote.merge();
+            const auto localChanges = remoteToLocal.merge();
+            result.localChanged = !localChanges.isEmpty();
+
+            if (!localChanges.isEmpty() || !remoteChanges.isEmpty() || db->isModified()) {
+                QString saveError;
+                if (saveLocalDb && !saveLocalDb(&saveError)) {
+                    result.errorMessage = QObject::tr("Error while saving local database: %1").arg(saveError);
+                    return result;
+                }
+                if (!remoteDb->save(Database::Atomic, {}, &saveError)) {
+                    result.errorMessage =
+                        QObject::tr("Error while saving remote database %1: %2").arg(dl.filePath, saveError);
+                    return result;
+                }
+            }
+            uploadPath = dl.filePath;
+        } else {
+            if (db->filePath().isEmpty() || db->isModified()) {
+                QString saveError;
+                if (saveLocalDb && !saveLocalDb(&saveError)) {
+                    result.errorMessage = QObject::tr("Error while saving local database: %1").arg(saveError);
+                    return result;
+                }
+            }
+            if (db->filePath().isEmpty()) {
+                result.errorMessage = QObject::tr("Save the database to a file before uploading.");
+                return result;
+            }
+            uploadPath = db->filePath();
+        }
+
+        if (!params->uploadCommand.isEmpty()) {
+            if (onProgress) {
+                onProgress(QObject::tr("Uploading '%1'…").arg(params->name));
+            }
+            const auto ul = remoteHandler.upload(uploadPath, params);
+            if (!ul.success) {
+                result.errorMessage = ul.errorMessage;
+                return result;
+            }
+        }
+
+        result.success = true;
+        return result;
+    }
+
+    bool mergeDatabaseFromFile(QWidget* parent,
+                               const QSharedPointer<Database>& db,
+                               const QString& filePath,
+                               bool* changed,
+                               QString* message)
+    {
+        if (changed) {
+            *changed = false;
+        }
+        if (message) {
+            message->clear();
+        }
+        if (!db) {
+            if (message) {
+                *message = QObject::tr("No current database.");
+            }
+            return false;
+        }
+
+        QString chosenPath = filePath;
+        if (chosenPath.isEmpty()) {
+            chosenPath = fileDialog()->getOpenFileName(
+                parent,
+                QObject::tr("Select KeePass database to merge"),
+                FileDialog::getLastDir(QStringLiteral("database")),
+                QStringLiteral("%1 (*.kdbx);;%2 (*)").arg(QObject::tr("KeePass 2 database"), QObject::tr("All files")));
+            if (chosenPath.isEmpty()) {
+                return false;
+            }
+            FileDialog::saveLastDir(QStringLiteral("database"), chosenPath, true);
+        }
+
+        auto srcDb = QSharedPointer<Database>::create();
+        QString openError;
+        if (!srcDb->open(chosenPath, db->key(), &openError)) {
+            srcDb = promptUnlockDatabase(parent, chosenPath, QObject::tr("Unlock database to merge"));
+            if (!srcDb) {
+                return false;
+            }
+        }
+
+        auto* mergeDialog = new MergeDialog(srcDb, db, parent);
+        bool mergedChanges = false;
+        bool mergeCompleted = false;
+        QObject::connect(mergeDialog, &MergeDialog::databaseMerged, mergeDialog, [&](bool dbChanged) {
+            mergedChanges = dbChanged;
+            mergeCompleted = true;
+        });
+
+        if (mergeDialog->exec() != QDialog::Accepted && !mergeCompleted) {
+            return false;
+        }
+        if (changed) {
+            *changed = mergedChanges;
+        }
+        if (message) {
+            *message = mergedChanges ? QObject::tr("Successfully merged the selected database.")
+                                     : QObject::tr("No changes were made by the merge operation.");
+        }
+        return true;
     }
 
     bool exportDatabaseCsv(QWidget* parent, const QSharedPointer<Database>& db, QString* error)

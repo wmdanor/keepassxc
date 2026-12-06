@@ -412,7 +412,8 @@ add_library(keepassxc_gui_2 STATIC
         gui2/ModernFrontend.cpp
         gui2/ModernTheme.cpp
         gui2/ModernWindow.cpp
-        gui2/PasswordGeneratorPanel.cpp)
+        gui2/PasswordGeneratorPanel.cpp
+        gui2/modern.qrc)
 target_link_libraries(keepassxc_gui_2 PRIVATE keepassxc_gui)
 
 # Main Executable Definition

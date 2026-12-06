@@ -18,8 +18,10 @@
 #include "EntryEditorWidget.h"
 
 #include "CustomFieldsEditor.h"
+#include "ModernTheme.h"
 #include "PasswordGeneratorPanel.h"
 #include "core/EntryAttributes.h"
+#include "core/Tools.h"
 #include "gui/Icons.h"
 
 #include <QCheckBox>
@@ -36,6 +38,7 @@
 #include <QPushButton>
 #include <QRegularExpression>
 #include <QScrollArea>
+#include <QSet>
 #include <QShortcut>
 #include <QSignalBlocker>
 #include <QSpinBox>
@@ -183,6 +186,31 @@ namespace
         return result;
     }
 
+    bool templateIncludesKey(const VaultSession::TemplateInfo* tmpl, const QString& key)
+    {
+        if (!tmpl) {
+            return false;
+        }
+        return std::any_of(
+            tmpl->fields.cbegin(), tmpl->fields.cend(), [&key](const VaultSession::TemplateField& field) {
+                return field.type != VaultSession::FieldType::Divider && field.key == key;
+            });
+    }
+
+    const VaultSession::TemplateInfo* findTemplateById(const QList<VaultSession::TemplateInfo>& templates,
+                                                       const QString& id)
+    {
+        if (id.isEmpty()) {
+            return nullptr;
+        }
+        for (const auto& tmpl : templates) {
+            if (tmpl.id == id) {
+                return &tmpl;
+            }
+        }
+        return nullptr;
+    }
+
     QList<VaultSession::Field> defaultNewFields(const QString& defaultUserName)
     {
         return {
@@ -214,6 +242,7 @@ namespace
 
 EntryEditorWidget::EntryEditorWidget(const VaultSession::EntryDetails& details,
                                      const QStringList& vaultTags,
+                                     const QList<VaultSession::TemplateInfo>& templates,
                                      bool autoSave,
                                      QWidget* parent)
     : QWidget(parent)
@@ -221,6 +250,8 @@ EntryEditorWidget::EntryEditorWidget(const VaultSession::EntryDetails& details,
     , m_initialStrength(details.passwordStrength)
     , m_initialTags(details.tags)
 {
+    const auto initialTemplateId =
+        details.templateId.isNull() ? QString() : Tools::uuidToHex(details.templateId).toUpper();
     const auto subtitle = details.templateName.isEmpty() ? QString() : tr("Template · %1").arg(details.templateName);
     initUi(tr("Edit entry"),
            subtitle,
@@ -229,19 +260,41 @@ EntryEditorWidget::EntryEditorWidget(const VaultSession::EntryDetails& details,
            details.totp,
            details.tags,
            vaultTags,
+           templates,
+           initialTemplateId,
            autoSave);
 }
 
 EntryEditorWidget::EntryEditorWidget(const QString& targetGroupName,
                                      const QString& defaultUserName,
                                      const QStringList& vaultTags,
+                                     const QList<VaultSession::TemplateInfo>& templates,
+                                     const QString& initialTemplateId,
                                      bool autoSave,
                                      QWidget* parent)
     : QWidget(parent)
     , m_isNew(true)
+    , m_defaultUserName(defaultUserName)
 {
-    const auto subtitle = targetGroupName.isEmpty() ? QString() : tr("Group · %1").arg(targetGroupName);
-    initUi(tr("New entry"), subtitle, defaultNewFields(defaultUserName), {}, {}, {}, vaultTags, autoSave);
+    const auto* initialTemplate = findTemplateById(templates, initialTemplateId);
+    const QString effectiveUserName =
+        (!initialTemplate || templateIncludesKey(initialTemplate, EntryAttributes::UserNameKey)) ? defaultUserName
+                                                                                                 : QString();
+    QString subtitle = targetGroupName.isEmpty() ? QString() : tr("Group · %1").arg(targetGroupName);
+    if (initialTemplate) {
+        subtitle = subtitle.isEmpty() ? tr("Template · %1").arg(initialTemplate->name)
+                                      : tr("%1 · %2").arg(subtitle, initialTemplate->name);
+    }
+    initUi(tr("New entry"),
+           subtitle,
+           defaultNewFields(effectiveUserName),
+           {},
+           {},
+           {},
+           vaultTags,
+           templates,
+           initialTemplateId,
+           autoSave);
 }
 
 void EntryEditorWidget::initUi(const QString& heading,
@@ -251,9 +304,30 @@ void EntryEditorWidget::initUi(const QString& heading,
                                const VaultSession::TotpInfo& totp,
                                const QStringList& entryTags,
                                const QStringList& vaultTags,
+                               const QList<VaultSession::TemplateInfo>& templates,
+                               const QString& initialTemplateId,
                                bool autoSave)
 {
     m_initialStrength = initialStrength;
+    m_templates = templates;
+    m_selectedTemplateId = initialTemplateId;
+
+    if (!m_isNew) {
+        m_hasLoginValues = totp.configured;
+        for (const auto& field : fields) {
+            if ((field.key == EntryAttributes::UserNameKey || field.key == EntryAttributes::PasswordKey
+                 || field.key == EntryAttributes::URLKey)
+                && field.hasValue) {
+                m_hasLoginValues = true;
+            }
+            if (field.custom && field.existsOnEntry) {
+                m_initialCustomFields.insert(field.key, field);
+            }
+            if (field.fromTemplate) {
+                m_initialTemplateFields.insert(field.key, field);
+            }
+        }
+    }
 
     auto* root = new QVBoxLayout(this);
     root->setContentsMargins(0, 0, 0, 0);
@@ -294,6 +368,7 @@ void EntryEditorWidget::initUi(const QString& heading,
     m_scroll->setObjectName(QStringLiteral("detailScroll"));
     m_scroll->setWidgetResizable(true);
     m_scroll->setFrameShape(QFrame::NoFrame);
+    m_scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
     if (m_scroll->viewport()) {
         m_scroll->viewport()->setObjectName(QStringLiteral("detailViewport"));
     }
@@ -310,21 +385,63 @@ void EntryEditorWidget::initUi(const QString& heading,
     fieldsCardLayout->setSpacing(10);
     fieldsCardLayout->addWidget(makeLabel(tr("ENTRY FIELDS"), fieldsCard, QStringLiteral("sectionHeader")));
 
-    auto* formHost = new QWidget(fieldsCard);
-    auto* form = new QFormLayout(formHost);
+    auto* topFormHost = new QWidget(fieldsCard);
+    auto* topForm = new QFormLayout(topFormHost);
+    topForm->setContentsMargins(0, 0, 0, 0);
+    topForm->setFormAlignment(Qt::AlignTop);
+    topForm->setRowWrapPolicy(QFormLayout::WrapAllRows);
+    topForm->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
+
+    for (const auto& field : fields) {
+        if (field.key == EntryAttributes::TitleKey) {
+            addStandardRow(topForm, field);
+            break;
+        }
+    }
+
+    m_templateCombo = new QComboBox(topFormHost);
+    m_templateCombo->setObjectName(QStringLiteral("editorTemplateCombo"));
+    m_templateCombo->addItem(tr("Login (Default)"), QString());
+    for (const auto& tmpl : m_templates) {
+        m_templateCombo->addItem(tmpl.name, tmpl.id);
+    }
+    if (!m_selectedTemplateId.isEmpty()) {
+        const int idx = m_templateCombo->findData(m_selectedTemplateId);
+        if (idx >= 0) {
+            m_templateCombo->setCurrentIndex(idx);
+        }
+    }
+    topForm->addRow(makeLabel(tr("Template"), topFormHost, QStringLiteral("fieldLabel")), m_templateCombo);
+    fieldsCardLayout->addWidget(topFormHost);
+
+    m_templateFieldsHost = new QWidget(fieldsCard);
+    m_templateFieldsHost->setObjectName(QStringLiteral("editorTemplateFields"));
+    m_templateFieldsLayout = new QFormLayout(m_templateFieldsHost);
+    m_templateFieldsLayout->setContentsMargins(0, 0, 0, 0);
+    m_templateFieldsLayout->setFormAlignment(Qt::AlignTop);
+    m_templateFieldsLayout->setRowWrapPolicy(QFormLayout::WrapAllRows);
+    m_templateFieldsLayout->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
+    fieldsCardLayout->addWidget(m_templateFieldsHost);
+
+    m_showLoginFields = new QCheckBox(tr("Show login fields (Username, Password, URL, TOTP)"), fieldsCard);
+    m_showLoginFields->setObjectName(QStringLiteral("editorShowLoginFields"));
+    fieldsCardLayout->addWidget(m_showLoginFields);
+
+    m_loginContainer = new QWidget(fieldsCard);
+    auto* form = new QFormLayout(m_loginContainer);
     form->setContentsMargins(0, 0, 0, 0);
     form->setFormAlignment(Qt::AlignTop);
     form->setRowWrapPolicy(QFormLayout::WrapAllRows);
     form->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
 
     for (const auto& field : fields) {
-        if (!field.custom && field.key != EntryAttributes::NotesKey) {
+        if (!field.custom && field.key != EntryAttributes::TitleKey && field.key != EntryAttributes::NotesKey) {
             addStandardRow(form, field);
         }
     }
 
     // One-time password (TOTP) section
-    auto* totpContainer = new QWidget(formHost);
+    auto* totpContainer = new QWidget(m_loginContainer);
     auto* totpLayout = new QVBoxLayout(totpContainer);
     totpLayout->setContentsMargins(0, 0, 0, 0);
     totpLayout->setSpacing(6);
@@ -407,10 +524,18 @@ void EntryEditorWidget::initUi(const QString& heading,
 
     totpLayout->addWidget(m_totpDrawer);
     m_totpDrawer->setVisible(false);
-    form->addRow(makeLabel(tr("One-time password"), formHost, QStringLiteral("fieldLabel")), totpContainer);
+    form->addRow(makeLabel(tr("One-time password"), m_loginContainer, QStringLiteral("fieldLabel")), totpContainer);
+    fieldsCardLayout->addWidget(m_loginContainer);
+
+    auto* bottomFormHost = new QWidget(fieldsCard);
+    auto* bottomForm = new QFormLayout(bottomFormHost);
+    bottomForm->setContentsMargins(0, 0, 0, 0);
+    bottomForm->setFormAlignment(Qt::AlignTop);
+    bottomForm->setRowWrapPolicy(QFormLayout::WrapAllRows);
+    bottomForm->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
 
     // Tags section
-    auto* tagsContainer = new QWidget(formHost);
+    auto* tagsContainer = new QWidget(bottomFormHost);
     auto* tagsLayout = new QVBoxLayout(tagsContainer);
     tagsLayout->setContentsMargins(0, 0, 0, 0);
     tagsLayout->setSpacing(6);
@@ -449,16 +574,23 @@ void EntryEditorWidget::initUi(const QString& heading,
         }
         tagsLayout->addWidget(tagsWrap);
     }
-    form->addRow(makeLabel(tr("Tags"), formHost, QStringLiteral("fieldLabel")), tagsContainer);
+    bottomForm->addRow(makeLabel(tr("Tags"), bottomFormHost, QStringLiteral("fieldLabel")), tagsContainer);
 
     for (const auto& field : fields) {
         if (field.key == EntryAttributes::NotesKey) {
-            addStandardRow(form, field);
+            addStandardRow(bottomForm, field);
         }
     }
 
-    fieldsCardLayout->addWidget(formHost);
+    fieldsCardLayout->addWidget(bottomFormHost);
     body->addWidget(fieldsCard);
+
+    QList<VaultSession::Field> extraCustomFields;
+    for (const auto& field : fields) {
+        if (field.custom && !field.fromTemplate) {
+            extraCustomFields.append(field);
+        }
+    }
 
     auto* customCard = new QFrame(panel);
     customCard->setObjectName(QStringLiteral("fieldCard"));
@@ -467,7 +599,7 @@ void EntryEditorWidget::initUi(const QString& heading,
     customCardLayout->setSpacing(8);
     customCardLayout->addWidget(makeLabel(tr("CUSTOM FIELDS"), customCard, QStringLiteral("sectionHeader")));
 
-    m_customFields = new CustomFieldsEditor(fields, customCard);
+    m_customFields = new CustomFieldsEditor(extraCustomFields, customCard);
     m_customFields->setObjectName(QStringLiteral("editorCustomFields"));
     customCardLayout->addWidget(m_customFields);
     body->addWidget(customCard);
@@ -486,6 +618,33 @@ void EntryEditorWidget::initUi(const QString& heading,
     auto* saveShortcut = new QShortcut(QKeySequence(Qt::CTRL | Qt::Key_Return), this);
     saveShortcut->setContext(Qt::WidgetWithChildrenShortcut);
     connect(saveShortcut, &QShortcut::activated, this, &EntryEditorWidget::saveRequested);
+
+    connect(m_templateCombo, &QComboBox::currentIndexChanged, this, [this] {
+        for (const auto& row : m_templateRows) {
+            if (row.type == VaultSession::FieldType::Divider || row.originallyProtected) {
+                continue;
+            }
+            if (row.text) {
+                m_draftTemplateValues.insert(row.key, row.text->toPlainText());
+            } else if (row.line) {
+                m_draftTemplateValues.insert(row.key, row.line->text());
+            }
+        }
+        m_selectedTemplateId = m_templateCombo->currentData().toString();
+        m_templateChanged = true;
+        markDirty();
+        if (m_isNew && m_userName && !m_userName->isModified()) {
+            const auto* active = findTemplateById(m_templates, m_selectedTemplateId);
+            if (active && !templateIncludesKey(active, EntryAttributes::UserNameKey)) {
+                m_userName->clear();
+            } else if (!active && m_userName->text().isEmpty() && !m_defaultUserName.isEmpty()) {
+                m_userName->setText(m_defaultUserName);
+            }
+        }
+        rebuildTemplateFields();
+        updateLoginFieldsVisibility();
+    });
+    connect(m_showLoginFields, &QCheckBox::toggled, this, [this] { updateLoginFieldsVisibility(); });
 
     connect(m_showTotpSecret, &QPushButton::toggled, this, [this](bool show) {
         m_totpSecret->setEchoMode(show ? QLineEdit::Normal : QLineEdit::Password);
@@ -541,6 +700,8 @@ void EntryEditorWidget::initUi(const QString& heading,
     });
     connect(m_customFields, &CustomFieldsEditor::modified, this, &EntryEditorWidget::markDirty);
 
+    rebuildTemplateFields();
+    updateLoginFieldsVisibility();
     updatePasswordStrengthDisplay();
     updateTotpState();
 }
@@ -562,7 +723,7 @@ void EntryEditorWidget::addStandardRow(QFormLayout* form, const VaultSession::Fi
         auto* controls = new QHBoxLayout;
         m_password = new QLineEdit(container);
         m_password->setObjectName(QStringLiteral("editorPassword"));
-        m_password->setMinimumWidth(120);
+        m_password->setMinimumWidth(80);
         m_password->setEchoMode(QLineEdit::Password);
         m_password->setFont(QFontDatabase::systemFont(QFontDatabase::FixedFont));
         m_password->setAccessibleName(field.label);
@@ -595,9 +756,10 @@ void EntryEditorWidget::addStandardRow(QFormLayout* form, const VaultSession::Fi
 
         auto* strengthRow = new QHBoxLayout;
         m_strengthBar = new QProgressBar(container);
+        m_strengthBar->setObjectName(QStringLiteral("strengthProgressBar"));
         m_strengthBar->setRange(0, 100);
         m_strengthBar->setTextVisible(false);
-        m_strengthBar->setMaximumHeight(6);
+        m_strengthBar->setFixedHeight(6);
         m_strengthLabel = makeLabel({}, container, QStringLiteral("infoText"));
         m_strengthLabel->setWordWrap(false);
         strengthRow->addWidget(m_strengthBar, 1);
@@ -720,15 +882,184 @@ void EntryEditorWidget::addStandardRow(QFormLayout* form, const VaultSession::Fi
             m_title = row.line;
         } else if (field.key == EntryAttributes::UserNameKey) {
             row.line->setObjectName(QStringLiteral("editorUsername"));
+            m_userName = row.line;
         } else if (field.key == EntryAttributes::URLKey) {
             row.line->setObjectName(QStringLiteral("editorUrl"));
             row.line->setPlaceholderText(QStringLiteral("https://example.com"));
+            m_url = row.line;
         }
         form->addRow(makeLabel(field.label, parent, QStringLiteral("fieldLabel")), row.line);
         connect(row.line, &QLineEdit::textEdited, this, &EntryEditorWidget::markDirty);
     }
 
     m_standardRows.append(row);
+}
+
+void EntryEditorWidget::rebuildTemplateFields()
+{
+    m_templateRows.clear();
+    while (m_templateFieldsLayout->rowCount() > 0) {
+        m_templateFieldsLayout->removeRow(0);
+    }
+
+    QList<VaultSession::TemplateField> schema;
+    if (const auto* active = findTemplateById(m_templates, m_selectedTemplateId)) {
+        schema = active->fields;
+    } else if (!m_isNew && !m_templateChanged && !m_initialTemplateFields.isEmpty()) {
+        auto existingList = m_initialTemplateFields.values();
+        std::sort(
+            existingList.begin(), existingList.end(), [](const VaultSession::Field& a, const VaultSession::Field& b) {
+                if (a.templatePosition != b.templatePosition) {
+                    return a.templatePosition < b.templatePosition;
+                }
+                return QString::compare(a.key, b.key, Qt::CaseInsensitive) < 0;
+            });
+        for (const auto& f : existingList) {
+            schema.append({f.key, f.label, f.fieldType, f.protectedValue, f.custom, f.templatePosition, {}});
+        }
+    }
+
+    for (const auto& sf : schema) {
+        if (!sf.custom) {
+            continue;
+        }
+
+        if (sf.type == VaultSession::FieldType::Divider) {
+            auto* dividerWidget = new QWidget(m_templateFieldsHost);
+            auto* divLayout = new QVBoxLayout(dividerWidget);
+            divLayout->setContentsMargins(0, 6, 0, 2);
+            divLayout->setSpacing(4);
+            auto* line = new QFrame(dividerWidget);
+            line->setObjectName(QStringLiteral("fieldDivider"));
+            line->setFrameShape(QFrame::HLine);
+            line->setFixedHeight(1);
+            divLayout->addWidget(line);
+            if (!sf.label.isEmpty()) {
+                auto* lbl = makeLabel(sf.label.toUpper(), dividerWidget, QStringLiteral("sectionHeader"));
+                lbl->setObjectName(QStringLiteral("editorTemplateDivider_%1").arg(sf.key));
+                divLayout->addWidget(lbl);
+            }
+            m_templateFieldsLayout->addRow(dividerWidget);
+            continue;
+        }
+
+        TemplateRow row;
+        row.key = sf.key;
+        row.type = sf.type;
+        const auto existingIt = m_initialCustomFields.constFind(sf.key);
+        const bool existed = (existingIt != m_initialCustomFields.constEnd());
+        row.existsOnEntry = existed;
+        row.originallyProtected = existed && existingIt->protectedValue;
+        row.hasValue = existed && existingIt->hasValue;
+
+        QString initialValue;
+        if (m_draftTemplateValues.contains(sf.key)) {
+            initialValue = m_draftTemplateValues.value(sf.key);
+        } else if (existed && !row.originallyProtected) {
+            initialValue = existingIt->value;
+        } else if (m_isNew && !sf.defaultValue.isEmpty()) {
+            initialValue = sf.defaultValue;
+        }
+
+        const bool isProtected = row.originallyProtected
+                                 || (sf.type == VaultSession::FieldType::ProtectedInline
+                                     || sf.type == VaultSession::FieldType::ProtectedMultiline);
+        if (isProtected) {
+            auto* controls = new QHBoxLayout;
+            row.line = new QLineEdit(m_templateFieldsHost);
+            row.line->setObjectName(QStringLiteral("editorTemplateField_%1").arg(sf.key));
+            row.line->setEchoMode(QLineEdit::Password);
+            row.line->setFont(QFontDatabase::systemFont(QFontDatabase::FixedFont));
+            row.line->setAccessibleName(sf.label);
+            controls->addWidget(row.line, 1);
+
+            row.show = new QPushButton(tr("Show"), m_templateFieldsHost);
+            row.show->setProperty("role", QStringLiteral("subtleAction"));
+            row.show->setIcon(icons()->icon(QStringLiteral("password-show-on")));
+            row.show->setCheckable(true);
+            row.show->setAccessibleName(tr("Show %1").arg(sf.label));
+            controls->addWidget(row.show);
+
+            if (!m_isNew && row.originallyProtected && row.hasValue) {
+                row.line->setEnabled(false);
+                row.line->setPlaceholderText(tr("Existing value unchanged"));
+                row.show->setEnabled(false);
+                row.replace = new QCheckBox(tr("Replace"), m_templateFieldsHost);
+                row.replace->setAccessibleName(tr("Replace %1").arg(sf.label));
+                controls->addWidget(row.replace);
+                connect(row.replace,
+                        &QCheckBox::toggled,
+                        row.line,
+                        [this, line = row.line, showBtn = row.show](bool replace) {
+                            line->setEnabled(replace);
+                            showBtn->setEnabled(replace);
+                            if (!replace) {
+                                const QSignalBlocker block(line);
+                                line->clear();
+                                showBtn->setChecked(false);
+                            }
+                            markDirty();
+                        });
+            } else if (!initialValue.isEmpty()) {
+                row.line->setText(initialValue);
+            }
+
+            connect(row.show, &QPushButton::toggled, row.line, [this, line = row.line, showBtn = row.show](bool show) {
+                line->setEchoMode(show ? QLineEdit::Normal : QLineEdit::Password);
+                showBtn->setText(show ? tr("Hide") : tr("Show"));
+                showBtn->setIcon(
+                    icons()->icon(show ? QStringLiteral("password-show-off") : QStringLiteral("password-show-on")));
+            });
+            connect(row.line, &QLineEdit::textEdited, this, &EntryEditorWidget::markDirty);
+            m_templateFieldsLayout->addRow(makeLabel(sf.label, m_templateFieldsHost, QStringLiteral("fieldLabel")),
+                                           controls);
+        } else if (sf.type == VaultSession::FieldType::Multiline || initialValue.contains(QLatin1Char('\n'))) {
+            row.text = new QPlainTextEdit(initialValue, m_templateFieldsHost);
+            row.text->setObjectName(QStringLiteral("editorTemplateField_%1").arg(sf.key));
+            row.text->setMinimumHeight(row.text->fontMetrics().lineSpacing() * 4 + 12);
+            row.text->setAccessibleName(sf.label);
+            m_templateFieldsLayout->addRow(makeLabel(sf.label, m_templateFieldsHost, QStringLiteral("fieldLabel")),
+                                           row.text);
+            connect(row.text, &QPlainTextEdit::textChanged, this, &EntryEditorWidget::markDirty);
+        } else {
+            row.line = new QLineEdit(initialValue, m_templateFieldsHost);
+            row.line->setObjectName(QStringLiteral("editorTemplateField_%1").arg(sf.key));
+            row.line->setAccessibleName(sf.label);
+            if (sf.type == VaultSession::FieldType::Url) {
+                row.line->setPlaceholderText(QStringLiteral("https://example.com"));
+            } else if (sf.type == VaultSession::FieldType::Date) {
+                row.line->setPlaceholderText(QStringLiteral("MM/YY"));
+            }
+            m_templateFieldsLayout->addRow(makeLabel(sf.label, m_templateFieldsHost, QStringLiteral("fieldLabel")),
+                                           row.line);
+            connect(row.line, &QLineEdit::textEdited, this, &EntryEditorWidget::markDirty);
+        }
+
+        m_templateRows.append(row);
+    }
+
+    m_templateFieldsHost->setVisible(m_templateFieldsLayout->rowCount() > 0);
+}
+
+void EntryEditorWidget::updateLoginFieldsVisibility()
+{
+    const auto* active = findTemplateById(m_templates, m_selectedTemplateId);
+    const bool hasSelectedTemplate = !m_selectedTemplateId.isEmpty();
+    const bool templateHasLogin = !hasSelectedTemplate || !active
+                                  || templateIncludesKey(active, EntryAttributes::UserNameKey)
+                                  || templateIncludesKey(active, EntryAttributes::PasswordKey)
+                                  || templateIncludesKey(active, EntryAttributes::URLKey);
+    const bool hasEnteredLogin = m_hasLoginValues || (m_userName && !m_userName->text().trimmed().isEmpty())
+                                 || (m_url && !m_url->text().trimmed().isEmpty())
+                                 || (m_password && !m_password->text().isEmpty()) || m_passwordChanged;
+
+    if (templateHasLogin || hasEnteredLogin) {
+        m_showLoginFields->setVisible(false);
+        m_loginContainer->setVisible(true);
+    } else {
+        m_showLoginFields->setVisible(true);
+        m_loginContainer->setVisible(m_showLoginFields->isChecked());
+    }
 }
 
 bool EntryEditorWidget::isNewEntry() const
@@ -744,6 +1075,10 @@ bool EntryEditorWidget::isDirty() const
 VaultSession::EntryEdit EntryEditorWidget::buildEdit() const
 {
     VaultSession::EntryEdit edit;
+    if ((m_isNew && !m_selectedTemplateId.isEmpty()) || m_templateChanged) {
+        edit.templateId = m_selectedTemplateId;
+    }
+
     for (const auto& row : m_standardRows) {
         if (row.key == EntryAttributes::PasswordKey) {
             if (m_isNew) {
@@ -783,7 +1118,66 @@ VaultSession::EntryEdit EntryEditorWidget::buildEdit() const
         edit.totp.algorithm = m_totpAlgorithm->currentData().toInt();
     }
 
-    edit.customFields = m_customFields->edits();
+    QSet<QString> handledKeys;
+    for (const auto& row : m_templateRows) {
+        handledKeys.insert(row.key);
+        const auto existingIt = m_initialCustomFields.constFind(row.key);
+        const bool existed = (existingIt != m_initialCustomFields.constEnd());
+
+        VaultSession::CustomFieldEdit cf;
+        cf.key = row.key;
+        if (existed) {
+            cf.originalKey = row.key;
+        }
+        cf.protect = (row.type == VaultSession::FieldType::ProtectedInline
+                      || row.type == VaultSession::FieldType::ProtectedMultiline)
+                     || (existed && existingIt->protectedValue);
+
+        if (row.originallyProtected && row.hasValue) {
+            if (row.replace && row.replace->isChecked()) {
+                cf.value = row.line ? row.line->text() : QString();
+            } else {
+                cf.value = std::nullopt;
+            }
+        } else if (row.text) {
+            const auto value = row.text->toPlainText();
+            if (!existed && value.isEmpty()) {
+                continue;
+            }
+            if (!existed || row.text->document()->isModified() || m_templateChanged) {
+                cf.value = value;
+            }
+        } else if (row.line) {
+            const auto value = row.line->text();
+            if (!existed && value.isEmpty()) {
+                continue;
+            }
+            if (!existed || row.line->isModified() || m_templateChanged) {
+                cf.value = value;
+            }
+        }
+
+        edit.customFields.append(std::move(cf));
+    }
+
+    for (const auto& extra : m_customFields->edits()) {
+        if (!handledKeys.contains(extra.key)) {
+            handledKeys.insert(extra.key);
+            if (extra.originalKey) {
+                handledKeys.insert(*extra.originalKey);
+            }
+            edit.customFields.append(extra);
+        }
+    }
+
+    if (!m_isNew) {
+        for (const auto& prevField : m_initialTemplateFields) {
+            if (prevField.existsOnEntry && prevField.custom && !handledKeys.contains(prevField.key)) {
+                edit.customFields.append({prevField.key, prevField.key, std::nullopt, prevField.protectedValue});
+            }
+        }
+    }
+
     edit.rememberCustomFieldOrder = m_customFields->orderChanged();
     return edit;
 }
@@ -819,6 +1213,15 @@ void EntryEditorWidget::clearSecrets()
         m_totpSecret->clear();
         m_totpSecret->setEchoMode(QLineEdit::Password);
     }
+    for (const auto& row : m_templateRows) {
+        const bool isProtected = row.originallyProtected || row.type == VaultSession::FieldType::ProtectedInline
+                                 || row.type == VaultSession::FieldType::ProtectedMultiline;
+        if (isProtected && row.line) {
+            const QSignalBlocker block(row.line);
+            row.line->clear();
+            row.line->setEchoMode(QLineEdit::Password);
+        }
+    }
     if (m_generator) {
         m_generator->clearSecrets();
     }
@@ -835,6 +1238,8 @@ void EntryEditorWidget::updatePasswordStrengthDisplay()
     const bool useExisting = !m_isNew && m_replacePassword && !m_replacePassword->isChecked();
     const auto strength = useExisting ? m_initialStrength : VaultSession::evaluatePassword(m_password->text());
     m_strengthBar->setValue(PasswordGeneratorPanel::strengthPercent(strength));
+    m_strengthBar->setStyleSheet(
+        ModernTheme::strengthProgressBarStylesheet(ModernTheme::colors(palette()), strength.quality));
     m_strengthLabel->setText(PasswordGeneratorPanel::strengthText(strength));
 }
 

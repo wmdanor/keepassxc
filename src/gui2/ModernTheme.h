@@ -75,8 +75,16 @@ namespace ModernTheme
         IconPixmapRole
     };
 
+    inline constexpr int RadiusContainer = 10;
+    inline constexpr int RadiusSubContainer = 8;
+    inline constexpr int RadiusControl = 6;
+    inline constexpr int RadiusItem = 5;
+    inline constexpr int RadiusTrack = 3;
+
     ModernColors colors(const QPalette& palette);
     QColor strengthColor(const ModernColors& c, VaultSession::PasswordStrength::Quality quality);
+    QString strengthPillStylesheet(const ModernColors& c, VaultSession::PasswordStrength::Quality quality);
+    QString strengthProgressBarStylesheet(const ModernColors& c, VaultSession::PasswordStrength::Quality quality);
     QString buildStylesheet(const ModernColors& c);
 } // namespace ModernTheme
 

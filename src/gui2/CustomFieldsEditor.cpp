@@ -196,6 +196,8 @@ CustomFieldsEditor::CustomFieldsEditor(const QList<VaultSession::Field>& fields,
 
     auto* body = new QHBoxLayout;
     m_fields = new QListWidget(this);
+    m_fields->setObjectName(QStringLiteral("customFieldsList"));
+    m_fields->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
     m_fields->setMinimumWidth(120);
     m_fields->setMaximumWidth(180);
     m_fields->setAccessibleName(tr("Custom fields"));

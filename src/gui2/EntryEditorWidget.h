@@ -20,6 +20,7 @@
 
 #include "core/VaultSession.h"
 
+#include <QHash>
 #include <QList>
 #include <QWidget>
 
@@ -43,11 +44,14 @@ class EntryEditorWidget : public QWidget
 public:
     EntryEditorWidget(const VaultSession::EntryDetails& details,
                       const QStringList& vaultTags,
+                      const QList<VaultSession::TemplateInfo>& templates,
                       bool autoSave,
                       QWidget* parent = nullptr);
     EntryEditorWidget(const QString& targetGroupName,
                       const QString& defaultUserName,
                       const QStringList& vaultTags,
+                      const QList<VaultSession::TemplateInfo>& templates,
+                      const QString& initialTemplateId,
                       bool autoSave,
                       QWidget* parent = nullptr);
 
@@ -75,6 +79,19 @@ private:
         bool hasValue = false;
     };
 
+    struct TemplateRow
+    {
+        QString key;
+        VaultSession::FieldType type = VaultSession::FieldType::Inline;
+        QLineEdit* line = nullptr;
+        QPlainTextEdit* text = nullptr;
+        QCheckBox* replace = nullptr;
+        QPushButton* show = nullptr;
+        bool originallyProtected = false;
+        bool hasValue = false;
+        bool existsOnEntry = false;
+    };
+
     void initUi(const QString& heading,
                 const QString& subtitle,
                 const QList<VaultSession::Field>& fields,
@@ -82,8 +99,12 @@ private:
                 const VaultSession::TotpInfo& totp,
                 const QStringList& entryTags,
                 const QStringList& vaultTags,
+                const QList<VaultSession::TemplateInfo>& templates,
+                const QString& initialTemplateId,
                 bool autoSave);
     void addStandardRow(QFormLayout* form, const VaultSession::Field& field);
+    void rebuildTemplateFields();
+    void updateLoginFieldsVisibility();
     void updatePasswordStrengthDisplay();
     void updateTotpState();
     void syncTagButtons();
@@ -93,14 +114,30 @@ private:
     bool m_dirty = false;
     bool m_passwordChanged = false;
     bool m_tagsChanged = false;
+    bool m_templateChanged = false;
+    bool m_hasLoginValues = false;
+    QString m_defaultUserName;
+    QString m_selectedTemplateId;
+    QList<VaultSession::TemplateInfo> m_templates;
+    QHash<QString, VaultSession::Field> m_initialCustomFields;
+    QHash<QString, VaultSession::Field> m_initialTemplateFields;
+    QHash<QString, QString> m_draftTemplateValues;
     VaultSession::PasswordStrength m_initialStrength;
     QStringList m_initialTags;
 
     QScrollArea* m_scroll = nullptr;
     QLabel* m_errorLabel = nullptr;
+    QComboBox* m_templateCombo = nullptr;
+    QWidget* m_templateFieldsHost = nullptr;
+    QFormLayout* m_templateFieldsLayout = nullptr;
+    QList<TemplateRow> m_templateRows;
+    QCheckBox* m_showLoginFields = nullptr;
+    QWidget* m_loginContainer = nullptr;
     QList<StandardRow> m_standardRows;
     QLineEdit* m_title = nullptr;
+    QLineEdit* m_userName = nullptr;
     QLineEdit* m_password = nullptr;
+    QLineEdit* m_url = nullptr;
     QCheckBox* m_replacePassword = nullptr;
     QPushButton* m_showPassword = nullptr;
     QPushButton* m_generateToggle = nullptr;

@@ -63,6 +63,10 @@ private:
     QWidget* createUnlockPage();
     QWidget* createVaultPage();
     void buildVaultMenu();
+    void buildSyncMenu();
+    void rebuildSyncMenu();
+    void buildNewTemplateMenu();
+    void rebuildNewTemplateMenu();
     void buildThemeMenu();
     void applyThemeStyles();
     void applySettingsChanges();
@@ -81,6 +85,8 @@ private:
     bool saveAs();
     bool confirmChanges();
     bool confirmDiscardDraft();
+    void syncWithRemote(const QString& profileName);
+    void mergeFromDatabase();
     void openGeneratorDialog();
     void openApplicationSettings();
     void openDatabaseSettings(int initialPage = 0, int securityTab = 0);
@@ -105,6 +111,7 @@ private:
     void updateSession(bool unlocked);
 
     void startNewEntry();
+    void startNewEntryWithTemplate(const QString& templateId);
     void startEditEntry(const QUuid& id, bool focusCustomFields = false);
     bool commitEdit();
     void cancelEdit(bool force = false);
@@ -125,6 +132,7 @@ private:
     QUuid m_editingTargetGroupId;
     QUuid m_totpEntryId;
     bool m_confirming = false;
+    bool m_syncing = false;
     bool m_restartRequested = false;
     QHash<QUuid, QPixmap> m_customIconCache;
 
@@ -146,6 +154,8 @@ private:
     QPushButton* m_vaultMenuButton = nullptr;
     QMenu* m_vaultMenu = nullptr;
     QMenu* m_exportMenu = nullptr;
+    QPushButton* m_syncButton = nullptr;
+    QMenu* m_syncMenu = nullptr;
     QPushButton* m_themeMenuButton = nullptr;
     QMenu* m_themeMenu = nullptr;
     QActionGroup* m_interfaceActions = nullptr;
@@ -166,6 +176,8 @@ private:
     QPushButton* m_lockButton = nullptr;
     QPushButton* m_saveButton = nullptr;
     QPushButton* m_newEntryButton = nullptr;
+    QPushButton* m_newTemplateButton = nullptr;
+    QMenu* m_newTemplateMenu = nullptr;
     QTreeWidget* m_groups = nullptr;
     QLineEdit* m_search = nullptr;
     QAction* m_searchAction = nullptr;

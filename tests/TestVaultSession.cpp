@@ -61,6 +61,7 @@ private slots:
     void testLaunchUrlAndTags();
     void testSmartFiltersIconsAndSorting();
     void testAdoptDatabaseSaveAsAndLegacyBridge();
+    void testTemplatesListBuiltInMaterializationAndCreditCard();
 
 private:
     QTemporaryDir m_dir;
@@ -934,6 +935,93 @@ void TestVaultSession::testAdoptDatabaseSaveAsAndLegacyBridge()
     QVERIFY2(reopened.unlock(targetPath, QStringLiteral("disposable"), {}, &error), qPrintable(error));
     QCOMPARE(reopened.summary().totalEntries, 1);
     QCOMPARE(reopened.fieldValue(entry->uuid(), EntryAttributes::PasswordKey), QStringLiteral("AdoptedPass!99"));
+}
+
+void TestVaultSession::testTemplatesListBuiltInMaterializationAndCreditCard()
+{
+    const auto path = m_dir.filePath(QStringLiteral("credit-cards.kdbx"));
+    Database database;
+    QVERIFY(database.setKey(m_key));
+    database.metadata()->setDefaultUserName(QStringLiteral("default-login-user"));
+    const auto rootId = database.rootGroup()->uuid();
+    QString error;
+    QVERIFY2(database.saveAs(path, Database::Atomic, {}, &error), qPrintable(error));
+
+    VaultSession session;
+    QVERIFY2(session.unlock(path, QStringLiteral("disposable"), {}, &error), qPrintable(error));
+
+    const auto available = session.templates();
+    QVERIFY(available.size() >= 5);
+    const auto cardIt = std::find_if(available.cbegin(), available.cend(), [](const VaultSession::TemplateInfo& info) {
+        return info.id == QStringLiteral("builtin:credit-card");
+    });
+    QVERIFY(cardIt != available.cend());
+    QVERIFY(cardIt->builtIn);
+    QCOMPARE(cardIt->iconNumber, 66);
+
+    VaultSession::EntryEdit edit;
+    edit.templateId = QStringLiteral("builtin:credit-card");
+    edit.standardFields.insert(EntryAttributes::TitleKey, QStringLiteral("Main Visa"));
+    edit.customFields.append({std::nullopt, QStringLiteral("Cardholder"), QStringLiteral("Alex Demo"), false});
+    edit.customFields.append(
+        {std::nullopt, QStringLiteral("Card Number"), QStringLiteral("4111 2222 3333 4444"), false});
+    edit.customFields.append({std::nullopt, QStringLiteral("CVV"), QStringLiteral("987"), true});
+
+    const auto createdId = session.createEntry(rootId, edit, &error);
+    QVERIFY2(!createdId.isNull(), qPrintable(error));
+
+    // Non-login template must NOT pollute UserName with defaultUserName
+    QVERIFY(session.fieldValue(createdId, EntryAttributes::UserNameKey).isEmpty());
+    QVERIFY(session.fieldValue(createdId, EntryAttributes::PasswordKey).isEmpty());
+
+    const auto details = session.details(createdId);
+    QCOMPARE(details.templateName, QStringLiteral("Credit Card"));
+    QVERIFY(!details.templateId.isNull());
+    QVERIFY(details.hasTemplateSchema);
+    QCOMPARE(details.iconNumber, 66);
+    bool sawCardNumber = false;
+    bool sawMissingPinFromSchema = false;
+    for (const auto& field : details.fields) {
+        if (field.key == QStringLiteral("Card Number")) {
+            sawCardNumber = true;
+            QVERIFY(field.fromTemplate);
+            QVERIFY(field.hasValue);
+            QVERIFY(field.existsOnEntry);
+            QVERIFY(!field.canRename);
+            QCOMPARE(field.fieldType, VaultSession::FieldType::Inline);
+        } else if (field.key == QStringLiteral("PIN")) {
+            sawMissingPinFromSchema = true;
+            QVERIFY(field.fromTemplate);
+            QVERIFY(!field.hasValue);
+            QVERIFY(!field.existsOnEntry);
+            QCOMPARE(field.fieldType, VaultSession::FieldType::ProtectedInline);
+        }
+    }
+    QVERIFY(sawCardNumber && sawMissingPinFromSchema);
+
+    // Built-in Credit Card should now appear as a materialized DB template (not duplicated as builtIn)
+    const auto updatedTemplates = session.templates();
+    int creditCardCount = 0;
+    for (const auto& tmpl : updatedTemplates) {
+        if (tmpl.name == QStringLiteral("Credit Card")) {
+            ++creditCardCount;
+            QVERIFY(!tmpl.builtIn);
+        }
+    }
+    QCOMPARE(creditCardCount, 1);
+
+    QVERIFY2(session.save(&error), qPrintable(error));
+    session.lock();
+
+    Database reopened;
+    QVERIFY2(reopened.open(path, m_key, &error), qPrintable(error));
+    const auto* templatesGroup = reopened.metadata()->entryTemplatesGroup();
+    QVERIFY(templatesGroup);
+    const auto* savedCard = reopened.rootGroup()->findEntryByUuid(createdId);
+    QVERIFY(savedCard);
+    QVERIFY(savedCard->username().isEmpty());
+    QVERIFY(!savedCard->attributes()->value(QStringLiteral("_etm_template_uuid")).isEmpty());
+    QVERIFY(!templatesGroup->entries().isEmpty());
 }
 
 #include "TestVaultSession.moc"

@@ -64,6 +64,18 @@ public:
         bool hasAttachments = false;
         QDateTime creationTime;
         QDateTime lastModificationTime;
+        QString templateName = {};
+    };
+
+    enum class FieldType
+    {
+        Inline,
+        ProtectedInline,
+        Multiline,
+        ProtectedMultiline,
+        Url,
+        Date,
+        Divider
     };
 
     struct Field
@@ -75,6 +87,32 @@ public:
         bool hasValue;
         bool custom;
         bool canRename;
+        bool fromTemplate = false;
+        FieldType fieldType = FieldType::Inline;
+        int templatePosition = -1;
+        bool existsOnEntry = true;
+    };
+
+    struct TemplateField
+    {
+        QString key;
+        QString label;
+        FieldType type = FieldType::Inline;
+        bool protectedValue = false;
+        bool custom = true;
+        int position = 0;
+        QString defaultValue;
+    };
+
+    struct TemplateInfo
+    {
+        QString id;
+        QUuid entryUuid;
+        QString name;
+        int iconNumber = 0;
+        QUuid iconUuid;
+        bool builtIn = false;
+        QList<TemplateField> fields;
     };
 
     struct PasswordStrength
@@ -134,6 +172,10 @@ public:
     struct EntryDetails
     {
         QString templateName;
+        QUuid templateId;
+        bool hasTemplateSchema = false;
+        bool isTemplateDefinition = false;
+        QList<TemplateField> templateSchemaFields;
         QUuid groupId;
         bool recycled = false;
         bool canRestore = false;
@@ -211,6 +253,9 @@ public:
         bool rememberCustomFieldOrder = false;
         std::optional<QStringList> tags;
         TotpEdit totp;
+        std::optional<QString> templateId;
+        std::optional<int> iconNumber;
+        std::optional<QUuid> iconUuid;
     };
 
     enum class ReferenceHandling
@@ -253,6 +298,7 @@ public:
     QSharedPointer<Database> legacyDatabase() const;
 
     QList<GroupItem> groups() const;
+    QList<TemplateInfo> templates() const;
     QUuid defaultCreateGroup(const QUuid& preferredGroup = {}) const;
     QString defaultUserName() const;
     QStringList tags() const;

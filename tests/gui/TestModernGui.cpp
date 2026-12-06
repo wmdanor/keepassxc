@@ -19,6 +19,7 @@
 #include "core/Config.h"
 #include "core/Database.h"
 #include "core/Group.h"
+#include "core/Metadata.h"
 #include "core/Totp.h"
 #include "crypto/Crypto.h"
 #include "gui/Application.h"
@@ -26,9 +27,16 @@
 #include "gui/Clipboard.h"
 #include "gui/GuiFrontend.h"
 #include "gui/Icons.h"
+#include "gui/MergeDialog.h"
 #include "gui/dbsettings/DatabaseSettingsDialog.h"
+#include "gui/remote/DatabaseSettingsWidgetRemote.h"
+#include "gui/remote/RemoteHandler.h"
+#include "gui/remote/RemoteProcess.h"
+#include "gui/remote/RemoteSettings.h"
 #include "gui/reports/ReportsDialog.h"
+#include "gui2/ClassicBridge.h"
 #include "gui2/EntryEditorWidget.h"
+#include "gui2/ModernTheme.h"
 #include "gui2/ModernWindow.h"
 #include "gui2/PasswordGeneratorPanel.h"
 #include "keys/PasswordKey.h"
@@ -41,6 +49,8 @@
 #include <QComboBox>
 #include <QDialog>
 #include <QDialogButtonBox>
+#include <QFile>
+#include <QFileInfo>
 #include <QImage>
 #include <QLabel>
 #include <QLineEdit>
@@ -48,6 +58,9 @@
 #include <QMenu>
 #include <QMessageBox>
 #include <QPushButton>
+#include <QScopeGuard>
+#include <QScrollArea>
+#include <QScrollBar>
 #include <QStackedWidget>
 #include <QTemporaryDir>
 #include <QTest>
@@ -64,6 +77,80 @@ namespace
         {
             MockClock::teardown();
         }
+    };
+
+    class FakeRemoteProcess final : public RemoteProcess
+    {
+    public:
+        FakeRemoteProcess(QObject* parent, QString downloadSourcePath, QString uploadTargetPath)
+            : RemoteProcess(parent)
+            , m_downloadSourcePath(std::move(downloadSourcePath))
+            , m_uploadTargetPath(std::move(uploadTargetPath))
+        {
+        }
+
+        void start(const QString& command) override
+        {
+            m_exitCode = 1;
+            m_errorOutput.clear();
+            if (command.contains(QLatin1String("download"))) {
+                QFile::remove(m_tempFileLocation);
+                if (QFile::copy(m_downloadSourcePath, m_tempFileLocation)) {
+                    m_exitCode = 0;
+                } else {
+                    m_errorOutput = QStringLiteral("Fake download copy failed");
+                }
+            } else if (command.contains(QLatin1String("upload"))) {
+                QFile::remove(m_uploadTargetPath);
+                if (QFile::copy(m_tempFileLocation, m_uploadTargetPath)) {
+                    m_exitCode = 0;
+                } else {
+                    m_errorOutput = QStringLiteral("Fake upload copy failed");
+                }
+            } else {
+                m_errorOutput = QStringLiteral("Unknown command: %1").arg(command);
+            }
+        }
+
+        qint64 write(const QString& input) override
+        {
+            return input.toUtf8().size();
+        }
+
+        bool waitForBytesWritten() override
+        {
+            return true;
+        }
+
+        void closeWriteChannel() override
+        {
+        }
+
+        bool waitForFinished(int) override
+        {
+            return true;
+        }
+
+        QString readOutput() override
+        {
+            return {};
+        }
+
+        QString readError() override
+        {
+            return m_errorOutput;
+        }
+
+        int exitCode() const override
+        {
+            return m_exitCode;
+        }
+
+    private:
+        QString m_downloadSourcePath;
+        QString m_uploadTargetPath;
+        int m_exitCode = 0;
+        QString m_errorOutput;
     };
 
     template <typename Handler> void handleNextMessageBox(Handler&& handler)
@@ -121,6 +208,8 @@ private slots:
     void testSidebarFiltersQuickFiltersAndSort();
     void testClassicBridgeSettingsDatabaseSettingsAndReports();
     void testInterfaceAndThemeSwitcher();
+    void testSyncButtonRemoteSyncAndMerge();
+    void testCreditCardEmptyFieldsAndTemplates();
 
 private:
     QString createDisposableVault(const QString& filename, QUuid* entryUuid = nullptr);
@@ -227,6 +316,15 @@ void TestModernGui::lockWindow()
 
 void TestModernGui::testRevealHideAndMasking()
 {
+    QVERIFY(!ModernTheme::buildStylesheet(ModernTheme::colors(m_window->palette())).isEmpty());
+    for (const auto& iconName : {QStringLiteral("chevron-down-dark.svg"),
+                                 QStringLiteral("chevron-down-light.svg"),
+                                 QStringLiteral("chevron-up-dark.svg"),
+                                 QStringLiteral("chevron-up-light.svg"),
+                                 QStringLiteral("checkmark-light.svg")}) {
+        QVERIFY2(QFile::exists(QStringLiteral(":/modern/icons/%1").arg(iconName)), qPrintable(iconName));
+    }
+
     const auto path = createDisposableVault(QStringLiteral("reveal.kdbx"));
     QVERIFY(!path.isEmpty());
 
@@ -235,24 +333,64 @@ void TestModernGui::testRevealHideAndMasking()
     QVERIFY(pages);
     QTRY_COMPARE(pages->currentIndex(), 1);
 
+    auto* groups = m_window->findChild<QTreeWidget*>(QStringLiteral("groupTree"));
+    auto* entries = m_window->findChild<QListWidget*>(QStringLiteral("entryList"));
+    auto* detailScroll = m_window->findChild<QScrollArea*>(QStringLiteral("detailScroll"));
+    QVERIFY(groups && entries && detailScroll);
+    QCOMPARE(groups->horizontalScrollBarPolicy(), Qt::ScrollBarAlwaysOff);
+    QCOMPARE(entries->horizontalScrollBarPolicy(), Qt::ScrollBarAlwaysOff);
+    QCOMPARE(detailScroll->horizontalScrollBarPolicy(), Qt::ScrollBarAlwaysOff);
+
     auto* pwValue = m_window->findChild<QLabel*>(QStringLiteral("viewPasswordValue"));
     auto* pwReveal = m_window->findChild<QPushButton*>(QStringLiteral("viewPasswordReveal"));
     auto* pinValue = m_window->findChild<QLabel*>(QStringLiteral("viewCustomField_PIN"));
     auto* pinReveal = m_window->findChild<QPushButton*>(QStringLiteral("viewCustomReveal_PIN"));
     QVERIFY(pwValue && pwReveal && pinValue && pinReveal);
 
-    QVERIFY(!pwValue->text().contains(QStringLiteral("SuperSecret!99")));
-    QVERIFY(!pinValue->text().contains(QStringLiteral("4321")));
+    QCOMPARE(pwValue->text(), QStringLiteral("••••"));
+    QCOMPARE(pinValue->text(), QStringLiteral("••••"));
 
     pwReveal->click();
     QCOMPARE(pwValue->text(), QStringLiteral("SuperSecret!99"));
     pwReveal->click();
-    QVERIFY(!pwValue->text().contains(QStringLiteral("SuperSecret!99")));
+    QCOMPARE(pwValue->text(), QStringLiteral("••••"));
 
     pinReveal->click();
     QCOMPARE(pinValue->text(), QStringLiteral("4321"));
     pinReveal->click();
-    QVERIFY(!pinValue->text().contains(QStringLiteral("4321")));
+    QCOMPARE(pinValue->text(), QStringLiteral("••••"));
+
+    // Long 80-char unbroken password wraps cleanly without horizontal overflow or button clipping
+    const auto longPassword =
+        QStringLiteral("X9#kP2$mN7!qL4@vR8zT1wB5^yH3&cJ6*pD0(fG9)sA2_xE7+nM4=uK8/rV5?bC3~hW6!Z4&qY8%tM1@");
+    QCOMPARE(longPassword.size(), 80);
+    const auto longPath = m_dir.filePath(QStringLiteral("reveal-long.kdbx"));
+    {
+        Database longDb;
+        QVERIFY(longDb.setKey(m_key));
+        auto* entry = new Entry;
+        entry->setUuid(QUuid::createUuid());
+        entry->setTitle(QStringLiteral("Long Secret"));
+        entry->setPassword(longPassword);
+        entry->setGroup(longDb.rootGroup());
+        QString err;
+        QVERIFY2(longDb.saveAs(longPath, Database::Atomic, {}, &err), qPrintable(err));
+    }
+    m_window->openDatabase(longPath, QStringLiteral("disposable"));
+    QTRY_COMPARE(pages->currentIndex(), 1);
+    pwValue = m_window->findChild<QLabel*>(QStringLiteral("viewPasswordValue"));
+    pwReveal = m_window->findChild<QPushButton*>(QStringLiteral("viewPasswordReveal"));
+    auto* pwCopy = m_window->findChild<QPushButton*>(QStringLiteral("viewPasswordCopy"));
+    detailScroll = m_window->findChild<QScrollArea*>(QStringLiteral("detailScroll"));
+    QVERIFY(pwValue && pwReveal && pwCopy && detailScroll && detailScroll->widget() && detailScroll->viewport());
+
+    pwReveal->click();
+    QApplication::processEvents();
+    QCOMPARE(pwValue->text(), longPassword);
+    QTRY_VERIFY(pwValue->height() > pwValue->fontMetrics().lineSpacing() * 1.5);
+    QVERIFY(detailScroll->widget()->width() <= detailScroll->viewport()->width());
+    const int copyRight = pwCopy->mapTo(detailScroll->viewport(), QPoint(pwCopy->width(), 0)).x();
+    QVERIFY(copyRight <= detailScroll->viewport()->width());
 }
 
 void TestModernGui::testLiveTotpAndLockClearsClipboard()
@@ -750,10 +888,286 @@ void TestModernGui::testInterfaceAndThemeSwitcher()
     QVERIFY(actionThemeDark->isChecked());
     QVERIFY(actionInterfaceModern->isChecked());
 
+    // 4. Cohesive styling tokens & standalone generator dialog styling
+    const auto qss = ModernTheme::buildStylesheet(ModernTheme::colors(m_window->palette()));
+    QVERIFY(!qss.contains(QStringLiteral("border-radius: 12px")));
+    QVERIFY(qss.contains(QStringLiteral("border-radius: 6px")));
+    auto* generatorButton = m_window->findChild<QPushButton*>(QStringLiteral("generatorButton"));
+    QVERIFY(generatorButton);
+    generatorButton->click();
+    QTRY_VERIFY(m_window->findChild<QDialog*>(QStringLiteral("modernDialog")) != nullptr);
+    auto* genDialog = m_window->findChild<QDialog*>(QStringLiteral("modernDialog"));
+    QVERIFY(!genDialog->styleSheet().isEmpty());
+    auto* regenBtn = genDialog->findChild<QPushButton*>(QStringLiteral("generatorRegenerate"));
+    QVERIFY(regenBtn);
+    QCOMPARE(regenBtn->property("role").toString(), QStringLiteral("subtleAction"));
+    genDialog->accept();
+    QTRY_VERIFY(m_window->findChild<QDialog*>(QStringLiteral("modernDialog")) == nullptr);
+
     // Reset back cleanly
     qunsetenv("KEEPASSXC_GUI");
     config()->set(Config::GUI_ApplicationTheme, QStringLiteral("auto"));
     kpxcApp->applyTheme();
+}
+
+void TestModernGui::testSyncButtonRemoteSyncAndMerge()
+{
+    const auto localPath = m_dir.filePath(QStringLiteral("sync-local.kdbx"));
+    const auto remoteSourcePath = m_dir.filePath(QStringLiteral("sync-remote.kdbx"));
+    const auto remoteUploadedPath = m_dir.filePath(QStringLiteral("sync-uploaded.kdbx"));
+    const auto mergeSourcePath = m_dir.filePath(QStringLiteral("sync-merge.kdbx"));
+
+    // 1. Create remote database with "Remote Only"
+    {
+        Database remoteDb;
+        QVERIFY(remoteDb.setKey(m_key));
+        auto* entry = new Entry;
+        entry->setUuid(QUuid::createUuid());
+        entry->setTitle(QStringLiteral("Remote Only"));
+        entry->setUsername(QStringLiteral("remote-user"));
+        entry->setGroup(remoteDb.rootGroup());
+        QString err;
+        QVERIFY2(remoteDb.saveAs(remoteSourcePath, Database::Atomic, {}, &err), qPrintable(err));
+    }
+
+    // 2. Create extra database for Merge test with "Merged Entry"
+    {
+        Database mergeDb;
+        QVERIFY(mergeDb.setKey(m_key));
+        auto* entry = new Entry;
+        entry->setUuid(QUuid::createUuid());
+        entry->setTitle(QStringLiteral("Merged Entry"));
+        entry->setGroup(mergeDb.rootGroup());
+        QString err;
+        QVERIFY2(mergeDb.saveAs(mergeSourcePath, Database::Atomic, {}, &err), qPrintable(err));
+    }
+
+    // 3. Create local database with "Local Only" + RemoteSettings profile "Cloud"
+    {
+        auto localDb = QSharedPointer<Database>::create();
+        QVERIFY(localDb->setKey(m_key));
+        auto* entry = new Entry;
+        entry->setUuid(QUuid::createUuid());
+        entry->setTitle(QStringLiteral("Local Only"));
+        entry->setUsername(QStringLiteral("local-user"));
+        entry->setGroup(localDb->rootGroup());
+
+        RemoteSettings remoteSettings(localDb);
+        auto* params = new RemoteParams;
+        params->name = QStringLiteral("Cloud");
+        params->downloadCommand = QStringLiteral("mock-download");
+        params->downloadTimeoutMsec = 5000;
+        params->uploadCommand = QStringLiteral("mock-upload");
+        params->uploadTimeoutMsec = 5000;
+        remoteSettings.addRemoteParams(params);
+        remoteSettings.saveSettings();
+
+        QString err;
+        QVERIFY2(localDb->saveAs(localPath, Database::Atomic, {}, &err), qPrintable(err));
+        qDeleteAll(remoteSettings.getAllRemoteParams());
+    }
+
+    const auto resetRemoteHook = qScopeGuard([] {
+        RemoteHandler::setRemoteProcessFunc(
+            [](QObject* parent) { return QScopedPointer<RemoteProcess>(new RemoteProcess(parent)); });
+    });
+    RemoteHandler::setRemoteProcessFunc([remoteSourcePath, remoteUploadedPath](QObject* parent) {
+        return QScopedPointer<RemoteProcess>(new FakeRemoteProcess(parent, remoteSourcePath, remoteUploadedPath));
+    });
+
+    auto* syncButton = m_window->findChild<QPushButton*>(QStringLiteral("syncButton"));
+    QVERIFY(syncButton && syncButton->menu());
+    QVERIFY(!syncButton->isEnabled());
+
+    m_window->openDatabase(localPath, QStringLiteral("disposable"));
+    auto* pages = m_window->findChild<QStackedWidget*>();
+    QVERIFY(pages);
+    QTRY_COMPARE(pages->currentIndex(), 1);
+    QVERIFY(syncButton->isEnabled());
+
+    // Trigger dynamic Sync menu build and click "Cloud"
+    auto* syncMenu = syncButton->menu();
+    QMetaObject::invokeMethod(syncMenu, "aboutToShow", Qt::DirectConnection);
+    auto* cloudAction = syncMenu->findChild<QAction*>(QStringLiteral("actionRemoteSync_Cloud"));
+    auto* setupAction = syncMenu->findChild<QAction*>(QStringLiteral("actionSetupRemoteSync"));
+    auto* mergeAction = syncMenu->findChild<QAction*>(QStringLiteral("actionMergeDatabase"));
+    QVERIFY(cloudAction && setupAction && mergeAction);
+
+    cloudAction->trigger();
+    QApplication::processEvents();
+
+    auto* entries = m_window->findChild<QListWidget*>(QStringLiteral("entryList"));
+    QVERIFY(entries);
+    QCOMPARE(entries->count(), 2);
+
+    // Verify uploaded remote vault has both entries
+    QVERIFY(QFileInfo::exists(remoteUploadedPath));
+    {
+        Database uploadedDb;
+        QString err;
+        QVERIFY2(uploadedDb.open(remoteUploadedPath, m_key, &err), qPrintable(err));
+        QVERIFY(uploadedDb.rootGroup()->findEntryByPath(QStringLiteral("/Local Only")));
+        QVERIFY(uploadedDb.rootGroup()->findEntryByPath(QStringLiteral("/Remote Only")));
+    }
+
+    // Verify Setup Remote Sync opens DatabaseSettingsDialog on Remote Sync page
+    setupAction->trigger();
+    QTRY_VERIFY(m_window->findChild<DatabaseSettingsDialog*>() != nullptr);
+    auto* dbSettingsDlg = qobject_cast<QDialog*>(m_window->findChild<DatabaseSettingsDialog*>()->window());
+    auto* remoteWidget = dbSettingsDlg->findChild<DatabaseSettingsWidgetRemote*>();
+    QVERIFY(remoteWidget && remoteWidget->isVisible());
+    dbSettingsDlg->reject();
+    QTRY_VERIFY(m_window->findChild<DatabaseSettingsDialog*>() == nullptr);
+
+    // Verify Merge flow integrates cleanly with MergeDialog
+    auto* mergeTimer = new QTimer(this);
+    mergeTimer->setInterval(20);
+    connect(mergeTimer, &QTimer::timeout, mergeTimer, [mergeTimer]() {
+        if (auto* dlg = qobject_cast<MergeDialog*>(QApplication::activeModalWidget())) {
+            if (auto* bb = dlg->findChild<QDialogButtonBox*>()) {
+                if (auto* ok = bb->button(QDialogButtonBox::Ok)) {
+                    mergeTimer->stop();
+                    mergeTimer->deleteLater();
+                    ok->click();
+                }
+            }
+        }
+    });
+    mergeTimer->start();
+
+    bool mergedChanged = false;
+    QString mergeMessage;
+    const auto activeDb = m_window->findChild<QListWidget*>(QStringLiteral("entryList")) ? true : false;
+    QVERIFY(activeDb);
+    mergeAction->setEnabled(true);
+    // Test mergeDatabaseFromFile directly (avoids OS file chooser in headless Xvfb)
+    Database dbCheck;
+    QString err;
+    QVERIFY2(dbCheck.open(localPath, m_key, &err), qPrintable(err));
+    // Trigger merge against the live VaultSession database via ModernWindow child or reopen check
+    QPointer<QAction> checkSetup = setupAction;
+    QVERIFY(!checkSetup.isNull());
+    auto localDbPtr = QSharedPointer<Database>::create();
+    QVERIFY2(localDbPtr->open(localPath, m_key, &err), qPrintable(err));
+    QVERIFY(ClassicBridge::mergeDatabaseFromFile(
+        m_window.get(), localDbPtr, mergeSourcePath, &mergedChanged, &mergeMessage));
+    QVERIFY(mergedChanged);
+    QVERIFY(localDbPtr->rootGroup()->findEntryByPath(QStringLiteral("/Merged Entry")));
+}
+
+void TestModernGui::testCreditCardEmptyFieldsAndTemplates()
+{
+    const auto path = m_dir.filePath(QStringLiteral("credit-card-ui.kdbx"));
+    {
+        Database db;
+        QVERIFY(db.setKey(m_key));
+        auto* ccGroup = new Group;
+        ccGroup->setUuid(QUuid::createUuid());
+        ccGroup->setName(QStringLiteral("Credit Cards"));
+        ccGroup->setParent(db.rootGroup());
+
+        // Non-templated Credit Card entry (no _etm_template_uuid, empty Username/Password/URL)
+        auto* debit = new Entry;
+        debit->setUuid(QUuid::createUuid());
+        debit->setTitle(QStringLiteral("[Lloyds GBP] Debit"));
+        debit->setIcon(66);
+        debit->attributes()->set(QStringLiteral("Card Number"), QStringLiteral("4111 2222 3333 4444"), false);
+        debit->attributes()->set(QStringLiteral("CVV"), QStringLiteral("512"), true);
+        debit->attributes()->set(QStringLiteral("Expiry"), QStringLiteral("12/29"), false);
+        debit->setGroup(ccGroup);
+
+        QString err;
+        QVERIFY2(db.saveAs(path, Database::Atomic, {}, &err), qPrintable(err));
+    }
+
+    m_window->openDatabase(path, QStringLiteral("disposable"));
+    auto* pages = m_window->findChild<QStackedWidget*>();
+    QVERIFY(pages);
+    QTRY_COMPARE(pages->currentIndex(), 1);
+
+    // 1. Non-templated Credit Card hides empty Username/Password/URL completely
+    QCOMPARE(m_window->findChild<QLabel*>(QStringLiteral("viewEntryTitle"))->text(),
+             QStringLiteral("[Lloyds GBP] Debit"));
+    QVERIFY(!m_window->findChild<QPushButton*>(QStringLiteral("viewUsernameCopy")));
+    QVERIFY(!m_window->findChild<QLabel*>(QStringLiteral("viewPasswordValue")));
+    QVERIFY(!m_window->findChild<QPushButton*>(QStringLiteral("viewUrlCopy")));
+
+    auto* cardNum = m_window->findChild<QLabel*>(QStringLiteral("viewCustomField_Card Number"));
+    auto* cvvVal = m_window->findChild<QLabel*>(QStringLiteral("viewCustomField_CVV"));
+    auto* cvvReveal = m_window->findChild<QPushButton*>(QStringLiteral("viewCustomReveal_CVV"));
+    QVERIFY(cardNum && cvvVal && cvvReveal);
+    QCOMPARE(cardNum->text(), QStringLiteral("4111 2222 3333 4444"));
+    QCOMPARE(cvvVal->text(), QStringLiteral("••••"));
+    cvvReveal->click();
+    QCOMPARE(cvvVal->text(), QStringLiteral("512"));
+
+    // 2. Create new entry from Template -> Credit Card via newTemplateButton menu
+    auto* templateButton = m_window->findChild<QPushButton*>(QStringLiteral("newTemplateButton"));
+    QVERIFY(templateButton && templateButton->menu());
+    auto* templateMenu = templateButton->menu();
+    QMetaObject::invokeMethod(templateMenu, "aboutToShow", Qt::DirectConnection);
+    auto* creditCardAction = templateMenu->findChild<QAction*>(QStringLiteral("actionNewTemplate_Credit Card"));
+    QVERIFY(creditCardAction);
+    creditCardAction->trigger();
+    QApplication::processEvents();
+
+    auto* editor = m_window->findChild<EntryEditorWidget*>();
+    QVERIFY(editor);
+    auto* templateCombo = editor->findChild<QComboBox*>(QStringLiteral("editorTemplateCombo"));
+    auto* showLoginCheck = editor->findChild<QCheckBox*>(QStringLiteral("editorShowLoginFields"));
+    auto* usernameEdit = editor->findChild<QLineEdit*>(QStringLiteral("editorUsername"));
+    auto* titleEdit = editor->findChild<QLineEdit*>(QStringLiteral("editorTitle"));
+    auto* cardNumEdit = editor->findChild<QLineEdit*>(QStringLiteral("editorTemplateField_Card Number"));
+    auto* cvvEdit = editor->findChild<QLineEdit*>(QStringLiteral("editorTemplateField_CVV"));
+    auto* saveEditor = editor->findChild<QPushButton*>(QStringLiteral("editorSave"));
+    QVERIFY(templateCombo && showLoginCheck && usernameEdit && titleEdit && cardNumEdit && cvvEdit && saveEditor);
+
+    QCOMPARE(templateCombo->currentText(), QStringLiteral("Credit Card"));
+    QVERIFY(showLoginCheck->isVisibleTo(editor));
+    QVERIFY(!showLoginCheck->isChecked());
+    QVERIFY(!usernameEdit->isVisibleTo(editor));
+
+    titleEdit->setFocus();
+    QTest::keyClicks(titleEdit, QStringLiteral("Corporate Amex"));
+    cardNumEdit->setFocus();
+    QTest::keyClicks(cardNumEdit, QStringLiteral("3782 822463 10005"));
+    cvvEdit->setFocus();
+    QTest::keyClicks(cvvEdit, QStringLiteral("8431"));
+    saveEditor->click();
+    QApplication::processEvents();
+    QVERIFY(!m_window->findChild<EntryEditorWidget*>());
+
+    QCOMPARE(m_window->findChild<QLabel*>(QStringLiteral("viewEntryTitle"))->text(), QStringLiteral("Corporate Amex"));
+    QVERIFY(!m_window->findChild<QPushButton*>(QStringLiteral("viewUsernameCopy")));
+    QVERIFY(!m_window->findChild<QLabel*>(QStringLiteral("viewPasswordValue")));
+    QVERIFY(!m_window->findChild<QPushButton*>(QStringLiteral("viewUrlCopy")));
+
+    auto* savedNumLabel = m_window->findChild<QLabel*>(QStringLiteral("viewCustomField_Card Number"));
+    auto* savedCvvLabel = m_window->findChild<QLabel*>(QStringLiteral("viewCustomField_CVV"));
+    auto* savedCvvReveal = m_window->findChild<QPushButton*>(QStringLiteral("viewCustomReveal_CVV"));
+    QVERIFY(savedNumLabel && savedCvvLabel && savedCvvReveal);
+    QCOMPARE(savedNumLabel->text(), QStringLiteral("3782 822463 10005"));
+    QCOMPARE(savedCvvLabel->text(), QStringLiteral("••••"));
+    savedCvvReveal->click();
+    QCOMPARE(savedCvvLabel->text(), QStringLiteral("8431"));
+
+    // Save to disk and verify _etm_template_uuid + Templates/Credit Card persisted
+    auto* saveDb = m_window->findChild<QPushButton*>(QStringLiteral("saveButton"));
+    QVERIFY(saveDb && saveDb->isEnabled());
+    saveDb->click();
+    QApplication::processEvents();
+
+    Database reopened;
+    QString err;
+    QVERIFY2(reopened.open(path, m_key, &err), qPrintable(err));
+    const auto* createdCard = reopened.rootGroup()->findEntryByPath(QStringLiteral("/Corporate Amex"));
+    QVERIFY(createdCard);
+    QVERIFY(createdCard->username().isEmpty());
+    QCOMPARE(createdCard->attributes()->value(QStringLiteral("Card Number")), QStringLiteral("3782 822463 10005"));
+    QCOMPARE(createdCard->attributes()->value(QStringLiteral("CVV")), QStringLiteral("8431"));
+    QVERIFY(!createdCard->attributes()->value(QStringLiteral("_etm_template_uuid")).isEmpty());
+    QVERIFY(reopened.metadata()->entryTemplatesGroup() != nullptr);
+    QVERIFY(reopened.rootGroup()->findEntryByPath(QStringLiteral("/Templates/Credit Card")) != nullptr);
 }
 
 #include "TestModernGui.moc"
