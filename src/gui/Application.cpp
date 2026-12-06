@@ -175,16 +175,17 @@ void Application::applyTheme()
 #endif
     }
     QPixmapCache::clear();
-    if (appTheme == "light") {
-        auto* s = new LightStyle;
-        setPalette(s->standardPalette());
-        setStyle(s);
-        m_darkTheme = false;
-    } else if (appTheme == "dark") {
-        auto* s = new DarkStyle;
-        setPalette(s->standardPalette());
-        setStyle(s);
-        m_darkTheme = true;
+    if (appTheme == "light" || appTheme == "dark") {
+        m_darkTheme = (appTheme == "dark");
+        BaseStyle* style =
+            m_darkTheme ? static_cast<BaseStyle*>(new DarkStyle) : static_cast<BaseStyle*>(new LightStyle);
+        const auto stylesheet = style->applicationStyleSheet();
+        // Clear any active QStyleSheetStyle before replacing the base QStyle to avoid
+        // dangling QStyleSheetStyle pointers during runtime theme switches.
+        setStyleSheet({});
+        setPalette(style->standardPalette());
+        setStyle(style);
+        setStyleSheet(stylesheet);
     } else {
         // Classic mode, don't check for dark theme on Windows
         // because Qt 5.x does not support it

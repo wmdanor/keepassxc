@@ -85,7 +85,7 @@ public:
                       QPalette::ColorRole textRole = QPalette::NoRole) const override;
 
     using QCommonStyle::polish;
-    void polish(QApplication* app) override;
+    QString applicationStyleSheet() const;
 
 protected:
     /**

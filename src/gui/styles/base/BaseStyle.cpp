@@ -4213,12 +4213,8 @@ QSize BaseStyle::sizeFromContents(ContentsType type,
     return newSize;
 }
 
-void BaseStyle::polish(QApplication* app)
+QString BaseStyle::applicationStyleSheet() const
 {
-    if (!app) {
-        return;
-    }
-
     Q_INIT_RESOURCE(styles);
 
     QString stylesheet;
@@ -4231,8 +4227,7 @@ void BaseStyle::polish(QApplication* app)
     }
 
     stylesheet.append(getAppStyleSheet());
-    app->setStyleSheet(stylesheet);
-    QCommonStyle::polish(app);
+    return stylesheet;
 }
 
 QRect BaseStyle::subControlRect(ComplexControl control,
