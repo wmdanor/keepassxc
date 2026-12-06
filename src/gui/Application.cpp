@@ -20,8 +20,8 @@
 #include "Application.h"
 
 #include "core/Bootstrap.h"
+#include "core/Config.h"
 #include "core/Tools.h"
-#include "gui/MainWindow.h"
 #include "gui/MessageBox.h"
 #include "gui/osutils/OSUtils.h"
 #include "gui/styles/dark/DarkStyle.h"
@@ -350,7 +350,7 @@ void Application::socketReadyRead()
 
         break;
     case 2:
-        getMainWindow()->lockAllDatabases();
+        emit lockRequested();
         break;
     }
 

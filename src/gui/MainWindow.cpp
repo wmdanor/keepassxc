@@ -637,6 +637,9 @@ MainWindow::MainWindow()
     connect(qApp, SIGNAL(anotherInstanceStarted()), this, SLOT(bringToFront()));
     connect(qApp, SIGNAL(applicationActivated()), this, SLOT(bringToFront()));
     connect(qApp, SIGNAL(openFile(QString)), this, SLOT(openDatabase(QString)));
+    if (auto* app = kpxcApp) {
+        connect(app, &Application::lockRequested, this, &MainWindow::lockAllDatabases);
+    }
     connect(qApp, SIGNAL(quitSignalReceived()), this, SLOT(appExit()), Qt::DirectConnection);
 
     // Setup the status bar

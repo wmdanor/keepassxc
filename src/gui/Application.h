@@ -59,6 +59,7 @@ public:
 
 signals:
     void openFile(const QString& filename);
+    void lockRequested();
     void anotherInstanceStarted();
     void applicationActivated();
     void quitSignalReceived();
