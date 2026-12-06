@@ -86,6 +86,16 @@ Only use `--force-with-lease` on `feature/alternative-gui` after restacking; nev
 
 ---
 
+## Versioning & Release Notes
+
+- Document releases and fork changes in [`RELEASE_NOTES.md`](RELEASE_NOTES.md) on `feature/alternative-gui`; never modify upstream [`CHANGELOG.md`](CHANGELOG.md).
+- Use annotated SemVer 2.0 prerelease tags matching each branch track:
+  - `2.8.0-ui-switcher.<N>` at verified tips of `feature/ui-switcher`
+  - `2.8.0-modern-gui.<N>` at verified tips of `feature/alternative-gui`
+- `CMakeLists.txt` automatically reads `git tag --points-at HEAD` when a tag contains `[0-9]+\.[0-9]+\.[0-9]+`, preserves `KEEPASSXC_BUILD_TYPE=Snapshot` due to the prerelease suffix, and strips `-.*$` for `KEEPASSXC_VERSION_CLEAN`.
+
+---
+
 ## Definition of Done
 
 - [ ] Code compiles cleanly with `cmake --build build -j"$(nproc)"` with zero new warnings.
