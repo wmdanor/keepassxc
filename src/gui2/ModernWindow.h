@@ -1,0 +1,187 @@
+/*
+ *  Copyright (C) 2026 KeePassXC Team <team@keepassxc.org>
+ *
+ *  This program is free software: you can redistribute it and/or modify
+ *  it under the terms of the GNU General Public License as published by
+ *  the Free Software Foundation, either version 2 or (at your option)
+ *  version 3 of the License.
+ *
+ *  This program is distributed in the hope that it will be useful,
+ *  but WITHOUT ANY WARRANTY; without even the implied warranty of
+ *  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ *  GNU General Public License for more details.
+ *
+ *  You should have received a copy of the GNU General Public License
+ *  along with this program.  If not, see <http://www.gnu.org/licenses/>.
+ */
+
+#ifndef KEEPASSXC_MODERNWINDOW_H
+#define KEEPASSXC_MODERNWINDOW_H
+
+#include <QHash>
+#include <QMainWindow>
+#include <QPixmap>
+#include <QPointer>
+#include <QTimer>
+
+#include "core/VaultSession.h"
+#include "gui/DatabaseIcons.h"
+
+class EntryEditorWidget;
+class InactivityTimer;
+class QAction;
+class QActionGroup;
+class QComboBox;
+class QDialog;
+class QLabel;
+class QLineEdit;
+class QListWidget;
+class QListWidgetItem;
+class QMenu;
+class QProgressBar;
+class QPushButton;
+class QScrollArea;
+class QStackedWidget;
+class QTreeWidget;
+class QTreeWidgetItem;
+
+class ModernWindow : public QMainWindow
+{
+    Q_OBJECT
+
+public:
+    explicit ModernWindow(bool allowScreenCapture);
+    void openDatabase(const QString& path, const QString& password = {}, const QString& keyFile = {});
+    void restoreLastDatabase();
+    void bringToFront();
+
+protected:
+    void changeEvent(QEvent* event) override;
+    void closeEvent(QCloseEvent* event) override;
+
+private:
+    QWidget* createUnlockPage();
+    QWidget* createVaultPage();
+    void buildVaultMenu();
+    void buildThemeMenu();
+    void applyThemeStyles();
+    void applySettingsChanges();
+    void updateActionIcons();
+    void updateThemeMenu();
+    QPixmap resolveIcon(int iconNumber, const QUuid& iconUuid, bool expired, IconSize size = IconSize::Default);
+    void chooseDatabase();
+    void createNewDatabase();
+    void importDatabase();
+    void adoptNewDatabase(const QSharedPointer<Database>& database, bool promptSavePath);
+    void recordRecentDatabase(const QString& path);
+    void saveLastDatabase();
+    void unlock(const QString& password);
+    void lock();
+    bool save();
+    bool saveAs();
+    bool confirmChanges();
+    bool confirmDiscardDraft();
+    void openGeneratorDialog();
+    void openApplicationSettings();
+    void openDatabaseSettings(int initialPage = 0, int securityTab = 0);
+    void openDatabaseReports();
+    void exportCsv();
+    void exportHtml();
+    void exportXml();
+    void openAboutDialog();
+    void switchTheme(const QString& theme);
+    void switchInterface(const QString& interfaceName);
+    void restartApp(const QString& message);
+
+    void refreshGroups(const QUuid& selectGroupId = {});
+    void selectSidebarItem(VaultSession::SmartFilter smart, const QUuid& groupId = {}, const QString& tag = {});
+    void onGroupChanged(QTreeWidgetItem* current, QTreeWidgetItem* previous);
+    void onEntryChanged(QListWidgetItem* current, QListWidgetItem* previous);
+    void updateSearchPlaceholder();
+    void updateEntries(const QUuid& selectEntryId = {});
+    void updateDetail();
+    void updateLiveTotp();
+    void updateSaveAction();
+    void updateSession(bool unlocked);
+
+    void startNewEntry();
+    void startEditEntry(const QUuid& id, bool focusCustomFields = false);
+    bool commitEdit();
+    void cancelEdit(bool force = false);
+    void duplicateEntry(const QUuid& id);
+    void restoreEntry(const QUuid& id);
+    void deleteOrRecycleEntry(const QUuid& id);
+    void openEntryUrl(const QUuid& id);
+    void showEntryContextMenu(const QPoint& pos);
+
+    VaultSession m_session;
+    QString m_path;
+    QString m_startupTheme;
+    VaultSession::SmartFilter m_activeSmartFilter = VaultSession::SmartFilter::AllItems;
+    QUuid m_currentGroupId;
+    QString m_activeTag;
+    QUuid m_currentEntryId;
+    QUuid m_editingEntryId;
+    QUuid m_editingTargetGroupId;
+    QUuid m_totpEntryId;
+    bool m_confirming = false;
+    bool m_restartRequested = false;
+    QHash<QUuid, QPixmap> m_customIconCache;
+
+    InactivityTimer* m_inactivityTimer = nullptr;
+    QPointer<EntryEditorWidget> m_editor;
+    QPointer<QDialog> m_generatorDialog;
+    QPointer<QDialog> m_appSettingsDialog;
+    QPointer<QDialog> m_dbSettingsDialog;
+    QPointer<QDialog> m_reportsDialog;
+    QPointer<QDialog> m_aboutDialog;
+    QTimer m_totpTimer;
+
+    QWidget* m_body = nullptr;
+    QStackedWidget* m_pages = nullptr;
+    QLabel* m_fileLabel = nullptr;
+    QLabel* m_status = nullptr;
+    QLineEdit* m_password = nullptr;
+    QLineEdit* m_keyFile = nullptr;
+    QPushButton* m_vaultMenuButton = nullptr;
+    QMenu* m_vaultMenu = nullptr;
+    QMenu* m_exportMenu = nullptr;
+    QPushButton* m_themeMenuButton = nullptr;
+    QMenu* m_themeMenu = nullptr;
+    QActionGroup* m_interfaceActions = nullptr;
+    QActionGroup* m_themeActions = nullptr;
+    QAction* m_openAction = nullptr;
+    QAction* m_newDatabaseAction = nullptr;
+    QAction* m_importAction = nullptr;
+    QAction* m_saveAsAction = nullptr;
+    QAction* m_dbSettingsAction = nullptr;
+    QAction* m_changeKeyAction = nullptr;
+    QAction* m_reportsAction = nullptr;
+    QAction* m_aboutAction = nullptr;
+    QPushButton* m_generatorButton = nullptr;
+    QPushButton* m_settingsButton = nullptr;
+    QPushButton* m_openButton = nullptr;
+    QPushButton* m_newDatabaseButton = nullptr;
+    QPushButton* m_unlockButton = nullptr;
+    QPushButton* m_lockButton = nullptr;
+    QPushButton* m_saveButton = nullptr;
+    QPushButton* m_newEntryButton = nullptr;
+    QTreeWidget* m_groups = nullptr;
+    QLineEdit* m_search = nullptr;
+    QAction* m_searchAction = nullptr;
+    QPushButton* m_filterTotpButton = nullptr;
+    QPushButton* m_filterUrlButton = nullptr;
+    QPushButton* m_clearFiltersButton = nullptr;
+    QComboBox* m_sortCombo = nullptr;
+    QLabel* m_entriesCountLabel = nullptr;
+    QListWidget* m_entries = nullptr;
+    QStackedWidget* m_detailStack = nullptr;
+    QScrollArea* m_detail = nullptr;
+    QWidget* m_editorContainer = nullptr;
+
+    QLabel* m_totpCodeLabel = nullptr;
+    QLabel* m_totpTimerLabel = nullptr;
+    QProgressBar* m_totpProgress = nullptr;
+};
+
+#endif // KEEPASSXC_MODERNWINDOW_H

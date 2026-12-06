@@ -34,6 +34,7 @@
 #include "gui/MainWindow.h"
 #include "gui/MessageBox.h"
 #include "gui/osutils/OSUtils.h"
+#include "gui2/ModernFrontend.h"
 
 #if defined(WITH_ASAN) && defined(WITH_LSAN)
 #include <sanitizer/lsan_interface.h>
@@ -231,6 +232,7 @@ int main(int argc, char** argv)
                                                }
                                                return mainWindow;
                                            }});
+    registerModernFrontend();
 
     GuiFrontendLaunchOptions launchOptions;
     launchOptions.files = fileNames;

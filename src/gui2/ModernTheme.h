@@ -1,0 +1,103 @@
+/*
+ *  Copyright (C) 2026 KeePassXC Team <team@keepassxc.org>
+ *
+ *  This program is free software: you can redistribute it and/or modify
+ *  it under the terms of the GNU General Public License as published by
+ *  the Free Software Foundation, either version 2 or (at your option)
+ *  version 3 of the License.
+ *
+ *  This program is distributed in the hope that it will be useful,
+ *  but WITHOUT ANY WARRANTY; without even the implied warranty of
+ *  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ *  GNU General Public License for more details.
+ *
+ *  You should have received a copy of the GNU General Public License
+ *  along with this program.  If not, see <http://www.gnu.org/licenses/>.
+ */
+
+#ifndef KEEPASSXC_MODERNTHEME_H
+#define KEEPASSXC_MODERNTHEME_H
+
+#include "core/VaultSession.h"
+
+#include <QColor>
+#include <QPalette>
+#include <QStyledItemDelegate>
+
+struct ModernColors
+{
+    bool dark = false;
+    QColor windowBg;
+    QColor paneBg;
+    QColor cardBg;
+    QColor cardBorder;
+    QColor divider;
+    QColor pillBg;
+    QColor hoverBg;
+    QColor primaryText;
+    QColor labelText;
+    QColor infoText;
+    QColor linkText;
+    QColor accent;
+    QColor accentText;
+    QColor strengthBad;
+    QColor strengthWeak;
+    QColor strengthGood;
+    QColor strengthExcellent;
+    QColor dangerText;
+    QColor dangerBg;
+};
+
+namespace ModernTheme
+{
+    enum SidebarRole
+    {
+        KindRole = Qt::UserRole + 10,
+        CountRole,
+        SmartFilterRole,
+        TagNameRole
+    };
+
+    enum class SidebarKind
+    {
+        SectionHeader,
+        SmartFilter,
+        Group,
+        Tag
+    };
+
+    enum EntryListRole
+    {
+        TitleRole = Qt::UserRole + 10,
+        SubtitleRole,
+        HasTotpRole,
+        ExpiredRole,
+        IconPixmapRole
+    };
+
+    ModernColors colors(const QPalette& palette);
+    QColor strengthColor(const ModernColors& c, VaultSession::PasswordStrength::Quality quality);
+    QString buildStylesheet(const ModernColors& c);
+} // namespace ModernTheme
+
+class SidebarDelegate : public QStyledItemDelegate
+{
+    Q_OBJECT
+
+public:
+    explicit SidebarDelegate(QObject* parent = nullptr);
+    void paint(QPainter* painter, const QStyleOptionViewItem& option, const QModelIndex& index) const override;
+    QSize sizeHint(const QStyleOptionViewItem& option, const QModelIndex& index) const override;
+};
+
+class EntryListDelegate : public QStyledItemDelegate
+{
+    Q_OBJECT
+
+public:
+    explicit EntryListDelegate(QObject* parent = nullptr);
+    void paint(QPainter* painter, const QStyleOptionViewItem& option, const QModelIndex& index) const override;
+    QSize sizeHint(const QStyleOptionViewItem& option, const QModelIndex& index) const override;
+};
+
+#endif // KEEPASSXC_MODERNTHEME_H

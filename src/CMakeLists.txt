@@ -404,6 +404,17 @@ if(WIN32)
     endif()
 endif()
 
+# Alternative frontend. The classic GUI target still owns the shared desktop services.
+add_library(keepassxc_gui_2 STATIC
+        gui2/ClassicBridge.cpp
+        gui2/CustomFieldsEditor.cpp
+        gui2/EntryEditorWidget.cpp
+        gui2/ModernFrontend.cpp
+        gui2/ModernTheme.cpp
+        gui2/ModernWindow.cpp
+        gui2/PasswordGeneratorPanel.cpp)
+target_link_libraries(keepassxc_gui_2 PRIVATE keepassxc_gui)
+
 # Main Executable Definition
 unset(_restore_vcpkg_applocal_deps)
 if(WIN32 AND WITH_BUILD_QT AND VCPKG_APPLOCAL_DEPS)
@@ -415,7 +426,7 @@ if(_restore_vcpkg_applocal_deps)
     set(VCPKG_APPLOCAL_DEPS ON)
     unset(_restore_vcpkg_applocal_deps)
 endif()
-target_link_libraries(${PROGNAME} keepassxc_gui)
+target_link_libraries(${PROGNAME} keepassxc_gui keepassxc_gui_2)
 set_target_properties(${PROGNAME} PROPERTIES ENABLE_EXPORTS ON)
 
 if(WIN32)
