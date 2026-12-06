@@ -19,7 +19,6 @@
 #define KEEPASSXC_EXPORTDIALOG_H
 
 #include "core/Database.h"
-#include "gui/DatabaseTabWidget.h"
 #include <QDialog>
 
 namespace Ui
@@ -32,7 +31,7 @@ class ExportDialog : public QDialog
     Q_OBJECT
 
 public:
-    explicit ExportDialog(QSharedPointer<const Database> db, DatabaseTabWidget* parent = nullptr);
+    explicit ExportDialog(QSharedPointer<const Database> db, QWidget* parent = nullptr);
     ~ExportDialog() override;
 
     enum ExportSortingStrategy

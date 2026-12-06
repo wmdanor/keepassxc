@@ -18,6 +18,7 @@
 
 #include "Icons.h"
 
+#include <QApplication>
 #include <QBuffer>
 #include <QIconEngine>
 #include <QImageReader>
@@ -130,8 +131,8 @@ void AdaptiveIconEngine::paint(QPainter* painter, const QRect& rect, QIcon::Mode
     if (m_overrideColor.isValid()) {
         p.setCompositionMode(QPainter::CompositionMode_SourceIn);
         p.fillRect(img.rect(), m_overrideColor);
-    } else if (getMainWindow()) {
-        QPalette palette = getMainWindow()->palette();
+    } else {
+        QPalette palette = getMainWindow() ? getMainWindow()->palette() : QApplication::palette();
         p.setCompositionMode(QPainter::CompositionMode_SourceIn);
 
         if (mode == QIcon::Active) {

@@ -21,7 +21,7 @@
 #include "gui/FileDialog.h"
 #include "gui/HtmlGuiExporter.h"
 
-ExportDialog::ExportDialog(QSharedPointer<const Database> db, DatabaseTabWidget* parent)
+ExportDialog::ExportDialog(QSharedPointer<const Database> db, QWidget* parent)
     : QDialog(parent)
     , m_ui(new Ui::ExportDialog())
     , m_db(std::move(db))

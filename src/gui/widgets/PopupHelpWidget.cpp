@@ -23,7 +23,7 @@
 
 PopupHelpWidget::PopupHelpWidget(QWidget* parent)
     : QFrame(parent)
-    , m_appWindow(getMainWindow())
+    , m_appWindow(getMainWindow() ? static_cast<QWidget*>(getMainWindow()) : parent->window())
     , m_offset({0, 0})
     , m_corner(Qt::BottomLeftCorner)
 {
@@ -32,13 +32,17 @@ PopupHelpWidget::PopupHelpWidget(QWidget* parent)
     setWindowFlags(Qt::FramelessWindowHint | Qt::Tool);
     hide();
 
-    m_appWindow->installEventFilter(this);
+    if (m_appWindow) {
+        m_appWindow->installEventFilter(this);
+    }
     parentWidget()->installEventFilter(this);
 }
 
 PopupHelpWidget::~PopupHelpWidget()
 {
-    m_appWindow->removeEventFilter(this);
+    if (m_appWindow) {
+        m_appWindow->removeEventFilter(this);
+    }
     parentWidget()->removeEventFilter(this);
 }
 

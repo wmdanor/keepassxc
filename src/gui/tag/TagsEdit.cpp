@@ -176,7 +176,7 @@ struct TagsEdit::Impl
                           ifce->fontMetrics().ascent() + ((i_r.height() - ifce->fontMetrics().height()) / 2));
 
             // draw tag rect
-            auto palette = getMainWindow()->palette();
+            auto palette = getMainWindow() ? getMainWindow()->palette() : QApplication::palette();
             QPainterPath path;
             auto cornerRadius = 4;
             path.addRoundedRect(i_r, cornerRadius, cornerRadius);
