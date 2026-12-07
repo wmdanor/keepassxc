@@ -20,12 +20,17 @@
 #include "CustomFieldsEditor.h"
 #include "ModernTheme.h"
 #include "PasswordGeneratorPanel.h"
+#include "core/Clock.h"
 #include "core/EntryAttributes.h"
 #include "core/Tools.h"
+#include "gui/DatabaseIcons.h"
 #include "gui/Icons.h"
 
+#include <QApplication>
 #include <QCheckBox>
+#include <QClipboard>
 #include <QComboBox>
+#include <QDateTimeEdit>
 #include <QFile>
 #include <QFileDialog>
 #include <QFileInfo>
@@ -271,6 +276,10 @@ EntryEditorWidget::EntryEditorWidget(const VaultSession::EntryDetails& details,
            !details.recycled,
            templates,
            initialTemplateId,
+           details.iconNumber,
+           details.iconUuid,
+           details.expires,
+           details.expiryTime,
            autoSave);
 }
 
@@ -296,6 +305,8 @@ EntryEditorWidget::EntryEditorWidget(const QUuid& targetGroupId,
         subtitle = subtitle.isEmpty() ? tr("Template · %1").arg(initialTemplate->name)
                                       : tr("%1 · %2").arg(subtitle, initialTemplate->name);
     }
+    const int initialIconNumber = initialTemplate ? initialTemplate->iconNumber : 0;
+    const QUuid initialIconUuid = initialTemplate ? initialTemplate->iconUuid : QUuid();
     initUi(tr("New entry"),
            subtitle,
            defaultNewFields(effectiveUserName),
@@ -309,6 +320,10 @@ EntryEditorWidget::EntryEditorWidget(const QUuid& targetGroupId,
            true,
            templates,
            initialTemplateId,
+           initialIconNumber,
+           initialIconUuid,
+           false,
+           {},
            autoSave);
 }
 
@@ -325,8 +340,14 @@ void EntryEditorWidget::initUi(const QString& heading,
                                bool canChangeGroup,
                                const QList<VaultSession::TemplateInfo>& templates,
                                const QString& initialTemplateId,
+                               int initialIconNumber,
+                               const QUuid& initialIconUuid,
+                               bool initialExpires,
+                               const QDateTime& initialExpiryTime,
                                bool autoSave)
 {
+    m_iconNumber = initialIconNumber;
+    m_iconUuid = initialIconUuid;
     m_initialStrength = initialStrength;
     m_initialGroupId = initialGroupId;
     m_templates = templates;
@@ -357,6 +378,16 @@ void EntryEditorWidget::initUi(const QString& heading,
     auto* headerPanel = new QWidget(this);
     auto* headerLayout = new QHBoxLayout(headerPanel);
     headerLayout->setContentsMargins(20, 12, 16, 4);
+    headerLayout->setSpacing(10);
+
+    m_iconButton = new QPushButton(headerPanel);
+    m_iconButton->setObjectName(QStringLiteral("editorIconButton"));
+    m_iconButton->setFixedSize(44, 44);
+    m_iconButton->setIconSize(QSize(28, 28));
+    m_iconButton->setToolTip(tr("Choose icon"));
+    m_iconButton->setAccessibleName(tr("Choose icon"));
+    m_iconButton->setIcon(QIcon(databaseIcons()->icon(std::max(0, m_iconNumber), IconSize::Large)));
+    headerLayout->addWidget(m_iconButton, 0, Qt::AlignVCenter);
 
     auto* titleBlock = new QVBoxLayout;
     titleBlock->setSpacing(2);
@@ -529,8 +560,12 @@ void EntryEditorWidget::initUi(const QString& heading,
     m_showTotpSecret->setIcon(icons()->icon(QStringLiteral("password-show-on")));
     m_showTotpSecret->setProperty("role", QStringLiteral("subtleAction"));
     m_showTotpSecret->setCheckable(true);
+    m_pasteTotpUri = new QPushButton(tr("Paste URI"), m_totpDrawer);
+    m_pasteTotpUri->setObjectName(QStringLiteral("editorTotpPasteUri"));
+    m_pasteTotpUri->setProperty("role", QStringLiteral("subtleAction"));
     secretRow->addWidget(m_totpSecret, 1);
     secretRow->addWidget(m_showTotpSecret);
+    secretRow->addWidget(m_pasteTotpUri);
     totpForm->addRow(makeLabel(tr("Secret / URI"), m_totpDrawer, QStringLiteral("fieldLabel")), secretRow);
 
     m_totpType = new QComboBox(m_totpDrawer);
@@ -623,6 +658,66 @@ void EntryEditorWidget::initUi(const QString& heading,
         tagsLayout->addWidget(tagsWrap);
     }
     bottomForm->addRow(makeLabel(tr("Tags"), bottomFormHost, QStringLiteral("fieldLabel")), tagsContainer);
+
+    auto* expiryContainer = new QWidget(bottomFormHost);
+    auto* expiryRow = new QHBoxLayout(expiryContainer);
+    expiryRow->setContentsMargins(0, 0, 0, 0);
+    expiryRow->setSpacing(6);
+
+    m_expiresCheck = new QCheckBox(tr("Expires"), expiryContainer);
+    m_expiresCheck->setObjectName(QStringLiteral("editorExpiresCheck"));
+    m_expiresCheck->setChecked(initialExpires);
+
+    m_expiryDateTime = new QDateTimeEdit(expiryContainer);
+    m_expiryDateTime->setObjectName(QStringLiteral("editorExpiryDateTime"));
+    m_expiryDateTime->setCalendarPopup(true);
+    m_expiryDateTime->setDisplayFormat(QStringLiteral("yyyy-MM-dd HH:mm"));
+    m_expiryDateTime->setDateTime((initialExpires && initialExpiryTime.isValid())
+                                      ? initialExpiryTime.toLocalTime()
+                                      : Clock::currentDateTime().addDays(90));
+    m_expiryDateTime->setEnabled(initialExpires);
+
+    auto* preset30 = new QPushButton(tr("+30d"), expiryContainer);
+    preset30->setObjectName(QStringLiteral("editorExpiryPreset30d"));
+    preset30->setProperty("role", QStringLiteral("subtleAction"));
+    auto* preset90 = new QPushButton(tr("+90d"), expiryContainer);
+    preset90->setObjectName(QStringLiteral("editorExpiryPreset90d"));
+    preset90->setProperty("role", QStringLiteral("subtleAction"));
+    auto* preset1y = new QPushButton(tr("+1y"), expiryContainer);
+    preset1y->setObjectName(QStringLiteral("editorExpiryPreset1y"));
+    preset1y->setProperty("role", QStringLiteral("subtleAction"));
+
+    expiryRow->addWidget(m_expiresCheck);
+    expiryRow->addWidget(m_expiryDateTime, 1);
+    expiryRow->addWidget(preset30);
+    expiryRow->addWidget(preset90);
+    expiryRow->addWidget(preset1y);
+    bottomForm->addRow(makeLabel(tr("Expiration"), bottomFormHost, QStringLiteral("fieldLabel")), expiryContainer);
+
+    connect(m_expiresCheck, &QCheckBox::toggled, this, [this](bool checked) {
+        m_expiryDateTime->setEnabled(checked);
+        m_expiryChanged = true;
+        markDirty();
+    });
+    connect(m_expiryDateTime, &QDateTimeEdit::dateTimeChanged, this, [this] {
+        m_expiryChanged = true;
+        markDirty();
+    });
+    const auto applyExpiryPreset = [this](const QDateTime& dt) {
+        m_expiresCheck->setChecked(true);
+        m_expiryDateTime->setDateTime(dt);
+        m_expiryChanged = true;
+        markDirty();
+    };
+    connect(preset30, &QPushButton::clicked, this, [applyExpiryPreset] {
+        applyExpiryPreset(Clock::currentDateTime().addDays(30));
+    });
+    connect(preset90, &QPushButton::clicked, this, [applyExpiryPreset] {
+        applyExpiryPreset(Clock::currentDateTime().addDays(90));
+    });
+    connect(preset1y, &QPushButton::clicked, this, [applyExpiryPreset] {
+        applyExpiryPreset(Clock::currentDateTime().addYears(1));
+    });
 
     for (const auto& field : fields) {
         if (field.key == EntryAttributes::NotesKey) {
@@ -770,6 +865,17 @@ void EntryEditorWidget::initUi(const QString& heading,
             updateTotpState();
         });
     }
+    connect(m_iconButton, &QPushButton::clicked, this, &EntryEditorWidget::iconPickRequested);
+    connect(m_pasteTotpUri, &QPushButton::clicked, this, [this] {
+        if (const auto* cb = QApplication::clipboard()) {
+            const auto text = cb->text().trimmed();
+            if (!text.isEmpty()) {
+                m_totpSecret->setText(text);
+                markDirty();
+                updateTotpState();
+            }
+        }
+    });
     connect(m_totpSecret, &QLineEdit::textEdited, this, [this] {
         markDirty();
         updateTotpState();
@@ -1166,6 +1272,41 @@ QUuid EntryEditorWidget::selectedGroupId() const
     return m_groupCombo ? m_groupCombo->currentData().toUuid() : m_initialGroupId;
 }
 
+int EntryEditorWidget::selectedIconNumber() const
+{
+    return m_iconNumber;
+}
+
+QUuid EntryEditorWidget::selectedIconUuid() const
+{
+    return m_iconUuid;
+}
+
+QString EntryEditorWidget::currentUrl() const
+{
+    return m_url ? m_url->text().trimmed() : QString();
+}
+
+void EntryEditorWidget::setSelectedIcon(int iconNumber,
+                                        const QUuid& iconUuid,
+                                        const QPixmap& preview,
+                                        bool markModified)
+{
+    m_iconNumber = iconNumber;
+    m_iconUuid = iconUuid;
+    if (m_iconButton) {
+        auto pix = preview;
+        if (pix.isNull()) {
+            pix = databaseIcons()->icon(std::max(0, iconNumber), IconSize::Large);
+        }
+        m_iconButton->setIcon(QIcon(pix));
+    }
+    if (markModified) {
+        m_iconChanged = true;
+        markDirty();
+    }
+}
+
 void EntryEditorWidget::addAttachmentData(const QString& name, const QByteArray& data)
 {
     const auto trimmed = name.trimmed();
@@ -1353,6 +1494,20 @@ VaultSession::EntryEdit EntryEditorWidget::buildEdit() const
         }
     }
 
+    if (m_iconChanged) {
+        if (!m_iconUuid.isNull()) {
+            edit.iconUuid = m_iconUuid;
+        } else {
+            edit.iconNumber = m_iconNumber;
+        }
+    }
+    if (m_expiryChanged || (m_isNew && m_expiresCheck && m_expiresCheck->isChecked())) {
+        const bool expires = m_expiresCheck && m_expiresCheck->isChecked();
+        edit.expires = expires;
+        if (expires && m_expiryDateTime) {
+            edit.expiryTime = m_expiryDateTime->dateTime().toUTC();
+        }
+    }
     edit.attachmentsToAdd = m_stagedAttachmentsAdd;
     edit.attachmentsToRemove = m_stagedAttachmentsRemove;
     edit.rememberCustomFieldOrder = m_customFields->orderChanged();
@@ -1428,7 +1583,27 @@ void EntryEditorWidget::updateTotpState()
         return;
     }
 
-    const bool isUri = m_totpSecret->text().trimmed().startsWith(QStringLiteral("otpauth://"), Qt::CaseInsensitive);
+    const auto trimmed = m_totpSecret->text().trimmed();
+    const bool isUri = trimmed.startsWith(QStringLiteral("otpauth://"), Qt::CaseInsensitive);
+    if (isUri) {
+        QString parseError;
+        const auto parsed = VaultSession::parseTotpInput(trimmed, &parseError);
+        if (parsed.valid) {
+            QString algorithm = QStringLiteral("SHA-1");
+            if (parsed.algorithm == 1) {
+                algorithm = QStringLiteral("SHA-256");
+            } else if (parsed.algorithm == 2) {
+                algorithm = QStringLiteral("SHA-512");
+            }
+            const auto summary =
+                parsed.steam
+                    ? tr("otpauth:// URI · Steam, %1s").arg(parsed.step)
+                    : tr("otpauth:// URI · %1 digits, %2s, %3").arg(parsed.digits).arg(parsed.step).arg(algorithm);
+            m_totpUriHint->setText(summary);
+        } else {
+            m_totpUriHint->setText(parseError.isEmpty() ? tr("The otpauth:// URI is invalid.") : parseError);
+        }
+    }
     m_totpUriHint->setVisible(isUri);
     m_totpType->setEnabled(!isUri);
     const bool isCustom = !isUri && m_totpType->currentData().toInt() == 2;

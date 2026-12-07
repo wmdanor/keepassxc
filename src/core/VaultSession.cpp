@@ -40,6 +40,7 @@
 #include <QJsonDocument>
 #include <QScopedValueRollback>
 #include <QSet>
+#include <QUrl>
 
 #include <algorithm>
 #include <limits>
@@ -652,6 +653,12 @@ namespace
         }
 
         if (input.startsWith(QStringLiteral("otpauth://"), Qt::CaseInsensitive)) {
+            const QUrl url(input);
+            if (!url.isValid() || url.scheme() != QLatin1String("otpauth")
+                || (!url.host().isEmpty() && url.host().compare(QLatin1String("totp"), Qt::CaseInsensitive) != 0)) {
+                setError(error, VaultSession::tr("The otpauth:// URI is invalid."));
+                return false;
+            }
             auto parsed = Totp::parseSettings(input);
             if (parsed.isNull()) {
                 setError(error, VaultSession::tr("The otpauth:// URI is invalid."));
@@ -1003,6 +1010,14 @@ namespace
                 entry.attachments()->set(name, it.value());
             }
         }
+        if (edit.expires.has_value()) {
+            entry.setExpires(*edit.expires);
+            if (*edit.expires && edit.expiryTime && edit.expiryTime->isValid()) {
+                entry.setExpiryTime(edit.expiryTime->toUTC());
+            }
+        } else if (edit.expiryTime && edit.expiryTime->isValid()) {
+            entry.setExpiryTime(edit.expiryTime->toUTC());
+        }
     }
 
     VaultSession::EntryDetails
@@ -1015,8 +1030,9 @@ namespace
         result.iconUuid = entry.iconUuid();
         result.recycled = entry.isRecycled();
         result.canRestore = result.recycled;
+        result.expires = entry.timeInfo().expires();
         result.expired = entry.isExpired();
-        if (entry.timeInfo().expires()) {
+        if (result.expires) {
             result.expiryTime = entry.timeInfo().expiryTime().toLocalTime();
         }
         result.tags = entry.tagList();
@@ -1723,6 +1739,46 @@ QByteArray VaultSession::customIconData(const QUuid& iconUuid) const
     return m_database->metadata()->customIcon(iconUuid).data;
 }
 
+QList<VaultSession::CustomIconItem> VaultSession::customIcons() const
+{
+    QList<CustomIconItem> result;
+    if (!m_database || m_busy) {
+        return result;
+    }
+    const auto* metadata = m_database->metadata();
+    const auto order = metadata->customIconsOrder();
+    result.reserve(order.size());
+    for (const auto& uuid : order) {
+        const auto& icon = metadata->customIcon(uuid);
+        result.append({uuid, icon.name, icon.data});
+    }
+    return result;
+}
+
+QUuid VaultSession::addCustomIcon(const QByteArray& imageBytes, const QString& name, QString* error)
+{
+    if (!m_database || m_busy) {
+        setError(error, tr("Unlock a database before modifying custom icons."));
+        return {};
+    }
+    if (!canEdit()) {
+        setError(error, tr("The database is currently read-only."));
+        return {};
+    }
+    if (imageBytes.isEmpty()) {
+        setError(error, tr("The custom icon image is empty."));
+        return {};
+    }
+    auto* metadata = m_database->metadata();
+    const auto existing = metadata->findCustomIcon(imageBytes);
+    if (!existing.isNull()) {
+        return existing;
+    }
+    const auto uuid = QUuid::createUuid();
+    metadata->addCustomIcon(uuid, imageBytes, name);
+    return uuid;
+}
+
 QString VaultSession::fieldValue(const QUuid& id, const QString& key) const
 {
     const auto* entry = m_database && !m_busy ? m_database->rootGroup()->findEntryByUuid(id) : nullptr;
@@ -1751,6 +1807,74 @@ VaultSession::TotpCode VaultSession::totpCode(const QUuid& id) const
     result.remainingSeconds = settings->step - (epoch % settings->step);
     result.steam = settings->encoder.shortName == Totp::STEAM_SHORTNAME;
     return result;
+}
+
+QString VaultSession::totpUri(const QUuid& entryId) const
+{
+    const auto* entry = m_database && !m_busy ? m_database->rootGroup()->findEntryByUuid(entryId) : nullptr;
+    if (!entry || !entry->hasTotp()) {
+        return {};
+    }
+    return Totp::writeSettings(entry->totpSettings(), entry->title(), entry->username(), true);
+}
+
+VaultSession::TotpInfo VaultSession::parseTotpInput(const QString& secretOrUri, QString* error)
+{
+    TotpInfo info;
+    const auto input = secretOrUri.trimmed();
+    if (input.isEmpty()) {
+        setError(error, tr("Enter a TOTP secret key or otpauth:// URI."));
+        return info;
+    }
+
+    info.configured = true;
+    if (input.startsWith(QStringLiteral("otpauth://"), Qt::CaseInsensitive)) {
+        const QUrl url(input);
+        if (!url.isValid() || url.scheme() != QLatin1String("otpauth")
+            || (!url.host().isEmpty() && url.host().compare(QLatin1String("totp"), Qt::CaseInsensitive) != 0)) {
+            setError(error, tr("The otpauth:// URI is invalid."));
+            return info;
+        }
+        const auto parsed = Totp::parseSettings(input);
+        if (parsed.isNull()) {
+            setError(error, tr("The otpauth:// URI is invalid."));
+            return info;
+        }
+        const auto rawKey = parsed->key.toUpper().remove(QLatin1Char(' ')).remove(QLatin1Char('=')).toLatin1();
+        if (rawKey.isEmpty() || !Base32::sanitizeInput(rawKey).startsWith(rawKey)) {
+            setError(error, tr("The TOTP secret must be valid Base32."));
+            return info;
+        }
+        const auto validError = Totp::checkValidSettings(parsed);
+        if (!validError.isEmpty()) {
+            setError(error, validError);
+            return info;
+        }
+        info.valid = true;
+        info.step = parsed->step;
+        info.digits = parsed->digits;
+        info.steam = parsed->encoder.shortName == Totp::STEAM_SHORTNAME;
+        info.algorithm = static_cast<int>(parsed->algorithm);
+        return info;
+    }
+
+    const auto key = input.toUpper().remove(QLatin1Char(' ')).remove(QLatin1Char('=')).toLatin1();
+    if (key.isEmpty() || !Base32::sanitizeInput(key).startsWith(key)) {
+        setError(error, tr("The TOTP secret must be valid Base32."));
+        return info;
+    }
+    const auto settings = Totp::createSettings(QString::fromLatin1(key));
+    const auto validError = Totp::checkValidSettings(settings);
+    if (!validError.isEmpty()) {
+        setError(error, validError);
+        return info;
+    }
+    info.valid = true;
+    info.step = settings->step;
+    info.digits = settings->digits;
+    info.steam = false;
+    info.algorithm = static_cast<int>(settings->algorithm);
+    return info;
 }
 
 QUrl VaultSession::launchUrl(const QUuid& id, QString* error) const

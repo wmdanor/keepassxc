@@ -21,6 +21,7 @@
 #include "core/VaultSession.h"
 
 #include <QByteArray>
+#include <QDateTime>
 #include <QHash>
 #include <QList>
 #include <QMap>
@@ -30,9 +31,11 @@ class CustomFieldsEditor;
 class PasswordGeneratorPanel;
 class QCheckBox;
 class QComboBox;
+class QDateTimeEdit;
 class QFormLayout;
 class QLabel;
 class QLineEdit;
+class QPixmap;
 class QPlainTextEdit;
 class QProgressBar;
 class QPushButton;
@@ -64,6 +67,10 @@ public:
     bool isNewEntry() const;
     bool isDirty() const;
     QUuid selectedGroupId() const;
+    int selectedIconNumber() const;
+    QUuid selectedIconUuid() const;
+    QString currentUrl() const;
+    void setSelectedIcon(int iconNumber, const QUuid& iconUuid, const QPixmap& preview, bool markModified = true);
     void addAttachmentData(const QString& name, const QByteArray& data);
     VaultSession::EntryEdit buildEdit() const;
 
@@ -75,6 +82,7 @@ public:
 signals:
     void saveRequested();
     void cancelRequested();
+    void iconPickRequested();
 
 private:
     struct StandardRow
@@ -113,6 +121,10 @@ private:
                 bool canChangeGroup,
                 const QList<VaultSession::TemplateInfo>& templates,
                 const QString& initialTemplateId,
+                int initialIconNumber,
+                const QUuid& initialIconUuid,
+                bool initialExpires,
+                const QDateTime& initialExpiryTime,
                 bool autoSave);
     void addStandardRow(QFormLayout* form, const VaultSession::Field& field);
     void rebuildTemplateFields();
@@ -128,7 +140,11 @@ private:
     bool m_passwordChanged = false;
     bool m_tagsChanged = false;
     bool m_templateChanged = false;
+    bool m_iconChanged = false;
+    bool m_expiryChanged = false;
     bool m_hasLoginValues = false;
+    int m_iconNumber = 0;
+    QUuid m_iconUuid;
     QUuid m_initialGroupId;
     QString m_defaultUserName;
     QString m_selectedTemplateId;
@@ -144,6 +160,7 @@ private:
 
     QScrollArea* m_scroll = nullptr;
     QLabel* m_errorLabel = nullptr;
+    QPushButton* m_iconButton = nullptr;
     QComboBox* m_groupCombo = nullptr;
     QComboBox* m_templateCombo = nullptr;
     QWidget* m_templateFieldsHost = nullptr;
@@ -169,6 +186,7 @@ private:
     QWidget* m_totpDrawer = nullptr;
     QLineEdit* m_totpSecret = nullptr;
     QPushButton* m_showTotpSecret = nullptr;
+    QPushButton* m_pasteTotpUri = nullptr;
     QComboBox* m_totpType = nullptr;
     QWidget* m_totpCustomGroup = nullptr;
     QSpinBox* m_totpDigits = nullptr;
@@ -176,6 +194,8 @@ private:
     QComboBox* m_totpAlgorithm = nullptr;
     QLabel* m_totpUriHint = nullptr;
 
+    QCheckBox* m_expiresCheck = nullptr;
+    QDateTimeEdit* m_expiryDateTime = nullptr;
     QLineEdit* m_tagsEdit = nullptr;
     QList<QPushButton*> m_tagButtons;
     CustomFieldsEditor* m_customFields = nullptr;

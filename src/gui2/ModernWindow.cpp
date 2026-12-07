@@ -19,6 +19,7 @@
 
 #include "ClassicBridge.h"
 #include "EntryEditorWidget.h"
+#include "IconPickerDialog.h"
 #include "ModernFrontend.h"
 #include "ModernTheme.h"
 #include "PasswordGeneratorPanel.h"
@@ -34,11 +35,14 @@
 #include "gui/GuiFrontend.h"
 #include "gui/Icons.h"
 #include "gui/MessageBox.h"
+#include "gui/SquareSvgWidget.h"
 #include "gui/osutils/OSUtils.h"
 #include "gui/osutils/ScreenLockListener.h"
+#include "qrcode/QrCode.h"
 
 #include <QAction>
 #include <QActionGroup>
+#include <QBuffer>
 #include <QCloseEvent>
 #include <QComboBox>
 #include <QDesktopServices>
@@ -780,6 +784,9 @@ void ModernWindow::applyThemeStyles()
     if (m_generatorDialog) {
         m_generatorDialog->setStyleSheet(stylesheet);
     }
+    if (m_totpQrDialog) {
+        m_totpQrDialog->setStyleSheet(stylesheet);
+    }
     updateActionIcons();
 }
 
@@ -1216,6 +1223,7 @@ void ModernWindow::adoptNewDatabase(const QSharedPointer<Database>& database, bo
     clipboard()->clearCopiedText();
     delete m_dbSettingsDialog;
     delete m_reportsDialog;
+    delete m_totpQrDialog;
     m_session.lock();
 
     QString targetPath;
@@ -1328,6 +1336,7 @@ void ModernWindow::openDatabase(const QString& path, const QString& password, co
     clipboard()->clearCopiedText();
     delete m_dbSettingsDialog;
     delete m_reportsDialog;
+    delete m_totpQrDialog;
     m_session.lock();
     m_path = absolutePath;
     recordRecentDatabase(m_path);
@@ -1362,6 +1371,7 @@ void ModernWindow::lock()
     }
     delete m_dbSettingsDialog;
     delete m_reportsDialog;
+    delete m_totpQrDialog;
     cancelEdit(true);
     m_totpTimer.stop();
     m_totpEntryId = QUuid();
@@ -2242,7 +2252,8 @@ void ModernWindow::updateDetail()
         header->addWidget(moreButton, 0, Qt::AlignTop);
         layout->addLayout(header);
 
-        if (details.isTemplateDefinition || details.expired || details.recycled || !details.tags.isEmpty()) {
+        if (details.isTemplateDefinition || details.expired || (details.expires && details.expiryTime.isValid())
+            || details.recycled || !details.tags.isEmpty()) {
             auto* badges = new QHBoxLayout;
             badges->setSpacing(6);
             if (details.isTemplateDefinition) {
@@ -2254,6 +2265,12 @@ void ModernWindow::updateDetail()
             if (details.expired) {
                 auto* pill = label(tr("Expired"), panel);
                 pill->setObjectName(QStringLiteral("expiredPill"));
+                pill->setWordWrap(false);
+                badges->addWidget(pill);
+            } else if (details.expires && details.expiryTime.isValid()) {
+                auto* pill = label(
+                    tr("Expires %1").arg(QLocale::system().toString(details.expiryTime, QLocale::ShortFormat)), panel);
+                pill->setObjectName(QStringLiteral("viewExpiryPill"));
                 pill->setWordWrap(false);
                 badges->addWidget(pill);
             }
@@ -2422,6 +2439,12 @@ void ModernWindow::updateDetail()
                 m_totpTimerLabel->setObjectName(QStringLiteral("viewTotpTimer"));
                 m_totpTimerLabel->setWordWrap(false);
 
+                auto* qrTotp = new QPushButton(tr("QR"), card);
+                qrTotp->setObjectName(QStringLiteral("viewTotpQrButton"));
+                qrTotp->setProperty("role", QStringLiteral("subtleAction"));
+                qrTotp->setToolTip(tr("Show QR code"));
+                qrTotp->setAccessibleName(tr("Show TOTP QR code"));
+
                 auto* copyTotp = new QPushButton(tr("Copy"), card);
                 copyTotp->setObjectName(QStringLiteral("viewTotpCopy"));
                 copyTotp->setProperty("role", QStringLiteral("subtleAction"));
@@ -2430,6 +2453,7 @@ void ModernWindow::updateDetail()
 
                 totpRow->addWidget(m_totpCodeLabel, 1);
                 totpRow->addWidget(m_totpTimerLabel);
+                totpRow->addWidget(qrTotp);
                 totpRow->addWidget(copyTotp);
                 totpBox->addLayout(totpRow);
 
@@ -2440,6 +2464,7 @@ void ModernWindow::updateDetail()
                 m_totpProgress->setMaximumHeight(4);
                 totpBox->addWidget(m_totpProgress);
 
+                connect(qrTotp, &QPushButton::clicked, this, [this, id] { showTotpQrDialog(id); });
                 connect(copyTotp, &QPushButton::clicked, this, [this, id] {
                     if (m_session.isUnlocked() && !m_session.isBusy()) {
                         const auto current = m_session.totpCode(id);
@@ -2882,7 +2907,7 @@ void ModernWindow::updateDetail()
             QString footer = tr("Modified %1 · Created %2")
                                  .arg(locale.toString(details.lastModificationTime, QLocale::ShortFormat),
                                       locale.toString(details.creationTime, QLocale::ShortFormat));
-            if (details.expiryTime.isValid()) {
+            if (details.expires && details.expiryTime.isValid()) {
                 footer += QStringLiteral(" · ")
                           + tr("Expires %1").arg(locale.toString(details.expiryTime, QLocale::ShortFormat));
             }
@@ -2985,8 +3010,14 @@ void ModernWindow::startNewEntryWithTemplate(const QString& templateId)
                                          m_editorContainer);
     m_editor = editor;
     m_editorContainer->layout()->addWidget(editor);
+    editor->setSelectedIcon(
+        editor->selectedIconNumber(),
+        editor->selectedIconUuid(),
+        resolveIcon(editor->selectedIconNumber(), editor->selectedIconUuid(), false, IconSize::Large),
+        false);
     connect(editor, &EntryEditorWidget::saveRequested, this, &ModernWindow::commitEdit);
     connect(editor, &EntryEditorWidget::cancelRequested, this, [this] { cancelEdit(false); });
+    connect(editor, &EntryEditorWidget::iconPickRequested, this, &ModernWindow::openEditorIconPicker);
 
     m_search->setEnabled(false);
     m_filterTotpButton->setEnabled(false);
@@ -3026,8 +3057,13 @@ void ModernWindow::startEditEntry(const QUuid& id, bool focusCustomFields)
         details, m_session.groups(), m_session.tags(), m_session.templates(), autoSave, m_editorContainer);
     m_editor = editor;
     m_editorContainer->layout()->addWidget(editor);
+    editor->setSelectedIcon(details.iconNumber,
+                            details.iconUuid,
+                            resolveIcon(details.iconNumber, details.iconUuid, false, IconSize::Large),
+                            false);
     connect(editor, &EntryEditorWidget::saveRequested, this, &ModernWindow::commitEdit);
     connect(editor, &EntryEditorWidget::cancelRequested, this, [this] { cancelEdit(false); });
+    connect(editor, &EntryEditorWidget::iconPickRequested, this, &ModernWindow::openEditorIconPicker);
 
     m_search->setEnabled(false);
     m_filterTotpButton->setEnabled(false);
@@ -3410,6 +3446,141 @@ void ModernWindow::showEntryContextMenu(const QPoint& pos)
     menu->popup(m_entries->viewport()->mapToGlobal(pos));
 }
 
+void ModernWindow::openEditorIconPicker()
+{
+    if (!m_editor || !m_session.isUnlocked() || m_session.isBusy()) {
+        return;
+    }
+    IconPickerDialog dlg(
+        &m_session, m_editor->selectedIconNumber(), m_editor->selectedIconUuid(), m_editor->currentUrl(), this);
+    const auto accepted = (dlg.exec() == QDialog::Accepted);
+    if (dlg.customIconsModified()) {
+        m_customIconCache.clear();
+        updateSaveAction();
+    }
+    if (accepted && m_editor) {
+        const int number = dlg.selectedIconNumber();
+        const auto uuid = dlg.selectedIconUuid();
+        m_editor->setSelectedIcon(number, uuid, resolveIcon(number, uuid, false, IconSize::Large), true);
+    }
+}
+
+void ModernWindow::showTotpQrDialog(const QUuid& id)
+{
+    if (!m_session.isUnlocked() || m_session.isBusy() || id.isNull()) {
+        return;
+    }
+    const auto uri = m_session.totpUri(id);
+    if (uri.isEmpty()) {
+        return;
+    }
+    const QrCode qrc(uri);
+    if (!qrc.isValid()) {
+        statusBar()->showMessage(tr("There was an error creating the QR code."), 4000);
+        return;
+    }
+
+    QBuffer svgBuffer;
+    svgBuffer.open(QIODevice::WriteOnly);
+    qrc.writeSvg(&svgBuffer, logicalDpiX());
+
+    delete m_totpQrDialog;
+    const auto details = m_session.details(id);
+
+    auto* dlg = new QDialog(this);
+    dlg->setObjectName(QStringLiteral("totpQrDialog"));
+    dlg->setProperty("modernDialog", true);
+    dlg->setAttribute(Qt::WA_DeleteOnClose);
+    dlg->setWindowTitle(tr("TOTP QR Code"));
+    dlg->setMinimumWidth(360);
+    dlg->setStyleSheet(ModernTheme::buildStylesheet(ModernTheme::colors(palette())));
+    m_totpQrDialog = dlg;
+
+    auto* root = new QVBoxLayout(dlg);
+    root->setContentsMargins(18, 16, 18, 16);
+    root->setSpacing(12);
+
+    const auto titleField =
+        std::find_if(details.fields.cbegin(), details.fields.cend(), [](const VaultSession::Field& f) {
+            return !f.custom && f.key == EntryAttributes::TitleKey && f.hasValue;
+        });
+    const auto titleText = titleField != details.fields.cend() ? titleField->value : tr("One-time password");
+    root->addWidget(label(titleText, dlg, QStringLiteral("entryTitle")));
+
+    if (details.totp.valid
+        && (details.totp.steam || details.totp.digits != 6 || details.totp.step != 30 || details.totp.algorithm != 0)) {
+        root->addWidget(
+            wrapLabel(tr("NOTE: These TOTP settings are custom and may not work with other authenticators."),
+                      dlg,
+                      QStringLiteral("infoText")));
+    }
+
+    auto* qrFrame = new QFrame(dlg);
+    qrFrame->setObjectName(QStringLiteral("qrFrame"));
+    auto* qrLayout = new QVBoxLayout(qrFrame);
+    qrLayout->setContentsMargins(16, 16, 16, 16);
+    auto* svg = new SquareSvgWidget(qrFrame);
+    svg->setObjectName(QStringLiteral("totpQrSvg"));
+    const int minSize = std::max(220, static_cast<int>(logicalDpiX() * 2.4));
+    svg->setMinimumSize(minSize, minSize);
+    svg->load(svgBuffer.data());
+    qrLayout->addWidget(svg, 0, Qt::AlignCenter);
+    root->addWidget(qrFrame, 0, Qt::AlignCenter);
+
+    auto* uriCard = new QFrame(dlg);
+    uriCard->setObjectName(QStringLiteral("fieldCard"));
+    auto* uriLayout = new QVBoxLayout(uriCard);
+    uriLayout->setContentsMargins(12, 10, 12, 10);
+    uriLayout->setSpacing(6);
+    uriLayout->addWidget(label(tr("otpauth:// URI"), uriCard, QStringLiteral("fieldLabel")));
+
+    const auto maskedUri = QStringLiteral("••••••••••••");
+    auto* uriLabel = wrapLabel(maskedUri, uriCard, QStringLiteral("fieldMono"));
+    uriLabel->setObjectName(QStringLiteral("totpQrUriLabel"));
+    uriLabel->setFont(QFontDatabase::systemFont(QFontDatabase::FixedFont));
+    uriLabel->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    uriLayout->addWidget(uriLabel);
+
+    auto* uriActions = new QHBoxLayout;
+    uriActions->setSpacing(8);
+    auto* revealBtn = new QPushButton(tr("Reveal"), uriCard);
+    revealBtn->setObjectName(QStringLiteral("totpQrRevealButton"));
+    revealBtn->setProperty("role", QStringLiteral("subtleAction"));
+    revealBtn->setCheckable(true);
+    revealBtn->setIcon(icons()->icon(QStringLiteral("password-show-on")));
+
+    auto* copyBtn = new QPushButton(tr("Copy URI"), uriCard);
+    copyBtn->setObjectName(QStringLiteral("totpQrCopyUriButton"));
+    copyBtn->setProperty("role", QStringLiteral("subtleAction"));
+    copyBtn->setIcon(icons()->icon(QStringLiteral("totp-copy")));
+
+    uriActions->addWidget(revealBtn);
+    uriActions->addWidget(copyBtn);
+    uriActions->addStretch();
+    uriLayout->addLayout(uriActions);
+    root->addWidget(uriCard);
+
+    auto* footer = new QHBoxLayout;
+    footer->addStretch();
+    auto* closeBtn = new QPushButton(tr("Close"), dlg);
+    closeBtn->setObjectName(QStringLiteral("totpQrCloseButton"));
+    closeBtn->setProperty("role", QStringLiteral("primaryAction"));
+    closeBtn->setDefault(true);
+    footer->addWidget(closeBtn);
+    root->addLayout(footer);
+
+    connect(revealBtn, &QPushButton::toggled, dlg, [uriLabel, revealBtn, uri, maskedUri](bool show) {
+        uriLabel->setText(show ? uri : maskedUri);
+        revealBtn->setText(show ? tr("Hide") : tr("Reveal"));
+        revealBtn->setIcon(
+            icons()->icon(show ? QStringLiteral("password-show-off") : QStringLiteral("password-show-on")));
+    });
+    connect(copyBtn, &QPushButton::clicked, dlg, [uri] { clipboard()->setText(uri); });
+    connect(closeBtn, &QPushButton::clicked, dlg, &QDialog::accept);
+
+    dlg->show();
+}
+
 void ModernWindow::createGroupInteractive(const QUuid& parentGroupId)
 {
     if (!m_session.isUnlocked() || !m_session.canEdit() || m_session.isBusy() || !confirmDiscardDraft()) {
@@ -3444,20 +3615,37 @@ void ModernWindow::createGroupInteractive(const QUuid& parentGroupId)
     nameEdit->setPlaceholderText(tr("Group name"));
     form->addRow(label(tr("Name"), &dlg, QStringLiteral("fieldLabel")), nameEdit);
 
+    int selectedIconNumber = Group::DefaultIconNumber;
+    QUuid selectedIconUuid;
     auto* iconRow = new QHBoxLayout;
+    iconRow->setSpacing(8);
     auto* iconPreview = new QLabel(&dlg);
-    iconPreview->setFixedSize(24, 24);
-    auto* iconSpin = new QSpinBox(&dlg);
-    iconSpin->setObjectName(QStringLiteral("groupIconSpin"));
-    iconSpin->setRange(0, std::max(0, databaseIcons()->count() - 1));
-    iconSpin->setValue(Group::DefaultIconNumber);
-    const auto updateIconPreview = [&](int idx) {
-        iconPreview->setPixmap(resolveIcon(idx, {}, false, IconSize::Medium).scaled(20, 20, Qt::KeepAspectRatio));
+    iconPreview->setObjectName(QStringLiteral("groupIconPreview"));
+    iconPreview->setFixedSize(28, 28);
+    iconPreview->setAlignment(Qt::AlignCenter);
+    auto* iconPickButton = new QPushButton(tr("Choose Icon…"), &dlg);
+    iconPickButton->setObjectName(QStringLiteral("groupIconPickerButton"));
+    iconPickButton->setProperty("role", QStringLiteral("subtleAction"));
+    const auto updateIconPreview = [&]() {
+        iconPreview->setPixmap(resolveIcon(selectedIconNumber, selectedIconUuid, false, IconSize::Large)
+                                   .scaled(24, 24, Qt::KeepAspectRatio, Qt::SmoothTransformation));
     };
-    updateIconPreview(iconSpin->value());
-    connect(iconSpin, qOverload<int>(&QSpinBox::valueChanged), &dlg, updateIconPreview);
+    updateIconPreview();
+    connect(iconPickButton, &QPushButton::clicked, &dlg, [&] {
+        IconPickerDialog picker(&m_session, selectedIconNumber, selectedIconUuid, {}, &dlg);
+        if (picker.exec() == QDialog::Accepted) {
+            selectedIconNumber = picker.selectedIconNumber();
+            selectedIconUuid = picker.selectedIconUuid();
+            updateIconPreview();
+        }
+        if (picker.customIconsModified()) {
+            m_customIconCache.clear();
+            updateSaveAction();
+        }
+    });
     iconRow->addWidget(iconPreview);
-    iconRow->addWidget(iconSpin, 1);
+    iconRow->addWidget(iconPickButton);
+    iconRow->addStretch();
     form->addRow(label(tr("Icon"), &dlg, QStringLiteral("fieldLabel")), iconRow);
 
     auto* notesEdit = new QPlainTextEdit(&dlg);
@@ -3503,7 +3691,11 @@ void ModernWindow::createGroupInteractive(const QUuid& parentGroupId)
     VaultSession::GroupEdit edit;
     edit.name = nameEdit->text();
     edit.notes = notesEdit->toPlainText();
-    edit.iconNumber = iconSpin->value();
+    if (!selectedIconUuid.isNull()) {
+        edit.iconUuid = selectedIconUuid;
+    } else {
+        edit.iconNumber = selectedIconNumber;
+    }
 
     QString error;
     const auto createdId = m_session.createGroup(targetParentId, edit, &error);
@@ -3551,21 +3743,38 @@ void ModernWindow::editGroupInteractive(const QUuid& groupId)
     form->addRow(label(tr("Name"), &dlg, QStringLiteral("fieldLabel")), nameEdit);
 
     bool iconModified = false;
+    int selectedIconNumber = group.iconNumber;
+    QUuid selectedIconUuid = group.iconUuid;
     auto* iconRow = new QHBoxLayout;
+    iconRow->setSpacing(8);
     auto* iconPreview = new QLabel(&dlg);
-    iconPreview->setFixedSize(24, 24);
-    auto* iconSpin = new QSpinBox(&dlg);
-    iconSpin->setObjectName(QStringLiteral("groupIconSpin"));
-    iconSpin->setRange(0, std::max(0, databaseIcons()->count() - 1));
-    iconSpin->setValue(group.iconNumber);
-    iconPreview->setPixmap(
-        resolveIcon(group.iconNumber, group.iconUuid, false, IconSize::Medium).scaled(20, 20, Qt::KeepAspectRatio));
-    connect(iconSpin, qOverload<int>(&QSpinBox::valueChanged), &dlg, [&](int idx) {
-        iconModified = true;
-        iconPreview->setPixmap(resolveIcon(idx, {}, false, IconSize::Medium).scaled(20, 20, Qt::KeepAspectRatio));
+    iconPreview->setObjectName(QStringLiteral("groupIconPreview"));
+    iconPreview->setFixedSize(28, 28);
+    iconPreview->setAlignment(Qt::AlignCenter);
+    auto* iconPickButton = new QPushButton(tr("Choose Icon…"), &dlg);
+    iconPickButton->setObjectName(QStringLiteral("groupIconPickerButton"));
+    iconPickButton->setProperty("role", QStringLiteral("subtleAction"));
+    const auto updateIconPreview = [&]() {
+        iconPreview->setPixmap(resolveIcon(selectedIconNumber, selectedIconUuid, false, IconSize::Large)
+                                   .scaled(24, 24, Qt::KeepAspectRatio, Qt::SmoothTransformation));
+    };
+    updateIconPreview();
+    connect(iconPickButton, &QPushButton::clicked, &dlg, [&] {
+        IconPickerDialog picker(&m_session, selectedIconNumber, selectedIconUuid, {}, &dlg);
+        if (picker.exec() == QDialog::Accepted) {
+            selectedIconNumber = picker.selectedIconNumber();
+            selectedIconUuid = picker.selectedIconUuid();
+            iconModified = true;
+            updateIconPreview();
+        }
+        if (picker.customIconsModified()) {
+            m_customIconCache.clear();
+            updateSaveAction();
+        }
     });
     iconRow->addWidget(iconPreview);
-    iconRow->addWidget(iconSpin, 1);
+    iconRow->addWidget(iconPickButton);
+    iconRow->addStretch();
     form->addRow(label(tr("Icon"), &dlg, QStringLiteral("fieldLabel")), iconRow);
 
     auto* notesEdit = new QPlainTextEdit(group.notes, &dlg);
@@ -3613,7 +3822,11 @@ void ModernWindow::editGroupInteractive(const QUuid& groupId)
     edit.name = nameEdit->text();
     edit.notes = notesEdit->toPlainText();
     if (iconModified) {
-        edit.iconNumber = iconSpin->value();
+        if (!selectedIconUuid.isNull()) {
+            edit.iconUuid = selectedIconUuid;
+        } else {
+            edit.iconNumber = selectedIconNumber;
+        }
     }
 
     QString error;
@@ -4302,6 +4515,7 @@ void ModernWindow::closeEvent(QCloseEvent* event)
     delete m_dbSettingsDialog;
     delete m_reportsDialog;
     delete m_aboutDialog;
+    delete m_totpQrDialog;
     cancelEdit(true);
     m_totpTimer.stop();
     clipboard()->clearCopiedText();

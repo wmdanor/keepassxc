@@ -64,6 +64,7 @@ private slots:
     void testTemplatesListBuiltInMaterializationAndCreditCard();
     void testGroupManagementAndMoveEntry();
     void testAttachmentsAndHistory();
+    void testMetadataIconsExpiryAndTotpUri();
 
 private:
     QTemporaryDir m_dir;
@@ -1237,6 +1238,146 @@ void TestVaultSession::testAttachmentsAndHistory()
     QCOMPARE(reopenedEntry->password(), QStringLiteral("Pass-v1"));
     QVERIFY(reopenedEntry->attachments()->isEmpty());
     QVERIFY(reopenedEntry->historyItems().isEmpty());
+}
+
+void TestVaultSession::testMetadataIconsExpiryAndTotpUri()
+{
+    ClockResetGuard clockGuard;
+    const auto t0 = QDateTime(QDate(2026, 6, 1), QTime(12, 0, 0), Qt::UTC);
+    auto* clock = new MockClock(t0);
+    MockClock::setup(clock);
+
+    const auto path = m_dir.filePath(QStringLiteral("metadata.kdbx"));
+    QUuid entryId;
+    {
+        Database db;
+        QVERIFY(db.setKey(m_key));
+        db.rootGroup()->setName(QStringLiteral("VaultRoot"));
+
+        auto* entry = new Entry();
+        entry->setUuid(QUuid::createUuid());
+        entry->setTitle(QStringLiteral("Portal"));
+        entry->setUsername(QStringLiteral("alice"));
+        entry->setPassword(QStringLiteral("Secret!123"));
+        entry->setGroup(db.rootGroup());
+        entryId = entry->uuid();
+
+        QString err;
+        QVERIFY2(db.saveAs(path, Database::Atomic, {}, &err), qPrintable(err));
+    }
+
+    VaultSession session;
+    QString error;
+    QVERIFY2(session.unlock(path, QStringLiteral("disposable"), {}, &error), qPrintable(error));
+
+    // 1. Custom icons + deduplication + switch back to standard icon
+    const QByteArray iconBytesA = QByteArray::fromBase64(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=");
+    const QByteArray iconBytesB = QByteArray::fromBase64(
+        "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAFElEQVR42mNk+M/wn4GBgYGBgQEAJQoEAfX8S30AAAAASUVORK5CYII=");
+    const auto customUuid = session.addCustomIcon(iconBytesA, QStringLiteral("portal"), &error);
+    QVERIFY2(!customUuid.isNull(), qPrintable(error));
+    QCOMPARE(session.addCustomIcon(iconBytesA, QStringLiteral("duplicate"), &error), customUuid);
+    QVERIFY(!session.addCustomIcon(iconBytesB, QStringLiteral("second"), &error).isNull());
+    QCOMPARE(session.customIcons().size(), 2);
+    QCOMPARE(session.customIcons().first().id, customUuid);
+    QCOMPARE(session.customIcons().first().name, QStringLiteral("portal"));
+    QCOMPARE(session.customIconData(customUuid), iconBytesA);
+
+    VaultSession::EntryEdit editIcon;
+    editIcon.iconUuid = customUuid;
+    QVERIFY2(session.updateEntry(entryId, editIcon, &error), qPrintable(error));
+    QCOMPARE(session.details(entryId).iconUuid, customUuid);
+    QVERIFY2(session.save(&error), qPrintable(error));
+    session.lock();
+
+    QVERIFY2(session.unlock(path, QStringLiteral("disposable"), {}, &error), qPrintable(error));
+    QCOMPARE(session.details(entryId).iconUuid, customUuid);
+
+    VaultSession::EntryEdit revertIcon;
+    revertIcon.iconNumber = 19;
+    QVERIFY2(session.updateEntry(entryId, revertIcon, &error), qPrintable(error));
+    auto det = session.details(entryId);
+    QVERIFY(det.iconUuid.isNull());
+    QCOMPARE(det.iconNumber, 19);
+
+    // 2. Expiry metadata & Expired filter
+    QVERIFY(!det.expires);
+    QVERIFY(!det.expired);
+    QVERIFY(!det.expiryTime.isValid());
+
+    VaultSession::EntryEdit setExpiry;
+    setExpiry.expires = true;
+    setExpiry.expiryTime = t0.addDays(1);
+    QVERIFY2(session.updateEntry(entryId, setExpiry, &error), qPrintable(error));
+    det = session.details(entryId);
+    QVERIFY(det.expires);
+    QVERIFY(!det.expired);
+    QCOMPARE(det.expiryTime.toUTC(), t0.addDays(1));
+    QCOMPARE(session.summary().expiredEntries, 0);
+
+    clock->advanceDay(2);
+    det = session.details(entryId);
+    QVERIFY(det.expires);
+    QVERIFY(det.expired);
+    QCOMPARE(session.summary().expiredEntries, 1);
+    VaultSession::EntryFilter expiredFilter;
+    expiredFilter.smart = VaultSession::SmartFilter::Expired;
+    const auto expiredItems = session.entries(expiredFilter);
+    QCOMPARE(expiredItems.size(), 1);
+    QCOMPARE(expiredItems.first().id, entryId);
+
+    VaultSession::EntryEdit clearExpiry;
+    clearExpiry.expires = false;
+    QVERIFY2(session.updateEntry(entryId, clearExpiry, &error), qPrintable(error));
+    det = session.details(entryId);
+    QVERIFY(!det.expires);
+    QVERIFY(!det.expired);
+    QVERIFY(!det.expiryTime.isValid());
+    QCOMPARE(session.summary().expiredEntries, 0);
+
+    // 3. TOTP URI export and otpauth:// parsing
+    QVERIFY(session.totpUri(entryId).isEmpty());
+
+    QString parseErr;
+    const auto stdParsed = VaultSession::parseTotpInput(
+        QStringLiteral("otpauth://totp/Example:alice?secret=JBSWY3DPEHPK3PXP&period=30&digits=6"), &parseErr);
+    QVERIFY2(stdParsed.valid, qPrintable(parseErr));
+    QCOMPARE(stdParsed.digits, 6u);
+    QCOMPARE(stdParsed.step, 30u);
+    QCOMPARE(stdParsed.algorithm, 0);
+    QVERIFY(!stdParsed.steam);
+
+    const auto customUri = QStringLiteral(
+        "otpauth://totp/Portal:alice?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ&digits=8&period=60&algorithm=SHA256");
+    const auto customParsed = VaultSession::parseTotpInput(customUri, &parseErr);
+    QVERIFY2(customParsed.valid, qPrintable(parseErr));
+    QCOMPARE(customParsed.digits, 8u);
+    QCOMPARE(customParsed.step, 60u);
+    QCOMPARE(customParsed.algorithm, 1);
+
+    const auto steamParsed = VaultSession::parseTotpInput(
+        QStringLiteral("otpauth://totp/Steam:alice?secret=JBSWY3DPEHPK3PXP&encoder=steam"), &parseErr);
+    QVERIFY2(steamParsed.valid, qPrintable(parseErr));
+    QVERIFY(steamParsed.steam);
+
+    QVERIFY(VaultSession::parseTotpInput(QStringLiteral("JBSWY3DPEHPK3PXP"), &parseErr).valid);
+    QVERIFY(
+        !VaultSession::parseTotpInput(QStringLiteral("otpauth://hotp/Test?secret=JBSWY3DPEHPK3PXP"), &parseErr).valid);
+    QVERIFY(!parseErr.isEmpty());
+    QVERIFY(!VaultSession::parseTotpInput(QStringLiteral("otpauth://totp/Test"), &parseErr).valid);
+    QVERIFY(!VaultSession::parseTotpInput(QStringLiteral("not-base32!"), &parseErr).valid);
+
+    VaultSession::EntryEdit setTotp;
+    setTotp.totp.action = VaultSession::TotpEdit::Action::Set;
+    setTotp.totp.secretOrUri = customUri;
+    QVERIFY2(session.updateEntry(entryId, setTotp, &error), qPrintable(error));
+    const auto exportedUri = session.totpUri(entryId);
+    QVERIFY(exportedUri.startsWith(QStringLiteral("otpauth://totp/")));
+    QVERIFY(exportedUri.contains(QStringLiteral("secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ")));
+    QVERIFY(exportedUri.contains(QStringLiteral("digits=8")));
+    QVERIFY(exportedUri.contains(QStringLiteral("period=60")));
+    QVERIFY(exportedUri.contains(QStringLiteral("algorithm=SHA256")));
 }
 
 #include "TestVaultSession.moc"

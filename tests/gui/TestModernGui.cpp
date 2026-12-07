@@ -28,6 +28,7 @@
 #include "gui/GuiFrontend.h"
 #include "gui/Icons.h"
 #include "gui/MergeDialog.h"
+#include "gui/SquareSvgWidget.h"
 #include "gui/dbsettings/DatabaseSettingsDialog.h"
 #include "gui/remote/DatabaseSettingsWidgetRemote.h"
 #include "gui/remote/RemoteHandler.h"
@@ -36,6 +37,7 @@
 #include "gui/reports/ReportsDialog.h"
 #include "gui2/ClassicBridge.h"
 #include "gui2/EntryEditorWidget.h"
+#include "gui2/IconPickerDialog.h"
 #include "gui2/ModernTheme.h"
 #include "gui2/ModernWindow.h"
 #include "gui2/PasswordGeneratorPanel.h"
@@ -47,6 +49,7 @@
 #include <QCheckBox>
 #include <QClipboard>
 #include <QComboBox>
+#include <QDateTimeEdit>
 #include <QDialog>
 #include <QDialogButtonBox>
 #include <QFile>
@@ -186,6 +189,24 @@ namespace
         timer->start();
     }
 
+    template <typename Handler> void handleModalDialogByName(const QString& objectName, Handler&& handler)
+    {
+        auto* timer = new QTimer();
+        timer->setInterval(20);
+        QObject::connect(
+            timer, &QTimer::timeout, timer, [timer, objectName, handler = std::forward<Handler>(handler)]() mutable {
+                if (auto* dlg = qobject_cast<QDialog*>(QApplication::activeModalWidget())) {
+                    if (dlg->objectName() != objectName) {
+                        return;
+                    }
+                    timer->stop();
+                    timer->deleteLater();
+                    handler(dlg);
+                }
+            });
+        timer->start();
+    }
+
     QTreeWidgetItem* findSidebarItem(QTreeWidget* tree, const QString& text)
     {
         if (!tree) {
@@ -231,6 +252,7 @@ private slots:
     void testCreditCardEmptyFieldsAndTemplates();
     void testGroupManagementAndMoveEntry();
     void testAttachmentsAndHistory();
+    void testMetadataIconsExpiryAndTotpQr();
 
 private:
     QString createDisposableVault(const QString& filename, QUuid* entryUuid = nullptr);
@@ -1237,13 +1259,21 @@ void TestModernGui::testGroupManagementAndMoveEntry()
         QCOMPARE(dlg->objectName(), QStringLiteral("groupEditDialog"));
         auto* nameEdit = dlg->findChild<QLineEdit*>(QStringLiteral("groupNameEdit"));
         auto* notesEdit = dlg->findChild<QPlainTextEdit*>(QStringLiteral("groupNotesEdit"));
-        auto* iconSpin = dlg->findChild<QSpinBox*>(QStringLiteral("groupIconSpin"));
+        auto* iconBtn = dlg->findChild<QPushButton*>(QStringLiteral("groupIconPickerButton"));
         auto* saveBtn = dlg->findChild<QPushButton*>(QStringLiteral("groupSaveButton"));
-        QVERIFY(nameEdit && notesEdit && iconSpin && saveBtn);
+        QVERIFY(nameEdit && notesEdit && iconBtn && saveBtn);
         nameEdit->setText(QStringLiteral("Finance"));
         notesEdit->setPlainText(QStringLiteral("Bank and cards"));
-        iconSpin->setValue(66);
-        saveBtn->click();
+        handleModalDialogByName(QStringLiteral("iconPickerDialog"), [saveBtn](QDialog* pickerDlg) {
+            auto* stdList = pickerDlg->findChild<QListWidget*>(QStringLiteral("iconStandardList"));
+            auto* acceptBtn = pickerDlg->findChild<QPushButton*>(QStringLiteral("iconPickerAccept"));
+            QVERIFY(stdList && acceptBtn);
+            QVERIFY(stdList->count() > 66);
+            stdList->setCurrentRow(66);
+            acceptBtn->click();
+            QTimer::singleShot(0, saveBtn, [saveBtn] { saveBtn->click(); });
+        });
+        iconBtn->click();
     });
     newGroupBtn->click();
     QApplication::processEvents();
@@ -1527,6 +1557,218 @@ void TestModernGui::testAttachmentsAndHistory()
     QVERIFY(saved->attachments()->hasKey(QStringLiteral("blob.bin")));
     QVERIFY(!saved->attachments()->hasKey(QStringLiteral("cert.pem")));
     QVERIFY(saved->historyItems().isEmpty());
+}
+
+void TestModernGui::testMetadataIconsExpiryAndTotpQr()
+{
+    ClockResetGuard clockGuard;
+    auto* clock = new MockClock(QDateTime(QDate(2026, 6, 1), QTime(12, 0, 0), Qt::UTC));
+    MockClock::setup(clock);
+
+    const auto path = createDisposableVault(QStringLiteral("metadata-gui.kdbx"));
+    QVERIFY(!path.isEmpty());
+    m_window->openDatabase(path, QStringLiteral("disposable"));
+    QCOMPARE(m_window->findChild<QLabel*>(QStringLiteral("viewEntryTitle"))->text(), QStringLiteral("Starter Entry"));
+
+    const auto customIconPath = m_dir.filePath(QStringLiteral("custom-portal.png"));
+    {
+        QImage img(48, 48, QImage::Format_ARGB32);
+        img.fill(QColor(QStringLiteral("#2563eb")));
+        QVERIFY(img.save(customIconPath, "PNG"));
+    }
+
+    // 1. Entry icon picker: import & assign custom icon, then revert to standard icon
+    m_window->findChild<QPushButton*>(QStringLiteral("viewEditButton"))->click();
+    auto* editor = m_window->findChild<EntryEditorWidget*>();
+    QVERIFY(editor);
+    auto* iconBtn = editor->findChild<QPushButton*>(QStringLiteral("editorIconButton"));
+    auto* editorSaveBtn = editor->findChild<QPushButton*>(QStringLiteral("editorSave"));
+    QVERIFY(iconBtn && editorSaveBtn);
+
+    QUuid pickedCustomUuid;
+    handleModalDialogByName(QStringLiteral("iconPickerDialog"), [&](QDialog* dlg) {
+        auto* picker = qobject_cast<IconPickerDialog*>(dlg);
+        auto* acceptBtn = dlg->findChild<QPushButton*>(QStringLiteral("iconPickerAccept"));
+        QVERIFY(picker && acceptBtn);
+        QString importErr;
+        QVERIFY2(picker->importCustomIconFromFile(customIconPath, &importErr), qPrintable(importErr));
+        QVERIFY(picker->isCustomIcon());
+        pickedCustomUuid = picker->selectedIconUuid();
+        QVERIFY(!pickedCustomUuid.isNull());
+        acceptBtn->click();
+    });
+    iconBtn->click();
+    QTRY_COMPARE(editor->selectedIconUuid(), pickedCustomUuid);
+    editorSaveBtn->click();
+    QTRY_VERIFY(!m_window->findChild<EntryEditorWidget*>());
+
+    if (auto* saveDbBtn = m_window->findChild<QPushButton*>(QStringLiteral("saveButton"));
+        saveDbBtn && saveDbBtn->isEnabled()) {
+        saveDbBtn->click();
+        QTRY_VERIFY(!saveDbBtn->isEnabled());
+    }
+    {
+        Database reopened;
+        QString err;
+        QVERIFY2(reopened.open(path, m_key, &err), qPrintable(err));
+        const auto* entry = reopened.rootGroup()->findEntryByPath(QStringLiteral("/Starter Entry"));
+        QVERIFY(entry);
+        QCOMPARE(entry->iconUuid(), pickedCustomUuid);
+    }
+
+    m_window->findChild<QPushButton*>(QStringLiteral("viewEditButton"))->click();
+    editor = m_window->findChild<EntryEditorWidget*>();
+    QVERIFY(editor);
+    iconBtn = editor->findChild<QPushButton*>(QStringLiteral("editorIconButton"));
+    editorSaveBtn = editor->findChild<QPushButton*>(QStringLiteral("editorSave"));
+    QVERIFY(iconBtn && editorSaveBtn);
+
+    handleModalDialogByName(QStringLiteral("iconPickerDialog"), [](QDialog* dlg) {
+        auto* tabStd = dlg->findChild<QPushButton*>(QStringLiteral("iconTabStandard"));
+        auto* stdList = dlg->findChild<QListWidget*>(QStringLiteral("iconStandardList"));
+        auto* acceptBtn = dlg->findChild<QPushButton*>(QStringLiteral("iconPickerAccept"));
+        QVERIFY(tabStd && stdList && acceptBtn);
+        tabStd->click();
+        QVERIFY(stdList->count() > 19);
+        stdList->setCurrentRow(19);
+        acceptBtn->click();
+    });
+    iconBtn->click();
+    QTRY_VERIFY(editor->selectedIconUuid().isNull());
+    QCOMPARE(editor->selectedIconNumber(), 19);
+    editorSaveBtn->click();
+    QTRY_VERIFY(!m_window->findChild<EntryEditorWidget*>());
+    if (auto* saveDbBtn = m_window->findChild<QPushButton*>(QStringLiteral("saveButton"));
+        saveDbBtn && saveDbBtn->isEnabled()) {
+        saveDbBtn->click();
+        QTRY_VERIFY(!saveDbBtn->isEnabled());
+    }
+    {
+        Database reopened;
+        QString err;
+        QVERIFY2(reopened.open(path, m_key, &err), qPrintable(err));
+        const auto* entry = reopened.rootGroup()->findEntryByPath(QStringLiteral("/Starter Entry"));
+        QVERIFY(entry);
+        QVERIFY(entry->iconUuid().isNull());
+        QCOMPARE(entry->iconNumber(), 19);
+    }
+
+    // 2. Expiration toggle, preset, past expiry -> Expired badge/filter, and clear expiry
+    m_window->findChild<QPushButton*>(QStringLiteral("viewEditButton"))->click();
+    editor = m_window->findChild<EntryEditorWidget*>();
+    QVERIFY(editor);
+    auto* expiresCheck = editor->findChild<QCheckBox*>(QStringLiteral("editorExpiresCheck"));
+    auto* expiryDateEdit = editor->findChild<QDateTimeEdit*>(QStringLiteral("editorExpiryDateTime"));
+    auto* preset30Btn = editor->findChild<QPushButton*>(QStringLiteral("editorExpiryPreset30d"));
+    editorSaveBtn = editor->findChild<QPushButton*>(QStringLiteral("editorSave"));
+    QVERIFY(expiresCheck && expiryDateEdit && preset30Btn && editorSaveBtn);
+    QVERIFY(!expiresCheck->isChecked());
+    QVERIFY(!expiryDateEdit->isEnabled());
+
+    preset30Btn->click();
+    QVERIFY(expiresCheck->isChecked());
+    QVERIFY(expiryDateEdit->isEnabled());
+    editorSaveBtn->click();
+    QTRY_VERIFY(!m_window->findChild<EntryEditorWidget*>());
+    QVERIFY(m_window->findChild<QLabel*>(QStringLiteral("viewExpiryPill")) != nullptr);
+    QVERIFY(m_window->findChild<QLabel*>(QStringLiteral("expiredPill")) == nullptr);
+
+    m_window->findChild<QPushButton*>(QStringLiteral("viewEditButton"))->click();
+    editor = m_window->findChild<EntryEditorWidget*>();
+    QVERIFY(editor);
+    expiryDateEdit = editor->findChild<QDateTimeEdit*>(QStringLiteral("editorExpiryDateTime"));
+    editorSaveBtn = editor->findChild<QPushButton*>(QStringLiteral("editorSave"));
+    QVERIFY(expiryDateEdit && editorSaveBtn);
+    expiryDateEdit->setDateTime(Clock::currentDateTime().addDays(-2));
+    editorSaveBtn->click();
+    QTRY_VERIFY(!m_window->findChild<EntryEditorWidget*>());
+    QVERIFY(m_window->findChild<QLabel*>(QStringLiteral("expiredPill")) != nullptr);
+    QVERIFY(m_window->findChild<QLabel*>(QStringLiteral("viewExpiryPill")) == nullptr);
+
+    auto* groups = m_window->findChild<QTreeWidget*>(QStringLiteral("groupTree"));
+    auto* entries = m_window->findChild<QListWidget*>(QStringLiteral("entryList"));
+    QVERIFY(groups && entries);
+    auto* expiredSidebar = findSidebarItem(groups, QStringLiteral("Expired"));
+    QVERIFY(expiredSidebar);
+    groups->setCurrentItem(expiredSidebar);
+    QTRY_COMPARE(entries->count(), 1);
+    auto* allItems = findSidebarItem(groups, QStringLiteral("All Items"));
+    QVERIFY(allItems);
+    groups->setCurrentItem(allItems);
+    QTRY_COMPARE(entries->count(), 1);
+
+    m_window->findChild<QPushButton*>(QStringLiteral("viewEditButton"))->click();
+    editor = m_window->findChild<EntryEditorWidget*>();
+    QVERIFY(editor);
+    expiresCheck = editor->findChild<QCheckBox*>(QStringLiteral("editorExpiresCheck"));
+    editorSaveBtn = editor->findChild<QPushButton*>(QStringLiteral("editorSave"));
+    QVERIFY(expiresCheck && editorSaveBtn && expiresCheck->isChecked());
+    expiresCheck->click();
+    editorSaveBtn->click();
+    QTRY_VERIFY(!m_window->findChild<EntryEditorWidget*>());
+    QVERIFY(m_window->findChild<QLabel*>(QStringLiteral("expiredPill")) == nullptr);
+    QVERIFY(m_window->findChild<QLabel*>(QStringLiteral("viewExpiryPill")) == nullptr);
+    QVERIFY(findSidebarItem(groups, QStringLiteral("Expired")) == nullptr);
+
+    // 3. TOTP otpauth:// Paste URI + native QR dialog + lock cleanup
+    const auto otpUri = QStringLiteral(
+        "otpauth://totp/Starter%20Entry:alice?secret=JBSWY3DPEHPK3PXP&digits=8&period=60&algorithm=SHA256");
+    QApplication::clipboard()->setText(otpUri);
+
+    m_window->findChild<QPushButton*>(QStringLiteral("viewEditButton"))->click();
+    editor = m_window->findChild<EntryEditorWidget*>();
+    QVERIFY(editor);
+    if (auto* addTotp = editor->findChild<QCheckBox*>(QStringLiteral("editorAddTotp"))) {
+        addTotp->click();
+    } else if (auto* replaceTotp = editor->findChild<QCheckBox*>(QStringLiteral("editorReplaceTotp"))) {
+        replaceTotp->click();
+    } else {
+        QFAIL("Neither editorAddTotp nor editorReplaceTotp was found");
+    }
+    auto* pasteUriBtn = editor->findChild<QPushButton*>(QStringLiteral("editorTotpPasteUri"));
+    auto* totpSecretEdit = editor->findChild<QLineEdit*>(QStringLiteral("editorTotpSecret"));
+    editorSaveBtn = editor->findChild<QPushButton*>(QStringLiteral("editorSave"));
+    QVERIFY(pasteUriBtn && totpSecretEdit && editorSaveBtn);
+    pasteUriBtn->click();
+    QCOMPARE(totpSecretEdit->text(), otpUri);
+    bool foundParsedHint = false;
+    for (auto* lbl : editor->findChildren<QLabel*>()) {
+        if (lbl->isVisible() && lbl->text().contains(QStringLiteral("SHA-256"))
+            && lbl->text().contains(QStringLiteral("60s"))) {
+            foundParsedHint = true;
+            break;
+        }
+    }
+    QVERIFY(foundParsedHint);
+    editorSaveBtn->click();
+    QTRY_VERIFY(!m_window->findChild<EntryEditorWidget*>());
+
+    auto* qrBtn = m_window->findChild<QPushButton*>(QStringLiteral("viewTotpQrButton"));
+    QVERIFY(qrBtn);
+    qrBtn->click();
+    QTRY_VERIFY(m_window->findChild<QDialog*>(QStringLiteral("totpQrDialog")) != nullptr);
+    QPointer<QDialog> qrDlg = m_window->findChild<QDialog*>(QStringLiteral("totpQrDialog"));
+    QVERIFY(qrDlg && qrDlg->isVisible() && !qrDlg->isModal());
+
+    auto* svgWidget = qrDlg->findChild<SquareSvgWidget*>(QStringLiteral("totpQrSvg"));
+    auto* uriLabel = qrDlg->findChild<QLabel*>(QStringLiteral("totpQrUriLabel"));
+    auto* revealBtn = qrDlg->findChild<QPushButton*>(QStringLiteral("totpQrRevealButton"));
+    auto* copyUriBtn = qrDlg->findChild<QPushButton*>(QStringLiteral("totpQrCopyUriButton"));
+    QVERIFY(svgWidget && uriLabel && revealBtn && copyUriBtn);
+    QVERIFY(!uriLabel->text().contains(QStringLiteral("JBSWY3DPEHPK3PXP")));
+
+    revealBtn->click();
+    QVERIFY(uriLabel->text().contains(QStringLiteral("otpauth://totp/")));
+    QVERIFY(uriLabel->text().contains(QStringLiteral("JBSWY3DPEHPK3PXP")));
+
+    QApplication::clipboard()->clear();
+    copyUriBtn->click();
+    QVERIFY(QApplication::clipboard()->text().contains(QStringLiteral("otpauth://totp/")));
+    QVERIFY(QApplication::clipboard()->text().contains(QStringLiteral("JBSWY3DPEHPK3PXP")));
+
+    m_window->findChild<QPushButton*>(QStringLiteral("lockButton"))->click();
+    QTRY_VERIFY(qrDlg.isNull());
+    QVERIFY(QApplication::clipboard()->text().isEmpty());
 }
 
 #include "TestModernGui.moc"

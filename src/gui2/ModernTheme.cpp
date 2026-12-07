@@ -129,7 +129,7 @@ namespace ModernTheme
                                          : QStringLiteral(":/modern/icons/chevron-up-light.svg");
 
         const auto baseCss = QStringLiteral(R"(
-            QWidget#modernBody, QDialog#modernDialog {
+            QWidget#modernBody, QDialog#modernDialog, QDialog[modernDialog="true"] {
                 background: %1;
                 color: %2;
             }
@@ -185,22 +185,29 @@ namespace ModernTheme
                 padding: 6px 4px;
                 outline: 0;
             }
-            QListWidget#customFieldsList {
+            QListWidget#customFieldsList, QListWidget#recentDatabasesList,
+            QListWidget#iconStandardList, QListWidget#iconCustomList {
                 background: %6;
                 color: %2;
                 border: 1px solid %7;
-                border-radius: 6px;
+                border-radius: 8px;
                 padding: 4px;
                 outline: 0;
             }
-            QListWidget#customFieldsList::item {
+            QListWidget#customFieldsList::item, QListWidget#recentDatabasesList::item {
                 border-radius: 5px;
                 padding: 4px 8px;
             }
-            QListWidget#customFieldsList::item:hover {
+            QListWidget#iconStandardList::item, QListWidget#iconCustomList::item {
+                border-radius: 8px;
+                padding: 4px;
+            }
+            QListWidget#customFieldsList::item:hover, QListWidget#recentDatabasesList::item:hover,
+            QListWidget#iconStandardList::item:hover, QListWidget#iconCustomList::item:hover {
                 background: %14;
             }
-            QListWidget#customFieldsList::item:selected {
+            QListWidget#customFieldsList::item:selected, QListWidget#recentDatabasesList::item:selected,
+            QListWidget#iconStandardList::item:selected, QListWidget#iconCustomList::item:selected {
                 background: %12;
                 color: %15;
             }
@@ -256,6 +263,11 @@ namespace ModernTheme
                 border: 1px solid %7;
                 border-radius: 10px;
             }
+            QFrame#qrFrame {
+                background: #ffffff;
+                border: 1px solid %7;
+                border-radius: 10px;
+            }
             QFrame#fieldDivider {
                 background: %9;
                 border: none;
@@ -267,12 +279,22 @@ namespace ModernTheme
                 border: 1px solid %7;
                 border-radius: 8px;
             }
+            QPushButton#editorIconButton {
+                background: %10;
+                border: 1px solid %7;
+                border-radius: 8px;
+                padding: 4px;
+            }
+            QPushButton#editorIconButton:hover {
+                background: %14;
+                border: 1px solid %12;
+            }
             QWidget[role="generatorDrawer"] {
                 background: %6;
                 border: 1px solid %7;
                 border-radius: 8px;
             }
-            QLineEdit, QPlainTextEdit, QComboBox, QSpinBox {
+            QLineEdit, QPlainTextEdit, QComboBox, QSpinBox, QDateTimeEdit {
                 background: %6;
                 color: %2;
                 border: 1px solid %7;
@@ -283,7 +305,7 @@ namespace ModernTheme
                 background-color: %6;
                 padding: 6px 8px;
             }
-            QLineEdit:disabled, QPlainTextEdit:disabled, QComboBox:disabled, QSpinBox:disabled {
+            QLineEdit:disabled, QPlainTextEdit:disabled, QComboBox:disabled, QSpinBox:disabled, QDateTimeEdit:disabled {
                 color: %4;
                 border: 1px solid %9;
             }
@@ -296,10 +318,10 @@ namespace ModernTheme
                 selection-background-color: %12;
                 selection-color: %15;
             }
-            QLineEdit:focus, QPlainTextEdit:focus, QComboBox:focus, QSpinBox:focus {
+            QLineEdit:focus, QPlainTextEdit:focus, QComboBox:focus, QSpinBox:focus, QDateTimeEdit:focus {
                 border: 1px solid %12;
             }
-            QLabel#badgePill, QLabel#tagPill {
+            QLabel#badgePill, QLabel#tagPill, QLabel#viewExpiryPill {
                 background: %10;
                 color: %3;
                 border: 1px solid %7;
@@ -497,6 +519,44 @@ namespace ModernTheme
                 width: 10px;
                 height: 10px;
             }
+            QDateTimeEdit {
+                padding: 5px 26px 5px 8px;
+            }
+            QDateTimeEdit::drop-down {
+                subcontrol-origin: padding;
+                subcontrol-position: top right;
+                width: 22px;
+                border: none;
+                border-top-right-radius: 6px;
+                border-bottom-right-radius: 6px;
+                background: transparent;
+            }
+            QDateTimeEdit::down-arrow {
+                image: url(%1);
+                width: 10px;
+                height: 10px;
+            }
+            QCalendarWidget QWidget {
+                alternate-background-color: %6;
+                background: %11;
+                color: %3;
+            }
+            QCalendarWidget QAbstractItemView:enabled {
+                background: %6;
+                color: %3;
+                selection-background-color: %7;
+                selection-color: %10;
+            }
+            QCalendarWidget QToolButton {
+                color: %3;
+                background: transparent;
+                border: 1px solid transparent;
+                border-radius: 5px;
+                padding: 4px 6px;
+            }
+            QCalendarWidget QToolButton:hover {
+                background: %8;
+            }
             QSpinBox {
                 padding: 4px 22px 4px 8px;
             }
@@ -606,7 +666,8 @@ namespace ModernTheme
                                           c.accent.name(),
                                           c.hoverBg.name(),
                                           c.infoText.name(),
-                                          c.accentText.name());
+                                          c.accentText.name(),
+                                          c.cardBg.name());
 
         return baseCss + controlsCss;
     }

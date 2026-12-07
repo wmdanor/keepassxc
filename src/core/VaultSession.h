@@ -182,6 +182,13 @@ public:
         int algorithm = 0;
     };
 
+    struct CustomIconItem
+    {
+        QUuid id;
+        QString name;
+        QByteArray data;
+    };
+
     struct AttachmentInfo
     {
         QString key;
@@ -219,6 +226,7 @@ public:
         int iconNumber = 0;
         QUuid iconUuid;
         QString groupName;
+        bool expires = false;
         bool expired = false;
         QDateTime expiryTime;
     };
@@ -288,6 +296,8 @@ public:
         std::optional<int> iconNumber;
         std::optional<QUuid> iconUuid;
         std::optional<QUuid> groupId;
+        std::optional<bool> expires;
+        std::optional<QDateTime> expiryTime;
         QMap<QString, QByteArray> attachmentsToAdd;
         QStringList attachmentsToRemove;
     };
@@ -352,8 +362,12 @@ public:
     QList<EntryItem> entries(const EntryFilter& filter) const;
     EntryDetails details(const QUuid& entry) const;
     QByteArray customIconData(const QUuid& iconUuid) const;
+    QList<CustomIconItem> customIcons() const;
+    QUuid addCustomIcon(const QByteArray& imageBytes, const QString& name = {}, QString* error = nullptr);
     QString fieldValue(const QUuid& entry, const QString& key) const;
     TotpCode totpCode(const QUuid& entry) const;
+    QString totpUri(const QUuid& entryId) const;
+    static TotpInfo parseTotpInput(const QString& secretOrUri, QString* error = nullptr);
     QUrl launchUrl(const QUuid& entry, QString* error = nullptr) const;
 
     QByteArray attachmentData(const QUuid& entryId, const QString& key) const;

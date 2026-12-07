@@ -113,12 +113,14 @@ private:
     void startNewEntry();
     void startNewEntryWithTemplate(const QString& templateId);
     void startEditEntry(const QUuid& id, bool focusCustomFields = false);
+    void openEditorIconPicker();
     bool commitEdit();
     void cancelEdit(bool force = false);
     void duplicateEntry(const QUuid& id);
     void restoreEntry(const QUuid& id);
     void deleteOrRecycleEntry(const QUuid& id);
     void openEntryUrl(const QUuid& id);
+    void showTotpQrDialog(const QUuid& id);
     void moveEntryToGroup(const QUuid& entryId, const QUuid& targetGroupId);
     void populateMoveEntryMenu(QMenu* menu, const QUuid& entryId, const QUuid& currentGroupId);
     void showEntryContextMenu(const QPoint& pos);
@@ -161,6 +163,7 @@ private:
     QPointer<QDialog> m_dbSettingsDialog;
     QPointer<QDialog> m_reportsDialog;
     QPointer<QDialog> m_aboutDialog;
+    QPointer<QDialog> m_totpQrDialog;
     QTimer m_totpTimer;
 
     QWidget* m_body = nullptr;
