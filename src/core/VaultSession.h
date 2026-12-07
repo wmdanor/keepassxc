@@ -182,6 +182,22 @@ public:
         int algorithm = 0;
     };
 
+    struct AttachmentInfo
+    {
+        QString key;
+        int size = 0;
+    };
+
+    struct HistoryEntryItem
+    {
+        int index = -1;
+        QDateTime lastModificationTime;
+        QString title;
+        QString username;
+        int size = 0;
+        QStringList changedFields;
+    };
+
     struct EntryDetails
     {
         QString templateName;
@@ -198,6 +214,8 @@ public:
         QDateTime creationTime;
         QDateTime lastModificationTime;
         QList<Field> fields;
+        QList<AttachmentInfo> attachments;
+        QList<HistoryEntryItem> history;
         int iconNumber = 0;
         QUuid iconUuid;
         QString groupName;
@@ -270,6 +288,8 @@ public:
         std::optional<int> iconNumber;
         std::optional<QUuid> iconUuid;
         std::optional<QUuid> groupId;
+        QMap<QString, QByteArray> attachmentsToAdd;
+        QStringList attachmentsToRemove;
     };
 
     enum class ReferenceHandling
@@ -335,6 +355,16 @@ public:
     QString fieldValue(const QUuid& entry, const QString& key) const;
     TotpCode totpCode(const QUuid& entry) const;
     QUrl launchUrl(const QUuid& entry, QString* error = nullptr) const;
+
+    QByteArray attachmentData(const QUuid& entryId, const QString& key) const;
+    bool addAttachment(const QUuid& entryId, const QString& key, const QByteArray& data, QString* error);
+    bool removeAttachment(const QUuid& entryId, const QString& key, QString* error);
+
+    EntryDetails historyEntryDetails(const QUuid& entryId, int historyIndex) const;
+    QString historyFieldValue(const QUuid& entryId, int historyIndex, const QString& key) const;
+    bool restoreHistoryItem(const QUuid& entryId, int historyIndex, QString* error);
+    bool deleteHistoryItem(const QUuid& entryId, int historyIndex, QString* error);
+    bool clearHistory(const QUuid& entryId, QString* error);
 
     QUuid createEntry(const QUuid& group, const EntryEdit& edit, QString* error);
     bool updateEntry(const QUuid& entry, const EntryEdit& edit, QString* error);

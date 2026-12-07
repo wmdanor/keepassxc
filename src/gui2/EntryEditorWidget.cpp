@@ -26,6 +26,9 @@
 
 #include <QCheckBox>
 #include <QComboBox>
+#include <QFile>
+#include <QFileDialog>
+#include <QFileInfo>
 #include <QFontDatabase>
 #include <QFormLayout>
 #include <QFrame>
@@ -33,6 +36,7 @@
 #include <QLabel>
 #include <QLayout>
 #include <QLineEdit>
+#include <QLocale>
 #include <QPlainTextEdit>
 #include <QProgressBar>
 #include <QPushButton>
@@ -257,6 +261,7 @@ EntryEditorWidget::EntryEditorWidget(const VaultSession::EntryDetails& details,
     initUi(tr("Edit entry"),
            subtitle,
            details.fields,
+           details.attachments,
            details.passwordStrength,
            details.totp,
            details.tags,
@@ -297,6 +302,7 @@ EntryEditorWidget::EntryEditorWidget(const QUuid& targetGroupId,
            {},
            {},
            {},
+           {},
            vaultTags,
            groups,
            targetGroupId,
@@ -309,6 +315,7 @@ EntryEditorWidget::EntryEditorWidget(const QUuid& targetGroupId,
 void EntryEditorWidget::initUi(const QString& heading,
                                const QString& subtitle,
                                const QList<VaultSession::Field>& fields,
+                               const QList<VaultSession::AttachmentInfo>& attachments,
                                const VaultSession::PasswordStrength& initialStrength,
                                const VaultSession::TotpInfo& totp,
                                const QStringList& entryTags,
@@ -324,6 +331,7 @@ void EntryEditorWidget::initUi(const QString& heading,
     m_initialGroupId = initialGroupId;
     m_templates = templates;
     m_selectedTemplateId = initialTemplateId;
+    m_existingAttachments = attachments;
 
     if (!m_isNew) {
         m_hasLoginValues = totp.configured;
@@ -643,10 +651,46 @@ void EntryEditorWidget::initUi(const QString& heading,
     m_customFields->setObjectName(QStringLiteral("editorCustomFields"));
     customCardLayout->addWidget(m_customFields);
     body->addWidget(customCard);
+
+    auto* attachmentsCard = new QFrame(panel);
+    attachmentsCard->setObjectName(QStringLiteral("fieldCard"));
+    auto* attachmentsCardLayout = new QVBoxLayout(attachmentsCard);
+    attachmentsCardLayout->setContentsMargins(14, 12, 14, 14);
+    attachmentsCardLayout->setSpacing(8);
+    auto* attHeader = new QHBoxLayout;
+    attHeader->addWidget(makeLabel(tr("ATTACHMENTS"), attachmentsCard, QStringLiteral("sectionHeader")), 1);
+    m_addAttachmentButton = new QPushButton(tr("Add file…"), attachmentsCard);
+    m_addAttachmentButton->setObjectName(QStringLiteral("editorAddAttachment"));
+    m_addAttachmentButton->setProperty("role", QStringLiteral("subtleAction"));
+    attHeader->addWidget(m_addAttachmentButton);
+    attachmentsCardLayout->addLayout(attHeader);
+
+    m_attachmentsListHost = new QWidget(attachmentsCard);
+    m_attachmentsListHost->setObjectName(QStringLiteral("editorAttachmentsCard"));
+    m_attachmentsListLayout = new QVBoxLayout(m_attachmentsListHost);
+    m_attachmentsListLayout->setContentsMargins(0, 0, 0, 0);
+    m_attachmentsListLayout->setSpacing(6);
+    attachmentsCardLayout->addWidget(m_attachmentsListHost);
+    rebuildAttachmentsUi();
+    body->addWidget(attachmentsCard);
+
     body->addStretch();
 
     m_scroll->setWidget(panel);
     root->addWidget(m_scroll, 1);
+
+    connect(m_addAttachmentButton, &QPushButton::clicked, this, [this] {
+        const auto path = QFileDialog::getOpenFileName(this, tr("Attach file"));
+        if (path.isEmpty()) {
+            return;
+        }
+        QFile file(path);
+        if (!file.open(QIODevice::ReadOnly)) {
+            setError(tr("Failed to read file: %1").arg(file.errorString()));
+            return;
+        }
+        addAttachmentData(QFileInfo(path).fileName(), file.readAll());
+    });
 
     connect(cancelButton, &QPushButton::clicked, this, &EntryEditorWidget::cancelRequested);
     connect(saveButton, &QPushButton::clicked, this, &EntryEditorWidget::saveRequested);
@@ -1122,6 +1166,81 @@ QUuid EntryEditorWidget::selectedGroupId() const
     return m_groupCombo ? m_groupCombo->currentData().toUuid() : m_initialGroupId;
 }
 
+void EntryEditorWidget::addAttachmentData(const QString& name, const QByteArray& data)
+{
+    const auto trimmed = name.trimmed();
+    if (trimmed.isEmpty()) {
+        return;
+    }
+    m_stagedAttachmentsRemove.removeAll(trimmed);
+    m_stagedAttachmentsAdd.insert(trimmed, data);
+    markDirty();
+    rebuildAttachmentsUi();
+}
+
+void EntryEditorWidget::rebuildAttachmentsUi()
+{
+    if (!m_attachmentsListLayout || !m_attachmentsListHost) {
+        return;
+    }
+    while (auto* item = m_attachmentsListLayout->takeAt(0)) {
+        if (auto* w = item->widget()) {
+            w->deleteLater();
+        }
+        delete item;
+    }
+
+    const auto locale = QLocale::system();
+    QSet<QString> existingKeys;
+    for (const auto& att : m_existingAttachments) {
+        existingKeys.insert(att.key);
+    }
+
+    auto addRow = [&](const QString& key, int sizeBytes, bool isExisting, bool isStaged) {
+        auto* rowHost = new QWidget(m_attachmentsListHost);
+        auto* row = new QHBoxLayout(rowHost);
+        row->setContentsMargins(0, 2, 0, 2);
+        row->setSpacing(8);
+
+        const QString metaText = isStaged ? tr("%1 (%2 · staged)").arg(key, locale.formattedDataSize(sizeBytes))
+                                          : tr("%1 (%2)").arg(key, locale.formattedDataSize(sizeBytes));
+        auto* titleLbl = makeLabel(metaText, rowHost, QStringLiteral("fieldValue"));
+        row->addWidget(titleLbl, 1);
+
+        auto* removeBtn = new QPushButton(tr("Remove"), rowHost);
+        removeBtn->setObjectName(QStringLiteral("editorRemoveAttachment_%1").arg(key));
+        removeBtn->setProperty("role", QStringLiteral("subtleAction"));
+        row->addWidget(removeBtn);
+
+        connect(removeBtn, &QPushButton::clicked, this, [this, key, isExisting]() {
+            m_stagedAttachmentsAdd.remove(key);
+            if (isExisting && !m_stagedAttachmentsRemove.contains(key)) {
+                m_stagedAttachmentsRemove.append(key);
+            }
+            markDirty();
+            rebuildAttachmentsUi();
+        });
+        m_attachmentsListLayout->addWidget(rowHost);
+    };
+
+    bool anyShown = false;
+    for (const auto& att : m_existingAttachments) {
+        if (m_stagedAttachmentsRemove.contains(att.key) || m_stagedAttachmentsAdd.contains(att.key)) {
+            continue;
+        }
+        anyShown = true;
+        addRow(att.key, att.size, true, false);
+    }
+    for (auto it = m_stagedAttachmentsAdd.cbegin(); it != m_stagedAttachmentsAdd.cend(); ++it) {
+        anyShown = true;
+        addRow(it.key(), it.value().size(), existingKeys.contains(it.key()), true);
+    }
+    if (!anyShown) {
+        m_attachmentsListLayout->addWidget(
+            makeLabel(tr("No attachments."), m_attachmentsListHost, QStringLiteral("infoText")));
+    }
+}
+
 VaultSession::EntryEdit EntryEditorWidget::buildEdit() const
 {
     VaultSession::EntryEdit edit;
@@ -1234,6 +1353,8 @@ VaultSession::EntryEdit EntryEditorWidget::buildEdit() const
         }
     }
 
+    edit.attachmentsToAdd = m_stagedAttachmentsAdd;
+    edit.attachmentsToRemove = m_stagedAttachmentsRemove;
     edit.rememberCustomFieldOrder = m_customFields->orderChanged();
     return edit;
 }

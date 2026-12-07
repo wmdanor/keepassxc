@@ -55,6 +55,7 @@
 #include <QFrame>
 #include <QGuiApplication>
 #include <QHBoxLayout>
+#include <QImage>
 #include <QLabel>
 #include <QLineEdit>
 #include <QListWidget>
@@ -76,6 +77,7 @@
 #include <QSplitter>
 #include <QStackedWidget>
 #include <QStatusBar>
+#include <QStringDecoder>
 #include <QStyle>
 #include <QStyleOption>
 #include <QTimer>
@@ -91,6 +93,31 @@ namespace
 {
     const auto MaskedPlaceholder = QStringLiteral("••••");
     constexpr const char* EntryUuidMimeType = "application/x-keepassxc-entry-uuid";
+
+    bool decodeAttachmentPreview(const QByteArray& data, QImage* outImage, QString* outText)
+    {
+        if (data.isEmpty() || data.size() > 8 * 1024 * 1024) {
+            return false;
+        }
+        QImage image;
+        if (image.loadFromData(data) && !image.isNull()) {
+            if (outImage) {
+                *outImage = image;
+            }
+            return true;
+        }
+        if (data.size() <= 256 * 1024 && !data.contains('\0')) {
+            QStringDecoder decoder(QStringDecoder::Utf8);
+            const auto decoded = decoder.decode(data);
+            if (!decoder.hasError()) {
+                if (outText) {
+                    *outText = decoded;
+                }
+                return true;
+            }
+        }
+        return false;
+    }
 
     class WrappingLabel final : public QLabel
     {
@@ -2197,6 +2224,10 @@ void ModernWindow::updateDetail()
         if (editable && !details.recycled) {
             populateMoveEntryMenu(moveMenu, id, details.groupId);
         }
+        auto* attachAction = moreMenu->addAction(icons()->icon(QStringLiteral("document-open")), tr("Attach file…"));
+        attachAction->setObjectName(QStringLiteral("actionAttachFile"));
+        attachAction->setEnabled(editable && !details.recycled);
+        connect(attachAction, &QAction::triggered, this, [this, id] { attachFileToEntry(id); });
         if (details.recycled) {
             auto* restoreAction = moreMenu->addAction(icons()->icon(QStringLiteral("entry-restore")), tr("Restore"));
             connect(restoreAction, &QAction::triggered, this, [this, id] { restoreEntry(id); });
@@ -2693,6 +2724,156 @@ void ModernWindow::updateDetail()
                 customLayout->addLayout(emptyCustom);
             }
             layout->addWidget(customCard);
+        }
+
+        // Attachments card
+        if (!details.attachments.isEmpty()) {
+            auto* attFrame = new QFrame(panel);
+            attFrame->setObjectName(QStringLiteral("fieldCard"));
+            auto* attFrameLayout = new QVBoxLayout(attFrame);
+            attFrameLayout->setContentsMargins(0, 0, 0, 0);
+            attFrameLayout->setSpacing(0);
+
+            auto* attCard = new QWidget(attFrame);
+            attCard->setObjectName(QStringLiteral("viewAttachmentsCard"));
+            auto* attLayout = new QVBoxLayout(attCard);
+            attLayout->setContentsMargins(0, 0, 0, 0);
+            attLayout->setSpacing(0);
+
+            auto* attHeader = new QHBoxLayout;
+            attHeader->setContentsMargins(14, 10, 14, 10);
+            attHeader->addWidget(label(tr("ATTACHMENTS"), attCard, QStringLiteral("sectionHeader")), 1);
+            auto* attachBtn = new QPushButton(tr("Attach file…"), attCard);
+            attachBtn->setObjectName(QStringLiteral("viewAttachFileButton"));
+            attachBtn->setProperty("role", QStringLiteral("subtleAction"));
+            attachBtn->setEnabled(editable && !details.recycled);
+            attHeader->addWidget(attachBtn);
+            attLayout->addLayout(attHeader);
+            connect(attachBtn, &QPushButton::clicked, this, [this, id] { attachFileToEntry(id); });
+
+            const auto locale = QLocale::system();
+            for (const auto& att : details.attachments) {
+                attLayout->addWidget(makeDivider(attCard));
+                auto* row = new QHBoxLayout;
+                row->setContentsMargins(14, 10, 14, 10);
+                row->setSpacing(8);
+
+                auto* infoCol = new QVBoxLayout;
+                infoCol->setSpacing(2);
+                infoCol->addWidget(wrapLabel(att.key, attCard, QStringLiteral("fieldValue")));
+                infoCol->addWidget(label(locale.formattedDataSize(att.size), attCard, QStringLiteral("infoText")));
+                row->addLayout(infoCol, 1);
+
+                bool canPreview = false;
+                if (att.size > 0 && att.size <= 8 * 1024 * 1024) {
+                    const auto data = m_session.attachmentData(id, att.key);
+                    canPreview = decodeAttachmentPreview(data, nullptr, nullptr);
+                }
+
+                auto* previewBtn = new QPushButton(tr("Preview"), attCard);
+                previewBtn->setObjectName(QStringLiteral("viewAttachmentPreview_%1").arg(att.key));
+                previewBtn->setProperty("role", QStringLiteral("subtleAction"));
+                previewBtn->setEnabled(canPreview);
+                row->addWidget(previewBtn, 0, Qt::AlignVCenter);
+                connect(
+                    previewBtn, &QPushButton::clicked, this, [this, id, key = att.key] { previewAttachment(id, key); });
+
+                auto* saveAttBtn = new QPushButton(tr("Save…"), attCard);
+                saveAttBtn->setObjectName(QStringLiteral("viewAttachmentSave_%1").arg(att.key));
+                saveAttBtn->setProperty("role", QStringLiteral("subtleAction"));
+                saveAttBtn->setIcon(icons()->icon(QStringLiteral("document-save")));
+                row->addWidget(saveAttBtn, 0, Qt::AlignVCenter);
+                connect(saveAttBtn, &QPushButton::clicked, this, [this, id, key = att.key] {
+                    saveAttachmentToFile(id, key);
+                });
+
+                attLayout->addLayout(row);
+            }
+
+            attFrameLayout->addWidget(attCard);
+            layout->addWidget(attFrame);
+        }
+
+        // History card
+        if (!details.history.isEmpty()) {
+            auto* histFrame = new QFrame(panel);
+            histFrame->setObjectName(QStringLiteral("fieldCard"));
+            auto* histFrameLayout = new QVBoxLayout(histFrame);
+            histFrameLayout->setContentsMargins(0, 0, 0, 0);
+            histFrameLayout->setSpacing(0);
+
+            auto* histCard = new QWidget(histFrame);
+            histCard->setObjectName(QStringLiteral("viewHistoryCard"));
+            auto* histLayout = new QVBoxLayout(histCard);
+            histLayout->setContentsMargins(0, 0, 0, 0);
+            histLayout->setSpacing(0);
+
+            auto* histHeader = new QHBoxLayout;
+            histHeader->setContentsMargins(14, 10, 14, 10);
+            histHeader->addWidget(label(tr("HISTORY"), histCard, QStringLiteral("sectionHeader")), 1);
+            auto* clearBtn = new QPushButton(tr("Clear"), histCard);
+            clearBtn->setObjectName(QStringLiteral("viewHistoryClearAll"));
+            clearBtn->setProperty("role", QStringLiteral("subtleAction"));
+            clearBtn->setEnabled(editable && !details.recycled);
+            histHeader->addWidget(clearBtn);
+            histLayout->addLayout(histHeader);
+            connect(clearBtn, &QPushButton::clicked, this, [this, id] { clearEntryHistory(id); });
+
+            const auto locale = QLocale::system();
+            for (const auto& rev : details.history) {
+                histLayout->addWidget(makeDivider(histCard));
+                auto* row = new QHBoxLayout;
+                row->setContentsMargins(14, 10, 14, 10);
+                row->setSpacing(6);
+
+                auto* infoCol = new QVBoxLayout;
+                infoCol->setSpacing(2);
+                const auto stamp = rev.lastModificationTime.isValid()
+                                       ? locale.toString(rev.lastModificationTime, QLocale::ShortFormat)
+                                       : tr("Unknown time");
+                const auto headline = rev.title.isEmpty() ? stamp : QStringLiteral("%1 · %2").arg(stamp, rev.title);
+                infoCol->addWidget(wrapLabel(headline, histCard, QStringLiteral("fieldValue")));
+
+                QStringList metaParts;
+                if (!rev.changedFields.isEmpty()) {
+                    metaParts.append(rev.changedFields.join(QStringLiteral(", ")));
+                }
+                metaParts.append(locale.formattedDataSize(rev.size));
+                infoCol->addWidget(
+                    wrapLabel(metaParts.join(QStringLiteral(" · ")), histCard, QStringLiteral("infoText")));
+                row->addLayout(infoCol, 1);
+
+                auto* viewBtn = new QPushButton(tr("View"), histCard);
+                viewBtn->setObjectName(QStringLiteral("viewHistoryView_%1").arg(rev.index));
+                viewBtn->setProperty("role", QStringLiteral("subtleAction"));
+                row->addWidget(viewBtn, 0, Qt::AlignVCenter);
+                connect(viewBtn, &QPushButton::clicked, this, [this, id, idx = rev.index] {
+                    viewHistorySnapshot(id, idx);
+                });
+
+                auto* restoreBtn = new QPushButton(tr("Restore"), histCard);
+                restoreBtn->setObjectName(QStringLiteral("viewHistoryRestore_%1").arg(rev.index));
+                restoreBtn->setProperty("role", QStringLiteral("subtleAction"));
+                restoreBtn->setEnabled(editable && !details.recycled);
+                row->addWidget(restoreBtn, 0, Qt::AlignVCenter);
+                connect(restoreBtn, &QPushButton::clicked, this, [this, id, idx = rev.index] {
+                    restoreHistoryRevision(id, idx);
+                });
+
+                auto* deleteBtn = new QPushButton(tr("Delete"), histCard);
+                deleteBtn->setObjectName(QStringLiteral("viewHistoryDelete_%1").arg(rev.index));
+                deleteBtn->setProperty("role", QStringLiteral("subtleAction"));
+                deleteBtn->setEnabled(editable && !details.recycled);
+                row->addWidget(deleteBtn, 0, Qt::AlignVCenter);
+                connect(deleteBtn, &QPushButton::clicked, this, [this, id, idx = rev.index] {
+                    deleteHistoryRevision(id, idx);
+                });
+
+                histLayout->addLayout(row);
+            }
+
+            histFrameLayout->addWidget(histCard);
+            layout->addWidget(histFrame);
         }
 
         // Footer metadata
@@ -3732,6 +3913,352 @@ void ModernWindow::showGroupContextMenu(const QPoint& pos)
         }
     }
     menu->popup(m_groups->viewport()->mapToGlobal(pos));
+}
+
+void ModernWindow::attachFileToEntry(const QUuid& id)
+{
+    if (!m_session.isUnlocked() || !m_session.canEdit() || m_session.isBusy() || id.isNull()
+        || !confirmDiscardDraft()) {
+        return;
+    }
+    const auto path = QFileDialog::getOpenFileName(this, tr("Attach file"));
+    if (path.isEmpty()) {
+        return;
+    }
+    QFile file(path);
+    if (!file.open(QIODevice::ReadOnly)) {
+        statusBar()->showMessage(tr("Failed to read file: %1").arg(file.errorString()), 5000);
+        return;
+    }
+    QString error;
+    if (!m_session.addAttachment(id, QFileInfo(path).fileName(), file.readAll(), &error)) {
+        statusBar()->showMessage(error, 5000);
+        return;
+    }
+    updateEntries(id);
+    updateSaveAction();
+    if (config()->get(Config::AutoSaveAfterEveryChange).toBool()) {
+        save();
+    }
+}
+
+void ModernWindow::saveAttachmentToFile(const QUuid& id, const QString& key)
+{
+    if (!m_session.isUnlocked() || m_session.isBusy() || id.isNull() || key.isEmpty()) {
+        return;
+    }
+    const auto data = m_session.attachmentData(id, key);
+    const auto destPath = QFileDialog::getSaveFileName(this, tr("Save attachment"), key);
+    if (destPath.isEmpty()) {
+        return;
+    }
+    QFile out(destPath);
+    if (!out.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+        statusBar()->showMessage(tr("Could not write file: %1").arg(out.errorString()), 5000);
+        return;
+    }
+    out.write(data);
+    out.close();
+    statusBar()->showMessage(tr("Saved \"%1\".").arg(QFileInfo(destPath).fileName()), 3000);
+}
+
+void ModernWindow::previewAttachment(const QUuid& id, const QString& key)
+{
+    if (!m_session.isUnlocked() || m_session.isBusy() || id.isNull() || key.isEmpty()) {
+        return;
+    }
+    const auto data = m_session.attachmentData(id, key);
+    QImage image;
+    QString text;
+    if (!decodeAttachmentPreview(data, &image, &text)) {
+        statusBar()->showMessage(tr("Preview is unavailable for binary attachments."), 4000);
+        return;
+    }
+
+    QDialog dlg(this);
+    dlg.setObjectName(QStringLiteral("attachmentPreviewDialog"));
+    dlg.setWindowTitle(tr("Attachment — %1").arg(key));
+    dlg.resize(560, 440);
+    dlg.setStyleSheet(ModernTheme::buildStylesheet(ModernTheme::colors(palette())));
+
+    auto* layout = new QVBoxLayout(&dlg);
+    layout->setContentsMargins(16, 14, 16, 14);
+    layout->setSpacing(10);
+    layout->addWidget(wrapLabel(key, &dlg, QStringLiteral("paneTitle")));
+
+    if (!image.isNull()) {
+        auto* scroll = new QScrollArea(&dlg);
+        scroll->setWidgetResizable(true);
+        scroll->setFrameShape(QFrame::NoFrame);
+        auto* imgLabel = new QLabel(scroll);
+        imgLabel->setAlignment(Qt::AlignCenter);
+        auto pix = QPixmap::fromImage(image);
+        if (pix.width() > 500 || pix.height() > 320) {
+            pix = pix.scaled(500, 320, Qt::KeepAspectRatio, Qt::SmoothTransformation);
+        }
+        imgLabel->setPixmap(pix);
+        scroll->setWidget(imgLabel);
+        layout->addWidget(scroll, 1);
+    } else {
+        auto* editor = new QPlainTextEdit(&dlg);
+        editor->setObjectName(QStringLiteral("attachmentPreviewText"));
+        editor->setReadOnly(true);
+        editor->setFont(QFontDatabase::systemFont(QFontDatabase::FixedFont));
+        editor->setPlainText(text);
+        layout->addWidget(editor, 1);
+    }
+
+    auto* buttons = new QHBoxLayout;
+    buttons->addStretch();
+    auto* saveBtn = new QPushButton(tr("Save…"), &dlg);
+    saveBtn->setObjectName(QStringLiteral("attachmentPreviewSaveButton"));
+    saveBtn->setProperty("role", QStringLiteral("subtleAction"));
+    saveBtn->setIcon(icons()->icon(QStringLiteral("document-save")));
+    auto* closeBtn = new QPushButton(tr("Close"), &dlg);
+    closeBtn->setObjectName(QStringLiteral("attachmentPreviewCloseButton"));
+    closeBtn->setProperty("role", QStringLiteral("primaryAction"));
+    buttons->addWidget(saveBtn);
+    buttons->addWidget(closeBtn);
+    layout->addLayout(buttons);
+
+    connect(saveBtn, &QPushButton::clicked, &dlg, [this, id, key] { saveAttachmentToFile(id, key); });
+    connect(closeBtn, &QPushButton::clicked, &dlg, &QDialog::accept);
+    dlg.exec();
+}
+
+void ModernWindow::viewHistorySnapshot(const QUuid& id, int historyIndex)
+{
+    if (!m_session.isUnlocked() || m_session.isBusy() || id.isNull()) {
+        return;
+    }
+    const auto snapshot = m_session.historyEntryDetails(id, historyIndex);
+    if (snapshot.fields.isEmpty()) {
+        return;
+    }
+    const auto current = m_session.details(id);
+    const bool canRestoreHere = m_session.canEdit() && !current.recycled;
+
+    QDialog dlg(this);
+    dlg.setObjectName(QStringLiteral("historySnapshotDialog"));
+    dlg.setWindowTitle(tr("History Revision"));
+    dlg.resize(560, 500);
+    dlg.setStyleSheet(ModernTheme::buildStylesheet(ModernTheme::colors(palette())));
+
+    auto* layout = new QVBoxLayout(&dlg);
+    layout->setContentsMargins(16, 14, 16, 14);
+    layout->setSpacing(10);
+
+    layout->addWidget(wrapLabel(entryDisplayTitle(snapshot), &dlg, QStringLiteral("entryTitle")));
+    const auto stamp = snapshot.lastModificationTime.isValid()
+                           ? QLocale::system().toString(snapshot.lastModificationTime, QLocale::ShortFormat)
+                           : tr("Unknown time");
+    layout->addWidget(wrapLabel(tr("Revision from %1").arg(stamp), &dlg, QStringLiteral("infoText")));
+
+    auto* scroll = new QScrollArea(&dlg);
+    scroll->setWidgetResizable(true);
+    scroll->setFrameShape(QFrame::NoFrame);
+    scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    auto* content = new QWidget(scroll);
+    auto* contentLayout = new QVBoxLayout(content);
+    contentLayout->setContentsMargins(0, 0, 4, 0);
+    contentLayout->setSpacing(10);
+
+    auto* card = new QFrame(content);
+    card->setObjectName(QStringLiteral("fieldCard"));
+    auto* cardLayout = new QVBoxLayout(card);
+    cardLayout->setContentsMargins(0, 0, 0, 0);
+    cardLayout->setSpacing(0);
+    bool anyRows = false;
+    for (const auto& field : snapshot.fields) {
+        if (field.key == EntryAttributes::TitleKey || !field.hasValue) {
+            continue;
+        }
+        if (anyRows) {
+            cardLayout->addWidget(makeDivider(card));
+        }
+        anyRows = true;
+
+        auto* rowBox = new QVBoxLayout;
+        rowBox->setContentsMargins(14, 10, 14, 10);
+        rowBox->setSpacing(4);
+        rowBox->addWidget(label(field.label, card, QStringLiteral("fieldLabel")));
+
+        auto* valRow = new QHBoxLayout;
+        valRow->setSpacing(6);
+        auto* valLabel =
+            wrapLabel(field.protectedValue ? MaskedPlaceholder : field.value, card, QStringLiteral("fieldValue"));
+        valLabel->setObjectName(QStringLiteral("historyField_%1").arg(field.key));
+        valLabel->setTextInteractionFlags(field.protectedValue ? Qt::NoTextInteraction : Qt::TextSelectableByMouse);
+        valRow->addWidget(valLabel, 1);
+
+        if (field.protectedValue) {
+            auto* revealBtn = new QPushButton(tr("Reveal"), card);
+            revealBtn->setObjectName(QStringLiteral("historyReveal_%1").arg(field.key));
+            revealBtn->setProperty("role", QStringLiteral("subtleAction"));
+            revealBtn->setCheckable(true);
+            valRow->addWidget(revealBtn, 0, Qt::AlignTop);
+            const auto normalFont = valLabel->font();
+            connect(revealBtn,
+                    &QPushButton::toggled,
+                    &dlg,
+                    [this, id, historyIndex, key = field.key, valLabel, revealBtn, normalFont](bool show) {
+                        if (show) {
+                            valLabel->setTextInteractionFlags(Qt::TextSelectableByMouse);
+                            valLabel->setFont(QFontDatabase::systemFont(QFontDatabase::FixedFont));
+                            valLabel->setText(m_session.historyFieldValue(id, historyIndex, key));
+                            revealBtn->setText(tr("Hide"));
+                        } else {
+                            valLabel->setTextInteractionFlags(Qt::NoTextInteraction);
+                            valLabel->setFont(normalFont);
+                            valLabel->setText(MaskedPlaceholder);
+                            revealBtn->setText(tr("Reveal"));
+                        }
+                        valLabel->updateGeometry();
+                    });
+        }
+
+        auto* copyBtn = new QPushButton(tr("Copy"), card);
+        copyBtn->setProperty("role", QStringLiteral("subtleAction"));
+        valRow->addWidget(copyBtn, 0, Qt::AlignTop);
+        connect(copyBtn, &QPushButton::clicked, &dlg, [this, id, historyIndex, key = field.key] {
+            clipboard()->setText(m_session.historyFieldValue(id, historyIndex, key));
+        });
+
+        rowBox->addLayout(valRow);
+        cardLayout->addLayout(rowBox);
+    }
+    if (anyRows) {
+        contentLayout->addWidget(card);
+    } else {
+        card->deleteLater();
+    }
+
+    if (!snapshot.attachments.isEmpty()) {
+        auto* attCard = new QFrame(content);
+        attCard->setObjectName(QStringLiteral("fieldCard"));
+        auto* attLayout = new QVBoxLayout(attCard);
+        attLayout->setContentsMargins(14, 10, 14, 10);
+        attLayout->setSpacing(6);
+        attLayout->addWidget(label(tr("ATTACHMENTS"), attCard, QStringLiteral("sectionHeader")));
+        const auto locale = QLocale::system();
+        for (const auto& att : snapshot.attachments) {
+            attLayout->addWidget(wrapLabel(
+                tr("%1 (%2)").arg(att.key, locale.formattedDataSize(att.size)), attCard, QStringLiteral("infoText")));
+        }
+        contentLayout->addWidget(attCard);
+    }
+    contentLayout->addStretch();
+
+    scroll->setWidget(content);
+    layout->addWidget(scroll, 1);
+
+    auto* buttons = new QHBoxLayout;
+    buttons->addStretch();
+    auto* closeBtn = new QPushButton(tr("Close"), &dlg);
+    closeBtn->setObjectName(QStringLiteral("historySnapshotClose"));
+    closeBtn->setProperty("role", QStringLiteral("subtleAction"));
+    auto* restoreBtn = new QPushButton(tr("Restore this revision"), &dlg);
+    restoreBtn->setObjectName(QStringLiteral("historySnapshotRestoreButton"));
+    restoreBtn->setProperty("role", QStringLiteral("primaryAction"));
+    restoreBtn->setEnabled(canRestoreHere);
+    buttons->addWidget(closeBtn);
+    buttons->addWidget(restoreBtn);
+    layout->addLayout(buttons);
+
+    connect(closeBtn, &QPushButton::clicked, &dlg, &QDialog::reject);
+    connect(restoreBtn, &QPushButton::clicked, &dlg, &QDialog::accept);
+    if (dlg.exec() == QDialog::Accepted && canRestoreHere) {
+        restoreHistoryRevision(id, historyIndex);
+    }
+}
+
+void ModernWindow::restoreHistoryRevision(const QUuid& id, int historyIndex)
+{
+    if (!m_session.isUnlocked() || !m_session.canEdit() || m_session.isBusy() || m_confirming || id.isNull()
+        || !confirmDiscardDraft()) {
+        return;
+    }
+    {
+        QScopedValueRollback<bool> confirming(m_confirming, true);
+        const auto choice = QMessageBox::question(
+            this,
+            tr("Restore History Revision"),
+            tr("Restore this entry to the selected revision? The current version will be saved in history."),
+            QMessageBox::Yes | QMessageBox::Cancel,
+            QMessageBox::Yes);
+        if (choice != QMessageBox::Yes) {
+            return;
+        }
+    }
+    QString error;
+    if (!m_session.restoreHistoryItem(id, historyIndex, &error)) {
+        statusBar()->showMessage(error, 5000);
+        return;
+    }
+    refreshGroups();
+    updateEntries(id);
+    updateSaveAction();
+    if (config()->get(Config::AutoSaveAfterEveryChange).toBool()) {
+        save();
+    }
+}
+
+void ModernWindow::deleteHistoryRevision(const QUuid& id, int historyIndex)
+{
+    if (!m_session.isUnlocked() || !m_session.canEdit() || m_session.isBusy() || m_confirming || id.isNull()
+        || !confirmDiscardDraft()) {
+        return;
+    }
+    {
+        QScopedValueRollback<bool> confirming(m_confirming, true);
+        const auto choice = QMessageBox::question(this,
+                                                  tr("Delete History Revision"),
+                                                  tr("Delete the selected revision from entry history?"),
+                                                  QMessageBox::Yes | QMessageBox::Cancel,
+                                                  QMessageBox::Cancel);
+        if (choice != QMessageBox::Yes) {
+            return;
+        }
+    }
+    QString error;
+    if (!m_session.deleteHistoryItem(id, historyIndex, &error)) {
+        statusBar()->showMessage(error, 5000);
+        return;
+    }
+    updateDetail();
+    updateSaveAction();
+    if (config()->get(Config::AutoSaveAfterEveryChange).toBool()) {
+        save();
+    }
+}
+
+void ModernWindow::clearEntryHistory(const QUuid& id)
+{
+    if (!m_session.isUnlocked() || !m_session.canEdit() || m_session.isBusy() || m_confirming || id.isNull()
+        || !confirmDiscardDraft()) {
+        return;
+    }
+    {
+        QScopedValueRollback<bool> confirming(m_confirming, true);
+        const auto choice = QMessageBox::warning(this,
+                                                 tr("Clear Entry History"),
+                                                 tr("Permanently remove all history revisions for this entry?"),
+                                                 QMessageBox::Yes | QMessageBox::Cancel,
+                                                 QMessageBox::Cancel);
+        if (choice != QMessageBox::Yes) {
+            return;
+        }
+    }
+    QString error;
+    if (!m_session.clearHistory(id, &error)) {
+        statusBar()->showMessage(error, 5000);
+        return;
+    }
+    updateDetail();
+    updateSaveAction();
+    if (config()->get(Config::AutoSaveAfterEveryChange).toBool()) {
+        save();
+    }
 }
 
 void ModernWindow::bringToFront()

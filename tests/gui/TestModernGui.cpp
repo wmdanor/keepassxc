@@ -230,6 +230,7 @@ private slots:
     void testSyncButtonRemoteSyncAndMerge();
     void testCreditCardEmptyFieldsAndTemplates();
     void testGroupManagementAndMoveEntry();
+    void testAttachmentsAndHistory();
 
 private:
     QString createDisposableVault(const QString& filename, QUuid* entryUuid = nullptr);
@@ -1382,6 +1383,150 @@ void TestModernGui::testGroupManagementAndMoveEntry()
     QVERIFY(reopened.rootGroup()->findGroupByPath(QStringLiteral("/Work")) != nullptr);
     QVERIFY(reopened.rootGroup()->findGroupByPath(QStringLiteral("/Wealth")) == nullptr);
     QVERIFY(reopened.rootGroup()->findEntryByPath(QStringLiteral("/Work/Payroll Portal")) == nullptr);
+}
+
+void TestModernGui::testAttachmentsAndHistory()
+{
+    const auto path = m_dir.filePath(QStringLiteral("attachments-history-gui.kdbx"));
+    {
+        Database db;
+        QVERIFY(db.setKey(m_key));
+
+        auto* entry = new Entry;
+        entry->setUuid(QUuid::createUuid());
+        entry->setTitle(QStringLiteral("Vault Secret"));
+        entry->setUsername(QStringLiteral("admin"));
+        entry->setPassword(QStringLiteral("FirstPass1"));
+        entry->attachments()->set(QStringLiteral("readme.txt"), QByteArrayLiteral("Line 1\nLine 2"));
+        entry->attachments()->set(QStringLiteral("blob.bin"), QByteArray("\x00\xff\x01\x02", 4));
+        entry->setGroup(db.rootGroup());
+
+        entry->beginUpdate();
+        entry->setPassword(QStringLiteral("SecondPass2"));
+        entry->endUpdate();
+
+        QString err;
+        QVERIFY2(db.saveAs(path, Database::Atomic, {}, &err), qPrintable(err));
+    }
+
+    m_window->openDatabase(path, QStringLiteral("disposable"));
+    auto* pages = m_window->findChild<QStackedWidget*>();
+    QVERIFY(pages);
+    QTRY_COMPARE(pages->currentIndex(), 1);
+
+    // 1. Check ATTACHMENTS card and text preview dialog
+    auto* attCard = m_window->findChild<QWidget*>(QStringLiteral("viewAttachmentsCard"));
+    QVERIFY(attCard);
+    auto* previewReadme = m_window->findChild<QPushButton*>(QStringLiteral("viewAttachmentPreview_readme.txt"));
+    auto* previewBlob = m_window->findChild<QPushButton*>(QStringLiteral("viewAttachmentPreview_blob.bin"));
+    QVERIFY(previewReadme && previewBlob);
+    QVERIFY(previewReadme->isEnabled());
+    QVERIFY(!previewBlob->isEnabled());
+
+    bool previewShown = false;
+    handleNextModalDialog([&previewShown](QDialog* dlg) {
+        QCOMPARE(dlg->objectName(), QStringLiteral("attachmentPreviewDialog"));
+        auto* text = dlg->findChild<QPlainTextEdit*>(QStringLiteral("attachmentPreviewText"));
+        auto* closeBtn = dlg->findChild<QPushButton*>(QStringLiteral("attachmentPreviewCloseButton"));
+        QVERIFY(text && closeBtn);
+        QCOMPARE(text->toPlainText(), QStringLiteral("Line 1\nLine 2"));
+        previewShown = true;
+        closeBtn->click();
+    });
+    previewReadme->click();
+    QApplication::processEvents();
+    QVERIFY(previewShown);
+
+    // 2. Check HISTORY card & snapshot dialog reveal
+    auto* histCard = m_window->findChild<QWidget*>(QStringLiteral("viewHistoryCard"));
+    QVERIFY(histCard);
+    auto* viewHist0 = m_window->findChild<QPushButton*>(QStringLiteral("viewHistoryView_0"));
+    QVERIFY(viewHist0);
+
+    bool snapshotShown = false;
+    handleNextModalDialog([&snapshotShown](QDialog* dlg) {
+        QCOMPARE(dlg->objectName(), QStringLiteral("historySnapshotDialog"));
+        auto* pwLabel = dlg->findChild<QLabel*>(QStringLiteral("historyField_Password"));
+        auto* revealBtn = dlg->findChild<QPushButton*>(QStringLiteral("historyReveal_Password"));
+        auto* closeBtn = dlg->findChild<QPushButton*>(QStringLiteral("historySnapshotClose"));
+        QVERIFY(pwLabel && revealBtn && closeBtn);
+        QCOMPARE(pwLabel->text(), QStringLiteral("••••"));
+        revealBtn->click();
+        QCOMPARE(pwLabel->text(), QStringLiteral("FirstPass1"));
+        snapshotShown = true;
+        closeBtn->click();
+    });
+    viewHist0->click();
+    QApplication::processEvents();
+    QVERIFY(snapshotShown);
+
+    // 3. Stage attachment add + remove inside EntryEditorWidget
+    auto* editBtn = m_window->findChild<QPushButton*>(QStringLiteral("viewEditButton"));
+    QVERIFY(editBtn);
+    editBtn->click();
+    QApplication::processEvents();
+
+    auto* editor = m_window->findChild<EntryEditorWidget*>();
+    QVERIFY(editor);
+    auto* removeBlob = editor->findChild<QPushButton*>(QStringLiteral("editorRemoveAttachment_blob.bin"));
+    auto* saveEditor = editor->findChild<QPushButton*>(QStringLiteral("editorSave"));
+    QVERIFY(removeBlob && saveEditor);
+    removeBlob->click();
+    editor->addAttachmentData(QStringLiteral("cert.pem"), QByteArrayLiteral("PEM DATA"));
+    QVERIFY(editor->isDirty());
+    saveEditor->click();
+    QApplication::processEvents();
+    QVERIFY(!m_window->findChild<EntryEditorWidget*>());
+
+    QVERIFY(m_window->findChild<QPushButton*>(QStringLiteral("viewAttachmentPreview_cert.pem")));
+    QVERIFY(!m_window->findChild<QPushButton*>(QStringLiteral("viewAttachmentPreview_blob.bin")));
+
+    // 4. Restore history revision 0 and clear remaining history
+    auto* restoreHist0 = m_window->findChild<QPushButton*>(QStringLiteral("viewHistoryRestore_0"));
+    QVERIFY(restoreHist0);
+    bool restoreConfirmed = false;
+    handleNextMessageBox([&restoreConfirmed](QMessageBox* box) {
+        restoreConfirmed = true;
+        box->button(QMessageBox::Yes)->click();
+    });
+    restoreHist0->click();
+    QApplication::processEvents();
+    QVERIFY(restoreConfirmed);
+
+    auto* pwReveal = m_window->findChild<QPushButton*>(QStringLiteral("viewPasswordReveal"));
+    auto* pwVal = m_window->findChild<QLabel*>(QStringLiteral("viewPasswordValue"));
+    QVERIFY(pwReveal && pwVal);
+    pwReveal->click();
+    QCOMPARE(pwVal->text(), QStringLiteral("FirstPass1"));
+
+    auto* clearHist = m_window->findChild<QPushButton*>(QStringLiteral("viewHistoryClearAll"));
+    QVERIFY(clearHist);
+    bool clearConfirmed = false;
+    handleNextMessageBox([&clearConfirmed](QMessageBox* box) {
+        clearConfirmed = true;
+        box->button(QMessageBox::Yes)->click();
+    });
+    clearHist->click();
+    QApplication::processEvents();
+    QVERIFY(clearConfirmed);
+    QVERIFY(!m_window->findChild<QWidget*>(QStringLiteral("viewHistoryCard")));
+
+    // 5. Save to disk and verify persistence
+    auto* saveDb = m_window->findChild<QPushButton*>(QStringLiteral("saveButton"));
+    QVERIFY(saveDb && saveDb->isEnabled());
+    saveDb->click();
+    QApplication::processEvents();
+
+    Database reopened;
+    QString err;
+    QVERIFY2(reopened.open(path, m_key, &err), qPrintable(err));
+    const auto* saved = reopened.rootGroup()->findEntryByPath(QStringLiteral("/Vault Secret"));
+    QVERIFY(saved);
+    QCOMPARE(saved->password(), QStringLiteral("FirstPass1"));
+    QVERIFY(saved->attachments()->hasKey(QStringLiteral("readme.txt")));
+    QVERIFY(saved->attachments()->hasKey(QStringLiteral("blob.bin")));
+    QVERIFY(!saved->attachments()->hasKey(QStringLiteral("cert.pem")));
+    QVERIFY(saved->historyItems().isEmpty());
 }
 
 #include "TestModernGui.moc"

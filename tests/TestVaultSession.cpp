@@ -63,6 +63,7 @@ private slots:
     void testAdoptDatabaseSaveAsAndLegacyBridge();
     void testTemplatesListBuiltInMaterializationAndCreditCard();
     void testGroupManagementAndMoveEntry();
+    void testAttachmentsAndHistory();
 
 private:
     QTemporaryDir m_dir;
@@ -1136,6 +1137,106 @@ void TestVaultSession::testGroupManagementAndMoveEntry()
     QVERIFY(reopened.rootGroup()->findGroupByPath(QStringLiteral("/Temp")) == nullptr);
     QVERIFY(reopened.rootGroup()->findGroupByPath(QStringLiteral("/Staging")) == nullptr);
     QVERIFY(reopened.rootGroup()->findEntryByUuid(entryId) != nullptr);
+}
+
+void TestVaultSession::testAttachmentsAndHistory()
+{
+    ClockResetGuard clockGuard;
+    const auto t0 = QDateTime(QDate(2026, 5, 1), QTime(10, 0, 0), Qt::UTC);
+    auto* clock = new MockClock(t0);
+    MockClock::setup(clock);
+
+    const auto path = m_dir.filePath(QStringLiteral("attachments-history.kdbx"));
+    {
+        Database db;
+        QVERIFY(db.setKey(m_key));
+        QString err;
+        QVERIFY2(db.saveAs(path, Database::Atomic, {}, &err), qPrintable(err));
+    }
+
+    VaultSession session;
+    QString error;
+    QVERIFY2(session.unlock(path, QStringLiteral("disposable"), {}, &error), qPrintable(error));
+    const auto rootId = session.defaultCreateGroup();
+    QVERIFY(!rootId.isNull());
+
+    VaultSession::EntryEdit createEdit;
+    createEdit.standardFields.insert(EntryAttributes::TitleKey, QStringLiteral("Cert Entry"));
+    createEdit.standardFields.insert(EntryAttributes::UserNameKey, QStringLiteral("ops"));
+    createEdit.standardFields.insert(EntryAttributes::PasswordKey, QStringLiteral("Pass-v1"));
+    createEdit.standardFields.insert(EntryAttributes::NotesKey, QStringLiteral("Notes v1"));
+    const auto entryId = session.createEntry(rootId, createEdit, &error);
+    QVERIFY2(!entryId.isNull(), qPrintable(error));
+
+    const auto creationTime = session.details(entryId).creationTime;
+
+    // 1. Add attachment directly via addAttachment -> creates history revision 0
+    clock->advanceSecond(60);
+    const QByteArray textBytes = QByteArrayLiteral("hello world\n");
+    QVERIFY(session.addAttachment(entryId, QStringLiteral("note.txt"), textBytes, &error));
+    QCOMPARE(session.attachmentData(entryId, QStringLiteral("note.txt")), textBytes);
+
+    auto det = session.details(entryId);
+    QCOMPARE(det.attachments.size(), 1);
+    QCOMPARE(det.attachments.first().key, QStringLiteral("note.txt"));
+    QCOMPARE(det.attachments.first().size, static_cast<int>(textBytes.size()));
+
+    // 2. Edit entry via updateEntry with staged attachment add and new password -> history grows
+    clock->advanceSecond(60);
+    VaultSession::EntryEdit editV2;
+    editV2.standardFields.insert(EntryAttributes::PasswordKey, QStringLiteral("Pass-v2"));
+    editV2.standardFields.insert(EntryAttributes::NotesKey, QStringLiteral("Notes v2"));
+    const QByteArray binBytes = QByteArray("\x01\x02\x00\x03", 4);
+    editV2.attachmentsToAdd.insert(QStringLiteral("bin.dat"), binBytes);
+    QVERIFY2(session.updateEntry(entryId, editV2, &error), qPrintable(error));
+
+    det = session.details(entryId);
+    QCOMPARE(det.attachments.size(), 2);
+    QCOMPARE(det.history.size(), 2);
+    // Newest history revision has index 1 (v1 + note.txt), oldest has index 0 (initial before note.txt)
+    QCOMPARE(det.history.first().index, 1);
+    QCOMPARE(det.history.last().index, 0);
+    QCOMPARE(session.historyFieldValue(entryId, 0, EntryAttributes::PasswordKey), QStringLiteral("Pass-v1"));
+    const auto snap0 = session.historyEntryDetails(entryId, 0);
+    QCOMPARE(snap0.attachments.size(), 0);
+    const auto snap1 = session.historyEntryDetails(entryId, 1);
+    QCOMPARE(snap1.attachments.size(), 1);
+
+    // 3. Restore history index 1 (Pass-v1 + note.txt, before bin.dat & Notes v2)
+    clock->advanceSecond(60);
+    QVERIFY2(session.restoreHistoryItem(entryId, 1, &error), qPrintable(error));
+    QCOMPARE(session.fieldValue(entryId, EntryAttributes::PasswordKey), QStringLiteral("Pass-v1"));
+    QCOMPARE(session.fieldValue(entryId, EntryAttributes::NotesKey), QStringLiteral("Notes v1"));
+    det = session.details(entryId);
+    QCOMPARE(det.attachments.size(), 1);
+    QCOMPARE(det.attachments.first().key, QStringLiteral("note.txt"));
+    // Pre-restore state (Pass-v2) must be preserved in history and creationTime preserved!
+    QCOMPARE(det.history.size(), 3);
+    QCOMPARE(session.historyFieldValue(entryId, 2, EntryAttributes::PasswordKey), QStringLiteral("Pass-v2"));
+    QCOMPARE(det.creationTime, creationTime);
+    QCOMPARE(det.lastModificationTime, t0.addSecs(180).toLocalTime());
+    QVERIFY(session.hasChanges());
+
+    // 4. Direct removeAttachment and deleteHistoryItem + clearHistory
+    clock->advanceSecond(60);
+    QVERIFY2(session.removeAttachment(entryId, QStringLiteral("note.txt"), &error), qPrintable(error));
+    QVERIFY(session.details(entryId).attachments.isEmpty());
+    QCOMPARE(session.details(entryId).history.size(), 4);
+    QVERIFY2(session.deleteHistoryItem(entryId, 0, &error), qPrintable(error));
+    QCOMPARE(session.details(entryId).history.size(), 3);
+    QVERIFY2(session.clearHistory(entryId, &error), qPrintable(error));
+    QVERIFY(session.details(entryId).history.isEmpty());
+
+    QVERIFY2(session.save(&error), qPrintable(error));
+    session.lock();
+
+    Database reopened;
+    QVERIFY2(reopened.open(path, m_key, &error), qPrintable(error));
+    const auto* reopenedEntry = reopened.rootGroup()->findEntryByUuid(entryId);
+    QVERIFY(reopenedEntry);
+    QCOMPARE(reopenedEntry->password(), QStringLiteral("Pass-v1"));
+    QVERIFY(reopenedEntry->attachments()->isEmpty());
+    QVERIFY(reopenedEntry->historyItems().isEmpty());
 }
 
 #include "TestVaultSession.moc"

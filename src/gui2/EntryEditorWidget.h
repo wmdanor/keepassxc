@@ -20,8 +20,10 @@
 
 #include "core/VaultSession.h"
 
+#include <QByteArray>
 #include <QHash>
 #include <QList>
+#include <QMap>
 #include <QWidget>
 
 class CustomFieldsEditor;
@@ -36,6 +38,7 @@ class QProgressBar;
 class QPushButton;
 class QScrollArea;
 class QSpinBox;
+class QVBoxLayout;
 
 class EntryEditorWidget : public QWidget
 {
@@ -61,6 +64,7 @@ public:
     bool isNewEntry() const;
     bool isDirty() const;
     QUuid selectedGroupId() const;
+    void addAttachmentData(const QString& name, const QByteArray& data);
     VaultSession::EntryEdit buildEdit() const;
 
     void focusTitle();
@@ -99,6 +103,7 @@ private:
     void initUi(const QString& heading,
                 const QString& subtitle,
                 const QList<VaultSession::Field>& fields,
+                const QList<VaultSession::AttachmentInfo>& attachments,
                 const VaultSession::PasswordStrength& initialStrength,
                 const VaultSession::TotpInfo& totp,
                 const QStringList& entryTags,
@@ -111,6 +116,7 @@ private:
                 bool autoSave);
     void addStandardRow(QFormLayout* form, const VaultSession::Field& field);
     void rebuildTemplateFields();
+    void rebuildAttachmentsUi();
     void updateLoginFieldsVisibility();
     void updatePasswordStrengthDisplay();
     void updateTotpState();
@@ -127,6 +133,9 @@ private:
     QString m_defaultUserName;
     QString m_selectedTemplateId;
     QList<VaultSession::TemplateInfo> m_templates;
+    QList<VaultSession::AttachmentInfo> m_existingAttachments;
+    QMap<QString, QByteArray> m_stagedAttachmentsAdd;
+    QStringList m_stagedAttachmentsRemove;
     QHash<QString, VaultSession::Field> m_initialCustomFields;
     QHash<QString, VaultSession::Field> m_initialTemplateFields;
     QHash<QString, QString> m_draftTemplateValues;
@@ -170,6 +179,9 @@ private:
     QLineEdit* m_tagsEdit = nullptr;
     QList<QPushButton*> m_tagButtons;
     CustomFieldsEditor* m_customFields = nullptr;
+    QWidget* m_attachmentsListHost = nullptr;
+    QVBoxLayout* m_attachmentsListLayout = nullptr;
+    QPushButton* m_addAttachmentButton = nullptr;
 };
 
 #endif // KEEPASSXC_ENTRYEDITORWIDGET_H

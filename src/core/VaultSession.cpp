@@ -994,6 +994,175 @@ namespace
         if (edit.totp.action != VaultSession::TotpEdit::Action::Keep) {
             applyTotpAttributes(entry, prepared.totpSettings);
         }
+        for (const auto& removeKey : edit.attachmentsToRemove) {
+            entry.attachments()->remove(removeKey);
+        }
+        for (auto it = edit.attachmentsToAdd.cbegin(); it != edit.attachmentsToAdd.cend(); ++it) {
+            const auto name = it.key().trimmed();
+            if (!name.isEmpty()) {
+                entry.attachments()->set(name, it.value());
+            }
+        }
+    }
+
+    VaultSession::EntryDetails
+    buildEntryDetails(const Database& database, const Entry& entry, const Group* displayGroup, bool includeHistory)
+    {
+        VaultSession::EntryDetails result;
+        result.groupId = displayGroup ? displayGroup->uuid() : QUuid();
+        result.groupName = displayGroup ? displayGroup->name() : QString();
+        result.iconNumber = entry.iconNumber();
+        result.iconUuid = entry.iconUuid();
+        result.recycled = entry.isRecycled();
+        result.canRestore = result.recycled;
+        result.expired = entry.isExpired();
+        if (entry.timeInfo().expires()) {
+            result.expiryTime = entry.timeInfo().expiryTime().toLocalTime();
+        }
+        result.tags = entry.tagList();
+        const auto rawPassword = entry.password();
+        const auto effectivePassword = EntryPlaceholders::matchReference(rawPassword).hasMatch()
+                                           ? entry.resolveMultiplePlaceholders(rawPassword)
+                                           : rawPassword;
+        result.passwordStrength = VaultSession::evaluatePassword(effectivePassword);
+        result.creationTime = entry.timeInfo().creationTime().toLocalTime();
+        result.lastModificationTime = entry.timeInfo().lastModificationTime().toLocalTime();
+
+        const auto totpSettings = entry.totpSettings();
+        if (totpSettings) {
+            result.totp.configured = true;
+            result.totp.valid = entry.hasValidTotp();
+            result.totp.step = totpSettings->step;
+            result.totp.digits = totpSettings->digits;
+            result.totp.steam = totpSettings->encoder.shortName == Totp::STEAM_SHORTNAME;
+            result.totp.algorithm = static_cast<int>(totpSettings->algorithm);
+        }
+
+        const auto* attributes = entry.attributes();
+        result.isTemplateDefinition = isTemplateEntry(database, entry);
+        if (result.isTemplateDefinition) {
+            result.templateSchemaFields = parseTemplateSchema(entry);
+            result.hasTemplateSchema = !result.templateSchemaFields.isEmpty();
+            if (!isMasked(attributes, EntryAttributes::TitleKey)) {
+                result.templateName = entry.title();
+            }
+        }
+
+        auto keys = EntryAttributes::DefaultAttributes;
+        auto custom = attributes->customKeys();
+
+        const auto* definition = findTemplate(database, entry);
+        const EntryAttributes* templateFields = nullptr;
+        if (definition) {
+            result.templateId = definition->uuid();
+            result.templateSchemaFields = parseTemplateSchema(*definition);
+            result.hasTemplateSchema = !result.templateSchemaFields.isEmpty();
+            templateFields = definition->attributes();
+            if (!isMasked(templateFields, EntryAttributes::TitleKey)) {
+                result.templateName = definition->title();
+            }
+            std::stable_sort(
+                custom.begin(), custom.end(), [templateFields](const QString& first, const QString& second) {
+                    return fieldPosition(templateFields, first) < fieldPosition(templateFields, second);
+                });
+        }
+        keys.append(orderedCustomFields(custom, entry.customData()->value(CustomFieldOrder)));
+
+        QHash<QString, const VaultSession::TemplateField*> schemaMap;
+        for (const auto& sf : result.templateSchemaFields) {
+            if (sf.type != VaultSession::FieldType::Divider && !schemaMap.contains(sf.key)) {
+                schemaMap.insert(sf.key, &sf);
+            }
+        }
+
+        QSet<QString> emittedCustomKeys;
+        for (const auto& key : keys) {
+            if (!isFieldVisible(key)) {
+                continue;
+            }
+            const auto* schemaField = schemaMap.value(key, nullptr);
+            auto name = key == EntryAttributes::UserNameKey ? VaultSession::tr("Username") : key;
+            if (templateFields) {
+                const auto titleKey = TemplateTitle + key;
+                if (!templateFields->isProtected(titleKey) && !templateFields->value(titleKey).isEmpty()) {
+                    name = templateFields->value(titleKey);
+                }
+            }
+            if (schemaField && !schemaField->label.isEmpty()) {
+                name = schemaField->label;
+            }
+            const auto value = attributes->value(key);
+            const auto masked = isMasked(attributes, key);
+            const auto fieldType =
+                schemaField ? schemaField->type : parseFieldType(QString(), attributes->isProtected(key), key);
+            const bool fromTemplate = !result.isTemplateDefinition && (schemaField != nullptr);
+            const int templatePos = schemaField ? schemaField->position : -1;
+            const bool customAttr = !EntryAttributes::isDefaultAttribute(key);
+            if (customAttr) {
+                emittedCustomKeys.insert(key);
+            }
+            result.fields.append({key,
+                                  name,
+                                  masked ? QString() : value,
+                                  masked,
+                                  !value.isEmpty(),
+                                  customAttr,
+                                  canRenameField(attributes, definition, result.templateSchemaFields, key),
+                                  fromTemplate,
+                                  fieldType,
+                                  templatePos,
+                                  true});
+        }
+
+        if (!result.isTemplateDefinition && !result.templateSchemaFields.isEmpty()) {
+            for (const auto& sf : result.templateSchemaFields) {
+                if (!sf.custom || sf.type == VaultSession::FieldType::Divider || emittedCustomKeys.contains(sf.key)
+                    || !isFieldVisible(sf.key)) {
+                    continue;
+                }
+                emittedCustomKeys.insert(sf.key);
+                result.fields.append({sf.key,
+                                      sf.label,
+                                      QString(),
+                                      sf.protectedValue,
+                                      false,
+                                      true,
+                                      false,
+                                      true,
+                                      sf.type,
+                                      sf.position,
+                                      false});
+            }
+        }
+
+        if (const auto* attachments = entry.attachments()) {
+            for (const auto& attKey : attachments->keys()) {
+                result.attachments.append({attKey, static_cast<int>(attachments->value(attKey).size())});
+            }
+        }
+
+        if (includeHistory) {
+            const auto& historyItems = entry.historyItems();
+            for (int i = historyItems.size() - 1; i >= 0; --i) {
+                auto* hist = historyItems.at(i);
+                if (!hist) {
+                    continue;
+                }
+                auto* newer = (i + 1 < historyItems.size()) ? historyItems.at(i + 1) : const_cast<Entry*>(&entry);
+                VaultSession::HistoryEntryItem h;
+                h.index = i;
+                h.lastModificationTime = hist->timeInfo().lastModificationTime().toLocalTime();
+                h.title = hist->title();
+                h.username = hist->username();
+                h.size = hist->size();
+                if (newer) {
+                    h.changedFields = hist->calculateDifference(newer);
+                }
+                result.history.append(std::move(h));
+            }
+        }
+
+        return result;
     }
 } // namespace
 
@@ -1539,140 +1708,11 @@ QList<VaultSession::EntryItem> VaultSession::entries(const EntryFilter& filter) 
 
 VaultSession::EntryDetails VaultSession::details(const QUuid& id) const
 {
-    EntryDetails result;
     const auto* entry = m_database && !m_busy ? m_database->rootGroup()->findEntryByUuid(id) : nullptr;
     if (!entry) {
-        return result;
+        return {};
     }
-
-    result.groupId = entry->group() ? entry->group()->uuid() : QUuid();
-    result.groupName = entry->group() ? entry->group()->name() : QString();
-    result.iconNumber = entry->iconNumber();
-    result.iconUuid = entry->iconUuid();
-    result.recycled = entry->isRecycled();
-    result.canRestore = result.recycled;
-    result.expired = entry->isExpired();
-    if (entry->timeInfo().expires()) {
-        result.expiryTime = entry->timeInfo().expiryTime().toLocalTime();
-    }
-    result.tags = entry->tagList();
-    const auto rawPassword = entry->password();
-    const auto effectivePassword = EntryPlaceholders::matchReference(rawPassword).hasMatch()
-                                       ? entry->resolveMultiplePlaceholders(rawPassword)
-                                       : rawPassword;
-    result.passwordStrength = evaluatePassword(effectivePassword);
-    result.creationTime = entry->timeInfo().creationTime().toLocalTime();
-    result.lastModificationTime = entry->timeInfo().lastModificationTime().toLocalTime();
-
-    const auto totpSettings = entry->totpSettings();
-    if (totpSettings) {
-        result.totp.configured = true;
-        result.totp.valid = entry->hasValidTotp();
-        result.totp.step = totpSettings->step;
-        result.totp.digits = totpSettings->digits;
-        result.totp.steam = totpSettings->encoder.shortName == Totp::STEAM_SHORTNAME;
-        result.totp.algorithm = static_cast<int>(totpSettings->algorithm);
-    }
-
-    const auto* attributes = entry->attributes();
-    result.isTemplateDefinition = isTemplateEntry(*m_database, *entry);
-    if (result.isTemplateDefinition) {
-        result.templateSchemaFields = parseTemplateSchema(*entry);
-        result.hasTemplateSchema = !result.templateSchemaFields.isEmpty();
-        if (!isMasked(attributes, EntryAttributes::TitleKey)) {
-            result.templateName = entry->title();
-        }
-    }
-
-    auto keys = EntryAttributes::DefaultAttributes;
-    auto custom = attributes->customKeys();
-
-    // KeePass2Android stores links as hex UUIDs in entry strings, and field
-    // presentation as strings on the referenced entry.
-    const auto* definition = findTemplate(*m_database, *entry);
-    const EntryAttributes* templateFields = nullptr;
-    if (definition) {
-        result.templateId = definition->uuid();
-        result.templateSchemaFields = parseTemplateSchema(*definition);
-        result.hasTemplateSchema = !result.templateSchemaFields.isEmpty();
-        templateFields = definition->attributes();
-        if (!isMasked(templateFields, EntryAttributes::TitleKey)) {
-            result.templateName = definition->title();
-        }
-        std::stable_sort(custom.begin(), custom.end(), [templateFields](const QString& first, const QString& second) {
-            return fieldPosition(templateFields, first) < fieldPosition(templateFields, second);
-        });
-    }
-    keys.append(orderedCustomFields(custom, entry->customData()->value(CustomFieldOrder)));
-
-    QHash<QString, const TemplateField*> schemaMap;
-    for (const auto& sf : result.templateSchemaFields) {
-        if (sf.type != FieldType::Divider && !schemaMap.contains(sf.key)) {
-            schemaMap.insert(sf.key, &sf);
-        }
-    }
-
-    QSet<QString> emittedCustomKeys;
-    for (const auto& key : keys) {
-        if (!isFieldVisible(key)) {
-            continue;
-        }
-        const auto* schemaField = schemaMap.value(key, nullptr);
-        auto name = key == EntryAttributes::UserNameKey ? tr("Username") : key;
-        if (templateFields) {
-            const auto titleKey = TemplateTitle + key;
-            if (!templateFields->isProtected(titleKey) && !templateFields->value(titleKey).isEmpty()) {
-                name = templateFields->value(titleKey);
-            }
-        }
-        if (schemaField && !schemaField->label.isEmpty()) {
-            name = schemaField->label;
-        }
-        const auto value = attributes->value(key);
-        const auto masked = isMasked(attributes, key);
-        const auto fieldType =
-            schemaField ? schemaField->type : parseFieldType(QString(), attributes->isProtected(key), key);
-        const bool fromTemplate = !result.isTemplateDefinition && (schemaField != nullptr);
-        const int templatePos = schemaField ? schemaField->position : -1;
-        const bool customAttr = !EntryAttributes::isDefaultAttribute(key);
-        if (customAttr) {
-            emittedCustomKeys.insert(key);
-        }
-        result.fields.append({key,
-                              name,
-                              masked ? QString() : value,
-                              masked,
-                              !value.isEmpty(),
-                              customAttr,
-                              canRenameField(attributes, definition, result.templateSchemaFields, key),
-                              fromTemplate,
-                              fieldType,
-                              templatePos,
-                              true});
-    }
-
-    if (!result.isTemplateDefinition && !result.templateSchemaFields.isEmpty()) {
-        for (const auto& sf : result.templateSchemaFields) {
-            if (!sf.custom || sf.type == FieldType::Divider || emittedCustomKeys.contains(sf.key)
-                || !isFieldVisible(sf.key)) {
-                continue;
-            }
-            emittedCustomKeys.insert(sf.key);
-            result.fields.append({sf.key,
-                                  sf.label,
-                                  QString(),
-                                  sf.protectedValue,
-                                  false,
-                                  true,
-                                  false,
-                                  true,
-                                  sf.type,
-                                  sf.position,
-                                  false});
-        }
-    }
-
-    return result;
+    return buildEntryDetails(*m_database, *entry, entry->group(), true);
 }
 
 QByteArray VaultSession::customIconData(const QUuid& iconUuid) const
@@ -1742,6 +1782,145 @@ QUrl VaultSession::launchUrl(const QUuid& id, QString* error) const
         return {};
     }
     return url;
+}
+
+QByteArray VaultSession::attachmentData(const QUuid& entryId, const QString& key) const
+{
+    const auto* entry = m_database && !m_busy ? m_database->rootGroup()->findEntryByUuid(entryId) : nullptr;
+    if (!entry || !entry->attachments() || !entry->attachments()->hasKey(key)) {
+        return {};
+    }
+    return entry->attachments()->value(key);
+}
+
+bool VaultSession::addAttachment(const QUuid& entryId, const QString& key, const QByteArray& data, QString* error)
+{
+    auto* entry = canEdit() && !m_busy ? m_database->rootGroup()->findEntryByUuid(entryId) : nullptr;
+    if (!entry) {
+        setError(error, tr("The entry is unavailable for editing."));
+        return false;
+    }
+    const auto name = key.trimmed();
+    if (name.isEmpty()) {
+        setError(error, tr("Attachment name cannot be empty."));
+        return false;
+    }
+    entry->beginUpdate();
+    entry->attachments()->set(name, data);
+    entry->endUpdate();
+    m_database->markAsModified();
+    return true;
+}
+
+bool VaultSession::removeAttachment(const QUuid& entryId, const QString& key, QString* error)
+{
+    auto* entry = canEdit() && !m_busy ? m_database->rootGroup()->findEntryByUuid(entryId) : nullptr;
+    if (!entry) {
+        setError(error, tr("The entry is unavailable for editing."));
+        return false;
+    }
+    if (!entry->attachments()->hasKey(key)) {
+        setError(error, tr("The attachment was not found."));
+        return false;
+    }
+    entry->beginUpdate();
+    entry->attachments()->remove(key);
+    entry->endUpdate();
+    m_database->markAsModified();
+    return true;
+}
+
+VaultSession::EntryDetails VaultSession::historyEntryDetails(const QUuid& entryId, int historyIndex) const
+{
+    const auto* entry = m_database && !m_busy ? m_database->rootGroup()->findEntryByUuid(entryId) : nullptr;
+    if (!entry || historyIndex < 0 || historyIndex >= entry->historyItems().size()) {
+        return {};
+    }
+    const auto* hist = entry->historyItems().at(historyIndex);
+    if (!hist) {
+        return {};
+    }
+    return buildEntryDetails(*m_database, *hist, entry->group(), false);
+}
+
+QString VaultSession::historyFieldValue(const QUuid& entryId, int historyIndex, const QString& key) const
+{
+    const auto* entry = m_database && !m_busy ? m_database->rootGroup()->findEntryByUuid(entryId) : nullptr;
+    if (!entry || historyIndex < 0 || historyIndex >= entry->historyItems().size() || !isFieldVisible(key)) {
+        return {};
+    }
+    const auto* hist = entry->historyItems().at(historyIndex);
+    return hist ? hist->attributes()->value(key) : QString();
+}
+
+bool VaultSession::restoreHistoryItem(const QUuid& entryId, int historyIndex, QString* error)
+{
+    auto* entry = canEdit() && !m_busy ? m_database->rootGroup()->findEntryByUuid(entryId) : nullptr;
+    if (!entry) {
+        setError(error, tr("The entry is unavailable for editing."));
+        return false;
+    }
+    if (historyIndex < 0 || historyIndex >= entry->historyItems().size()) {
+        setError(error, tr("The selected history revision was not found."));
+        return false;
+    }
+
+    const auto* historyItem = entry->historyItems().at(historyIndex);
+    if (!historyItem) {
+        setError(error, tr("The selected history revision was not found."));
+        return false;
+    }
+
+    QScopedPointer<Entry> snapshot(historyItem->clone(Entry::CloneNoFlags));
+    const auto creationTime = entry->timeInfo().creationTime();
+    const auto locationChanged = entry->timeInfo().locationChanged();
+
+    entry->beginUpdate();
+    entry->copyDataFrom(snapshot.data());
+    TimeInfo timeInfo = entry->timeInfo();
+    timeInfo.setCreationTime(creationTime);
+    timeInfo.setLocationChanged(locationChanged);
+    const auto now = Clock::currentDateTimeUtc();
+    timeInfo.setLastModificationTime(now);
+    timeInfo.setLastAccessTime(now);
+    entry->setTimeInfo(timeInfo);
+    emit entry->modified();
+    entry->endUpdate();
+
+    m_database->updateTagList();
+    m_database->markAsModified();
+    return true;
+}
+
+bool VaultSession::deleteHistoryItem(const QUuid& entryId, int historyIndex, QString* error)
+{
+    auto* entry = canEdit() && !m_busy ? m_database->rootGroup()->findEntryByUuid(entryId) : nullptr;
+    if (!entry) {
+        setError(error, tr("The entry is unavailable for editing."));
+        return false;
+    }
+    if (historyIndex < 0 || historyIndex >= entry->historyItems().size()) {
+        setError(error, tr("The selected history revision was not found."));
+        return false;
+    }
+    entry->removeHistoryItems({entry->historyItems().at(historyIndex)});
+    m_database->markAsModified();
+    return true;
+}
+
+bool VaultSession::clearHistory(const QUuid& entryId, QString* error)
+{
+    auto* entry = canEdit() && !m_busy ? m_database->rootGroup()->findEntryByUuid(entryId) : nullptr;
+    if (!entry) {
+        setError(error, tr("The entry is unavailable for editing."));
+        return false;
+    }
+    if (!entry->historyItems().isEmpty()) {
+        const auto items = entry->historyItems();
+        entry->removeHistoryItems(items);
+        m_database->markAsModified();
+    }
+    return true;
 }
 
 QUuid VaultSession::createEntry(const QUuid& group, const EntryEdit& edit, QString* error)

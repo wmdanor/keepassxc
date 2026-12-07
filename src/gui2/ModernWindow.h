@@ -123,6 +123,14 @@ private:
     void populateMoveEntryMenu(QMenu* menu, const QUuid& entryId, const QUuid& currentGroupId);
     void showEntryContextMenu(const QPoint& pos);
 
+    void attachFileToEntry(const QUuid& id);
+    void saveAttachmentToFile(const QUuid& id, const QString& key);
+    void previewAttachment(const QUuid& id, const QString& key);
+    void viewHistorySnapshot(const QUuid& id, int historyIndex);
+    void restoreHistoryRevision(const QUuid& id, int historyIndex);
+    void deleteHistoryRevision(const QUuid& id, int historyIndex);
+    void clearEntryHistory(const QUuid& id);
+
     void createGroupInteractive(const QUuid& parentGroupId = {});
     void editGroupInteractive(const QUuid& groupId);
     void moveGroupInteractive(const QUuid& groupId);
