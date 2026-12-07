@@ -43,6 +43,7 @@
 
 #include <QAction>
 #include <QActionGroup>
+#include <QApplication>
 #include <QBuffer>
 #include <QCheckBox>
 #include <QCloseEvent>
@@ -75,6 +76,7 @@
 #include <QProcess>
 #include <QProgressBar>
 #include <QPushButton>
+#include <QScopeGuard>
 #include <QScopedValueRollback>
 #include <QScrollArea>
 #include <QShortcut>
@@ -606,7 +608,7 @@ ModernWindow::ModernWindow(bool allowScreenCapture)
         [this] {
             if (m_status && m_pages && m_pages->currentIndex() == 0) {
                 m_showingTouchPrompt = true;
-                m_status->setText(tr("Touch your hardware key to continue…"));
+                setUnlockStatus(tr("Touch your hardware key to continue…"), false);
             }
         },
         Qt::QueuedConnection);
@@ -617,7 +619,7 @@ ModernWindow::ModernWindow(bool allowScreenCapture)
         [this] {
             if (m_showingTouchPrompt && m_status) {
                 m_showingTouchPrompt = false;
-                m_status->clear();
+                setUnlockStatus(m_unlocking ? tr("Unlocking database…") : QString(), false);
             }
         },
         Qt::QueuedConnection);
@@ -963,12 +965,23 @@ QPixmap ModernWindow::resolveIcon(int iconNumber, const QUuid& iconUuid, bool ex
 
 QWidget* ModernWindow::createUnlockPage()
 {
-    auto* page = new QWidget(m_pages);
+    auto* scroll = new QScrollArea(m_pages);
+    scroll->setObjectName(QStringLiteral("unlockScroll"));
+    scroll->setFrameShape(QFrame::NoFrame);
+    scroll->setWidgetResizable(true);
+    scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+
+    auto* page = new QWidget(scroll);
+    page->setObjectName(QStringLiteral("unlockViewport"));
     auto* layout = new QVBoxLayout(page);
+    layout->setContentsMargins(16, 12, 16, 12);
+    layout->addStretch(1);
+
     auto* card = new QFrame(page);
     card->setObjectName(QStringLiteral("fieldCard"));
     card->setMaximumWidth(460);
-    card->setMinimumWidth(380);
+    card->setMinimumWidth(400);
+    card->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Minimum);
     auto* cardLayout = new QVBoxLayout(card);
     cardLayout->setContentsMargins(24, 24, 24, 24);
     cardLayout->setSpacing(12);
@@ -980,18 +993,28 @@ QWidget* ModernWindow::createUnlockPage()
     auto* form = new QFormLayout;
     form->setRowWrapPolicy(QFormLayout::WrapAllRows);
     form->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
-    m_status = label({}, card, QStringLiteral("infoText"));
+    m_status = wrapLabel({}, card, QStringLiteral("infoText"));
+    m_status->setObjectName(QStringLiteral("unlockStatusLabel"));
+    m_status->setVisible(false);
     m_password = new QLineEdit(card);
     m_password->setEchoMode(QLineEdit::Password);
+    m_password->setMinimumHeight(32);
+    m_password->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
     m_keyFile = new QLineEdit(card);
-    auto* keyButton = new QPushButton(tr("Browse…"), card);
-    keyButton->setProperty("role", QStringLiteral("subtleAction"));
+    m_keyFile->setMinimumHeight(32);
+    m_keyFile->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+    m_keyFileBrowseButton = new QPushButton(tr("Browse…"), card);
+    m_keyFileBrowseButton->setProperty("role", QStringLiteral("subtleAction"));
+    m_keyFileBrowseButton->setMinimumHeight(32);
+    m_keyFileBrowseButton->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
     auto* keyRow = new QHBoxLayout;
     keyRow->addWidget(m_keyFile, 1);
-    keyRow->addWidget(keyButton);
+    keyRow->addWidget(m_keyFileBrowseButton);
 
     m_useHardwareKey = new QCheckBox(tr("Use hardware key (YubiKey)"), card);
     m_useHardwareKey->setObjectName(QStringLiteral("unlockUseHardwareKey"));
+    m_useHardwareKey->setMinimumHeight(24);
+    m_useHardwareKey->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
     m_useHardwareKey->setEnabled(false);
 
     auto* hwRow = new QHBoxLayout;
@@ -999,10 +1022,14 @@ QWidget* ModernWindow::createUnlockPage()
     m_hardwareKeyCombo = new QComboBox(card);
     m_hardwareKeyCombo->setObjectName(QStringLiteral("unlockHardwareKeyCombo"));
     m_hardwareKeyCombo->addItem(tr("No hardware keys detected"));
+    m_hardwareKeyCombo->setMinimumHeight(32);
+    m_hardwareKeyCombo->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
     m_hardwareKeyCombo->setEnabled(false);
     m_refreshHardwareKeys = new QPushButton(tr("Refresh"), card);
     m_refreshHardwareKeys->setObjectName(QStringLiteral("unlockRefreshHardwareKeys"));
     m_refreshHardwareKeys->setProperty("role", QStringLiteral("subtleAction"));
+    m_refreshHardwareKeys->setMinimumHeight(32);
+    m_refreshHardwareKeys->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
     hwRow->addWidget(m_hardwareKeyCombo, 1);
     hwRow->addWidget(m_refreshHardwareKeys);
 
@@ -1013,20 +1040,34 @@ QWidget* ModernWindow::createUnlockPage()
 
     m_unlockButton = new QPushButton(tr("Unlock"), card);
     m_unlockButton->setProperty("role", QStringLiteral("primaryAction"));
+    m_unlockButton->setMinimumHeight(36);
+    m_unlockButton->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+    m_unlockProgress = new QProgressBar(card);
+    m_unlockProgress->setObjectName(QStringLiteral("unlockProgressBar"));
+    m_unlockProgress->setRange(0, 0);
+    m_unlockProgress->setTextVisible(false);
+    m_unlockProgress->setFixedHeight(4);
+    m_unlockProgress->setVisible(false);
+
     form->addRow(label(tr("Password"), card, QStringLiteral("fieldLabel")), m_password);
     form->addRow(label(tr("Key file"), card, QStringLiteral("fieldLabel")), keyRow);
     form->addRow(label(tr("Hardware key"), card, QStringLiteral("fieldLabel")), hwBox);
     cardLayout->addLayout(form);
     cardLayout->addWidget(m_unlockButton);
+    cardLayout->addWidget(m_unlockProgress);
 
     auto* cardActions = new QHBoxLayout;
     cardActions->setSpacing(8);
     m_openButton = new QPushButton(tr("Open database…"), card);
     m_openButton->setObjectName(QStringLiteral("openDatabaseButton"));
     m_openButton->setProperty("role", QStringLiteral("subtleAction"));
+    m_openButton->setMinimumHeight(32);
+    m_openButton->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
     m_newDatabaseButton = new QPushButton(tr("New database…"), card);
     m_newDatabaseButton->setObjectName(QStringLiteral("newDatabaseButton"));
     m_newDatabaseButton->setProperty("role", QStringLiteral("subtleAction"));
+    m_newDatabaseButton->setMinimumHeight(32);
+    m_newDatabaseButton->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
     cardActions->addWidget(m_openButton, 1);
     cardActions->addWidget(m_newDatabaseButton, 1);
     cardLayout->addLayout(cardActions);
@@ -1041,25 +1082,30 @@ QWidget* ModernWindow::createUnlockPage()
 
     auto* recentHeader = new QHBoxLayout;
     recentHeader->addWidget(label(tr("RECENT DATABASES"), m_recentSection, QStringLiteral("sectionHeader")), 1);
-    auto* clearRecentBtn = new QPushButton(tr("Clear"), m_recentSection);
-    clearRecentBtn->setObjectName(QStringLiteral("unlockClearRecentButton"));
-    clearRecentBtn->setProperty("role", QStringLiteral("subtleAction"));
-    recentHeader->addWidget(clearRecentBtn);
+    m_clearRecentButton = new QPushButton(tr("Clear"), m_recentSection);
+    m_clearRecentButton->setObjectName(QStringLiteral("unlockClearRecentButton"));
+    m_clearRecentButton->setProperty("role", QStringLiteral("subtleAction"));
+    recentHeader->addWidget(m_clearRecentButton);
     recentLayout->addLayout(recentHeader);
 
     m_recentList = new QListWidget(m_recentSection);
     m_recentList->setObjectName(QStringLiteral("recentDatabasesList"));
+    m_recentList->setMinimumHeight(80);
     m_recentList->setMaximumHeight(132);
+    m_recentList->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
     m_recentList->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
     m_recentList->setTextElideMode(Qt::ElideMiddle);
     recentLayout->addWidget(m_recentList);
     m_recentSection->setVisible(false);
     cardLayout->addWidget(m_recentSection);
 
-    layout->addWidget(card, 0, Qt::AlignCenter);
+    layout->addWidget(card, 0, Qt::AlignHCenter);
+    layout->addStretch(1);
+    scroll->setWidget(page);
+
     connect(m_password, &QLineEdit::returnPressed, m_unlockButton, &QPushButton::click);
     connect(m_unlockButton, &QPushButton::clicked, this, [this] { unlock(m_password->text()); });
-    connect(keyButton, &QPushButton::clicked, this, [this] {
+    connect(m_keyFileBrowseButton, &QPushButton::clicked, this, [this] {
         const auto path = QFileDialog::getOpenFileName(this, tr("Select key file"));
         if (!path.isEmpty()) {
             m_keyFile->setText(path);
@@ -1068,13 +1114,14 @@ QWidget* ModernWindow::createUnlockPage()
     connect(m_useHardwareKey, &QCheckBox::toggled, this, [this](bool checked) {
         const bool hasValidKey = m_hardwareKeyCombo && m_hardwareKeyCombo->currentData().canConvert<YubiKeySlot>();
         if (m_hardwareKeyCombo) {
-            m_hardwareKeyCombo->setEnabled(checked && hasValidKey && !m_path.isEmpty() && !m_session.isUnlocked());
+            m_hardwareKeyCombo->setEnabled(checked && hasValidKey && !m_path.isEmpty() && !m_session.isUnlocked()
+                                           && !m_unlocking);
         }
     });
     connect(m_refreshHardwareKeys, &QPushButton::clicked, this, &ModernWindow::pollHardwareKeys);
-    connect(clearRecentBtn, &QPushButton::clicked, this, &ModernWindow::clearRecentDatabases);
+    connect(m_clearRecentButton, &QPushButton::clicked, this, &ModernWindow::clearRecentDatabases);
     connect(m_recentList, &QListWidget::itemClicked, this, [this](QListWidgetItem* item) {
-        if (!item) {
+        if (!item || m_unlocking) {
             return;
         }
         const auto dbPath = item->data(Qt::UserRole).toString();
@@ -1082,7 +1129,7 @@ QWidget* ModernWindow::createUnlockPage()
             openDatabase(dbPath);
         }
     });
-    return page;
+    return scroll;
 }
 
 QWidget* ModernWindow::createVaultPage()
@@ -1463,7 +1510,7 @@ void ModernWindow::onHardwareKeysDetected(bool found)
 {
     m_pollingHardwareKeys = false;
     if (m_refreshHardwareKeys) {
-        m_refreshHardwareKeys->setEnabled(true);
+        m_refreshHardwareKeys->setEnabled(!m_unlocking);
     }
     if (!m_useHardwareKey || !m_hardwareKeyCombo) {
         return;
@@ -1493,7 +1540,7 @@ void ModernWindow::onHardwareKeysDetected(bool found)
     }
 
     const bool hasKeys = m_hardwareKeyCombo->count() > 0;
-    const bool allowSelect = hasKeys && !m_path.isEmpty() && !m_session.isUnlocked();
+    const bool allowSelect = hasKeys && !m_path.isEmpty() && !m_session.isUnlocked() && !m_unlocking;
     if (!hasKeys) {
         m_hardwareKeyCombo->addItem(tr("No hardware keys detected"));
         m_useHardwareKey->setChecked(false);
@@ -1506,6 +1553,66 @@ void ModernWindow::onHardwareKeysDetected(bool found)
     m_useHardwareKey->setEnabled(allowSelect);
     m_useHardwareKey->setChecked(allowSelect && matchedRemembered);
     m_hardwareKeyCombo->setEnabled(allowSelect && matchedRemembered);
+}
+
+void ModernWindow::setUnlockStatus(const QString& text, bool isError)
+{
+    if (!m_status) {
+        return;
+    }
+    const auto trimmed = text.trimmed();
+    m_status->setText(trimmed);
+    m_status->setProperty("role", isError ? QStringLiteral("errorText") : QStringLiteral("infoText"));
+    m_status->style()->unpolish(m_status);
+    m_status->style()->polish(m_status);
+    m_status->setVisible(!trimmed.isEmpty());
+}
+
+void ModernWindow::setUnlockBusy(bool busy)
+{
+    const bool selected = !m_path.isEmpty();
+    const bool unlocked = m_session.isUnlocked();
+    const bool hasValidHardwareKey = m_hardwareKeyCombo && m_hardwareKeyCombo->currentData().canConvert<YubiKeySlot>();
+    const bool interactive = !busy && selected && !unlocked;
+
+    if (m_password) {
+        m_password->setEnabled(interactive);
+    }
+    if (m_keyFile) {
+        m_keyFile->setEnabled(interactive);
+    }
+    if (m_keyFileBrowseButton) {
+        m_keyFileBrowseButton->setEnabled(interactive);
+    }
+    if (m_useHardwareKey) {
+        m_useHardwareKey->setEnabled(interactive && hasValidHardwareKey);
+    }
+    if (m_hardwareKeyCombo) {
+        m_hardwareKeyCombo->setEnabled(interactive && hasValidHardwareKey && m_useHardwareKey
+                                       && m_useHardwareKey->isChecked());
+    }
+    if (m_refreshHardwareKeys) {
+        m_refreshHardwareKeys->setEnabled(!busy && !m_pollingHardwareKeys && !unlocked);
+    }
+    if (m_unlockButton) {
+        m_unlockButton->setEnabled(interactive);
+        m_unlockButton->setText(busy ? tr("Unlocking…") : tr("Unlock"));
+    }
+    if (m_openButton) {
+        m_openButton->setEnabled(!busy);
+    }
+    if (m_newDatabaseButton) {
+        m_newDatabaseButton->setEnabled(!busy);
+    }
+    if (m_recentList) {
+        m_recentList->setEnabled(!busy);
+    }
+    if (m_clearRecentButton) {
+        m_clearRecentButton->setEnabled(!busy);
+    }
+    if (m_unlockProgress) {
+        m_unlockProgress->setVisible(busy);
+    }
 }
 
 void ModernWindow::saveLastDatabase()
@@ -1559,7 +1666,7 @@ void ModernWindow::restoreLastDatabase()
 
 void ModernWindow::openDatabase(const QString& path, const QString& password, const QString& keyFile)
 {
-    if (m_session.isBusy() || m_confirming) {
+    if (m_session.isBusy() || m_unlocking || m_confirming) {
         return;
     }
     const auto absolutePath = QFileInfo(path).absoluteFilePath();
@@ -1616,7 +1723,7 @@ void ModernWindow::openDatabase(const QString& path, const QString& password, co
 
 void ModernWindow::unlock(const QString& password)
 {
-    if (m_session.isBusy()) {
+    if (m_session.isBusy() || m_unlocking) {
         return;
     }
     QSharedPointer<ChallengeResponseKey> crKey;
@@ -1627,14 +1734,30 @@ void ModernWindow::unlock(const QString& password)
     const auto keyFile = m_keyFile->text();
     const auto dbPath = m_path;
     QString error;
-    m_password->clear();
-    if (!m_session.unlock(dbPath, password, keyFile, &error, crKey)) {
-        m_showingTouchPrompt = false;
-        m_status->setText(error);
-        m_password->setFocus();
+
+    m_unlocking = true;
+    setUnlockBusy(true);
+    setUnlockStatus(tr("Unlocking database…"), false);
+    QApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
+
+    const bool opened = m_session.unlock(dbPath, password, keyFile, &error, crKey);
+    m_showingTouchPrompt = false;
+    m_unlocking = false;
+    setUnlockBusy(false);
+
+    if (!opened) {
+        setUnlockStatus(error, true);
+        if (m_password) {
+            m_password->setFocus();
+            m_password->selectAll();
+        }
         return;
     }
-    m_showingTouchPrompt = false;
+
+    if (m_password) {
+        m_password->clear();
+    }
+    setUnlockStatus({}, false);
     if (!dbPath.isEmpty() && config()->get(Config::RememberLastKeyFiles).toBool()) {
         const auto dbKey = QDir::toNativeSeparators(QFileInfo(dbPath).absoluteFilePath());
         auto lastKeyFiles = config()->get(Config::LastKeyFiles).toHash();
@@ -1687,7 +1810,7 @@ void ModernWindow::lock()
     const auto discarded = m_session.hasChanges() && !m_session.isBusy();
     m_session.lock();
     if (discarded) {
-        m_status->setText(tr("The database locked with unsaved changes. Those changes were discarded."));
+        setUnlockStatus(tr("The database locked with unsaved changes. Those changes were discarded."), true);
     }
 }
 
@@ -2342,15 +2465,11 @@ void ModernWindow::updateSession(bool unlocked)
     }
     updateSaveAction();
     m_pages->setCurrentIndex(unlocked ? 1 : 0);
-    m_password->setEnabled(selected);
-    m_keyFile->setEnabled(selected);
-    m_unlockButton->setEnabled(selected);
-    m_status->setText(selected ? QString() : tr("Choose a database to continue."));
+    setUnlockStatus(selected ? QString() : tr("Choose a database to continue."), false);
 
     const bool hasValidHardwareKey = m_hardwareKeyCombo && m_hardwareKeyCombo->currentData().canConvert<YubiKeySlot>();
     if (m_useHardwareKey) {
         const QSignalBlocker checkBlock(m_useHardwareKey);
-        m_useHardwareKey->setEnabled(selected && !unlocked && hasValidHardwareKey);
         if (!selected || unlocked || !hasValidHardwareKey) {
             m_useHardwareKey->setChecked(false);
         } else if (m_rememberedYubiKeySlot) {
@@ -2369,10 +2488,7 @@ void ModernWindow::updateSession(bool unlocked)
             m_useHardwareKey->setChecked(false);
         }
     }
-    if (m_hardwareKeyCombo) {
-        m_hardwareKeyCombo->setEnabled(selected && !unlocked && hasValidHardwareKey && m_useHardwareKey
-                                       && m_useHardwareKey->isChecked());
-    }
+    setUnlockBusy(m_unlocking);
     if (!unlocked) {
         refreshRecentDatabases();
     }

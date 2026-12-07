@@ -174,8 +174,9 @@ namespace ModernTheme
                 color: %4;
                 font-size: 9pt;
             }
-            QLabel#editorError {
+            QLabel[role="errorText"], QLabel#editorError {
                 color: %11;
+                font-size: 9pt;
                 font-weight: 600;
             }
             QTreeWidget#groupTree, QListWidget#entryList {
@@ -211,8 +212,10 @@ namespace ModernTheme
                 background: %12;
                 color: %15;
             }
-            QScrollArea#detailScroll, QWidget#detailViewport, QWidget#entryDetails {
+            QScrollArea#detailScroll, QWidget#detailViewport, QWidget#entryDetails,
+            QScrollArea#unlockScroll, QWidget#unlockViewport {
                 background: transparent;
+                border: none;
             }
             QSplitter::handle {
                 background: transparent;
@@ -419,12 +422,12 @@ namespace ModernTheme
                 border: 1px solid %12;
                 font-weight: 600;
             }
-            QProgressBar#totpProgressBar, QProgressBar#strengthProgressBar {
+            QProgressBar#totpProgressBar, QProgressBar#strengthProgressBar, QProgressBar#unlockProgressBar {
                 background: %9;
                 border: none;
                 border-radius: 3px;
             }
-            QProgressBar#totpProgressBar::chunk, QProgressBar#strengthProgressBar::chunk {
+            QProgressBar#totpProgressBar::chunk, QProgressBar#strengthProgressBar::chunk, QProgressBar#unlockProgressBar::chunk {
                 background: %12;
                 border-radius: 3px;
             }
@@ -614,8 +617,8 @@ namespace ModernTheme
                 image: url(:/modern/icons/checkmark-light.svg);
             }
             QCheckBox::indicator:disabled {
-                background: transparent;
-                border: 1px solid %4;
+                background: %11;
+                border: 1px solid %5;
             }
             QRadioButton {
                 spacing: 7px;
@@ -642,8 +645,8 @@ namespace ModernTheme
                 background: %10;
             }
             QRadioButton::indicator:disabled {
-                background: transparent;
-                border: 1px solid %4;
+                background: %11;
+                border: 1px solid %5;
             }
             QPushButton[hasMenu="true"] {
                 padding-right: 22px;

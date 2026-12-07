@@ -63,6 +63,7 @@
 #include <QMenu>
 #include <QMessageBox>
 #include <QPlainTextEdit>
+#include <QProgressBar>
 #include <QPushButton>
 #include <QScopeGuard>
 #include <QScrollArea>
@@ -256,6 +257,7 @@ private slots:
     void testAttachmentsAndHistory();
     void testMetadataIconsExpiryAndTotpQr();
     void testUnlockRecentDatabasesAndHardwareKeyUi();
+    void testUnlockErrorLayoutAndBusyState();
 
 private:
     QString createDisposableVault(const QString& filename, QUuid* entryUuid = nullptr);
@@ -1881,6 +1883,63 @@ void TestModernGui::testUnlockRecentDatabasesAndHardwareKeyUi()
     QTRY_COMPARE(recentList->count(), 0);
     QVERIFY(!recentSection->isVisible());
     QVERIFY(config()->get(Config::LastDatabases).toStringList().isEmpty());
+}
+
+void TestModernGui::testUnlockErrorLayoutAndBusyState()
+{
+    const auto dbPath = createDisposableVault(QStringLiteral("unlock-error-layout.kdbx"));
+    m_window->resize(1000, 660);
+    m_window->show();
+    QVERIFY(QTest::qWaitForWindowExposed(m_window.get()));
+
+    // Ensure Recent Databases is populated alongside the unlock form
+    m_window->openDatabase(dbPath, QStringLiteral("disposable"));
+    auto* pages = m_window->findChild<QStackedWidget*>();
+    QVERIFY(pages);
+    QTRY_COMPARE(pages->currentIndex(), 1);
+    m_window->findChild<QPushButton*>(QStringLiteral("lockButton"))->click();
+    QTRY_COMPARE(pages->currentIndex(), 0);
+
+    auto* unlockScroll = m_window->findChild<QScrollArea*>(QStringLiteral("unlockScroll"));
+    auto* recentSection = m_window->findChild<QWidget*>(QStringLiteral("unlockRecentSection"));
+    auto* statusLabel = m_window->findChild<QLabel*>(QStringLiteral("unlockStatusLabel"));
+    auto* progress = m_window->findChild<QProgressBar*>(QStringLiteral("unlockProgressBar"));
+    auto* useHwCheck = m_window->findChild<QCheckBox*>(QStringLiteral("unlockUseHardwareKey"));
+    auto* hwCombo = m_window->findChild<QComboBox*>(QStringLiteral("unlockHardwareKeyCombo"));
+    auto* hwRefresh = m_window->findChild<QPushButton*>(QStringLiteral("unlockRefreshHardwareKeys"));
+    QVERIFY(unlockScroll && recentSection && statusLabel && progress && useHwCheck && hwCombo && hwRefresh);
+    QVERIFY(recentSection->isVisible());
+
+    QLineEdit* pwEdit = nullptr;
+    for (auto* edit : m_window->findChildren<QLineEdit*>()) {
+        if (edit->echoMode() == QLineEdit::Password && edit->objectName().isEmpty()) {
+            pwEdit = edit;
+            break;
+        }
+    }
+    QVERIFY(pwEdit);
+
+    pwEdit->setText(QStringLiteral("wrong-password"));
+    QTest::keyClick(pwEdit, Qt::Key_Return);
+    QTRY_VERIFY(statusLabel->isVisible());
+
+    QCOMPARE(pages->currentIndex(), 0);
+    QCOMPARE(statusLabel->property("role").toString(), QStringLiteral("errorText"));
+    QVERIFY(!statusLabel->text().isEmpty());
+    QVERIFY(!progress->isVisible());
+    QCOMPARE(pwEdit->text(), QStringLiteral("wrong-password"));
+    QCOMPARE(pwEdit->selectedText(), QStringLiteral("wrong-password"));
+
+    QApplication::processEvents();
+    QVERIFY2(useHwCheck->height() >= 20, qPrintable(QStringLiteral("useHwCheck height=%1").arg(useHwCheck->height())));
+    QVERIFY2(hwCombo->height() >= 28, qPrintable(QStringLiteral("hwCombo height=%1").arg(hwCombo->height())));
+    QVERIFY2(hwRefresh->height() >= 28, qPrintable(QStringLiteral("hwRefresh height=%1").arg(hwRefresh->height())));
+    QCOMPARE(unlockScroll->horizontalScrollBar()->maximum(), 0);
+
+    pwEdit->setText(QStringLiteral("disposable"));
+    QTest::keyClick(pwEdit, Qt::Key_Return);
+    QTRY_COMPARE(pages->currentIndex(), 1);
+    QVERIFY(pwEdit->text().isEmpty());
 }
 
 #include "TestModernGui.moc"

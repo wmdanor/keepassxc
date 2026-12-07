@@ -72,6 +72,8 @@ private:
     void clearRecentDatabases();
     void pollHardwareKeys();
     void onHardwareKeysDetected(bool found);
+    void setUnlockStatus(const QString& text, bool isError = false);
+    void setUnlockBusy(bool busy);
     void buildSyncMenu();
     void rebuildSyncMenu();
     void buildNewTemplateMenu();
@@ -165,6 +167,7 @@ private:
     bool m_restartRequested = false;
     bool m_pollingHardwareKeys = false;
     bool m_showingTouchPrompt = false;
+    bool m_unlocking = false;
     std::optional<YubiKeySlot> m_rememberedYubiKeySlot;
     QHash<QUuid, QPixmap> m_customIconCache;
 
@@ -182,12 +185,15 @@ private:
     QStackedWidget* m_pages = nullptr;
     QLabel* m_fileLabel = nullptr;
     QLabel* m_status = nullptr;
+    QProgressBar* m_unlockProgress = nullptr;
     QLineEdit* m_password = nullptr;
     QLineEdit* m_keyFile = nullptr;
+    QPushButton* m_keyFileBrowseButton = nullptr;
     QCheckBox* m_useHardwareKey = nullptr;
     QComboBox* m_hardwareKeyCombo = nullptr;
     QPushButton* m_refreshHardwareKeys = nullptr;
     QWidget* m_recentSection = nullptr;
+    QPushButton* m_clearRecentButton = nullptr;
     QListWidget* m_recentList = nullptr;
     QPushButton* m_vaultMenuButton = nullptr;
     QMenu* m_vaultMenu = nullptr;
