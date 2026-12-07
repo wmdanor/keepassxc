@@ -547,6 +547,47 @@ namespace
         return !entry.isRecycled() && !isInSubtree(entry.group(), database.metadata()->entryTemplatesGroup());
     }
 
+    VaultSession::GroupItem buildGroupItem(const Database& db, const Group* group)
+    {
+        VaultSession::GroupItem item;
+        if (!group) {
+            return item;
+        }
+        const auto* rootGroup = db.rootGroup();
+        const auto* recycleBin = db.metadata()->recycleBin();
+        const auto* templatesGroup = db.metadata()->entryTemplatesGroup();
+        const auto* parent = group->parentGroup();
+        const bool isRoot = (group == rootGroup);
+        const bool isBin = (group == recycleBin);
+        const bool isTemplates = (group == templatesGroup);
+        const bool isRecycled = !isRoot && !isBin && group->isRecycled();
+        int count = 0;
+        const auto groupEntries = group->entriesRecursive(false);
+        if (isBin || isTemplates || isRecycled) {
+            count = groupEntries.size();
+        } else {
+            for (const auto* entry : groupEntries) {
+                if (isRegularEntry(db, *entry)) {
+                    ++count;
+                }
+            }
+        }
+        item.id = group->uuid();
+        item.parent = parent ? parent->uuid() : QUuid();
+        item.name = group->name();
+        item.isRecycleBin = isBin;
+        item.iconNumber = group->iconNumber();
+        item.iconUuid = group->iconUuid();
+        item.entryCount = count;
+        item.isTemplatesGroup = isTemplates;
+        item.notes = group->notes();
+        item.isRoot = isRoot;
+        item.isRecycled = isRecycled;
+        item.canDelete = !isRoot && !isBin;
+        item.canRestore = isRecycled;
+        return item;
+    }
+
     bool isWeakEntry(const Entry& entry)
     {
         const auto rawPassword = entry.password();
@@ -1075,35 +1116,178 @@ QSharedPointer<Database> VaultSession::legacyDatabase() const
 QList<VaultSession::GroupItem> VaultSession::groups() const
 {
     QList<GroupItem> result;
-    if (m_database) {
-        const auto* recycleBin = m_database->metadata()->recycleBin();
-        const auto* templatesGroup = m_database->metadata()->entryTemplatesGroup();
+    if (m_database && !m_busy) {
         for (const auto* group : m_database->rootGroup()->groupsRecursive(true)) {
-            const auto* parent = group->parentGroup();
-            const bool isBin = (group == recycleBin);
-            const bool isTemplates = (group == templatesGroup);
-            int count = 0;
-            const auto groupEntries = group->entriesRecursive(false);
-            if (isBin || isTemplates) {
-                count = groupEntries.size();
-            } else {
-                for (const auto* entry : groupEntries) {
-                    if (isRegularEntry(*m_database, *entry)) {
-                        ++count;
-                    }
-                }
-            }
-            result.append({group->uuid(),
-                           parent ? parent->uuid() : QUuid(),
-                           group->name(),
-                           isBin,
-                           group->iconNumber(),
-                           group->iconUuid(),
-                           count,
-                           isTemplates});
+            result.append(buildGroupItem(*m_database, group));
         }
     }
     return result;
+}
+
+VaultSession::GroupItem VaultSession::groupDetails(const QUuid& groupId) const
+{
+    if (!m_database || m_busy || groupId.isNull()) {
+        return {};
+    }
+    const auto* group = m_database->rootGroup()->findGroupByUuid(groupId);
+    return buildGroupItem(*m_database, group);
+}
+
+QUuid VaultSession::createGroup(const QUuid& parentGroupId, const GroupEdit& edit, QString* error)
+{
+    if (!canEdit() || m_busy) {
+        setError(error, tr("The database is unavailable for editing."));
+        return {};
+    }
+
+    const auto name = edit.name.trimmed();
+    if (name.isEmpty()) {
+        setError(error, tr("Group name cannot be empty."));
+        return {};
+    }
+
+    auto* parent =
+        parentGroupId.isNull() ? m_database->rootGroup() : m_database->rootGroup()->findGroupByUuid(parentGroupId);
+    if (!parent || parent->isRecycled()) {
+        setError(error, tr("Target parent group is unavailable."));
+        return {};
+    }
+
+    auto* group = new Group();
+    group->setUuid(QUuid::createUuid());
+    group->setName(name);
+    group->setNotes(edit.notes);
+    if (edit.iconUuid && !edit.iconUuid->isNull()) {
+        group->setIcon(*edit.iconUuid);
+    } else if (edit.iconNumber && *edit.iconNumber >= 0) {
+        group->setIcon(*edit.iconNumber);
+    }
+    group->setParent(parent);
+    m_database->markAsModified();
+    return group->uuid();
+}
+
+bool VaultSession::updateGroup(const QUuid& groupId, const GroupEdit& edit, QString* error)
+{
+    auto* group = canEdit() && !m_busy ? m_database->rootGroup()->findGroupByUuid(groupId) : nullptr;
+    if (!group || group == m_database->metadata()->recycleBin()) {
+        setError(error, tr("The group is unavailable for editing."));
+        return false;
+    }
+
+    const auto name = edit.name.trimmed();
+    if (name.isEmpty()) {
+        setError(error, tr("Group name cannot be empty."));
+        return false;
+    }
+
+    group->setName(name);
+    group->setNotes(edit.notes);
+    if (edit.iconUuid && !edit.iconUuid->isNull()) {
+        group->setIcon(*edit.iconUuid);
+    } else if (edit.iconNumber && *edit.iconNumber >= 0) {
+        group->setIcon(*edit.iconNumber);
+    }
+    m_database->markAsModified();
+    return true;
+}
+
+bool VaultSession::moveGroup(const QUuid& groupId, const QUuid& targetParentId, QString* error)
+{
+    auto* group = canEdit() && !m_busy ? m_database->rootGroup()->findGroupByUuid(groupId) : nullptr;
+    if (!group || group == m_database->rootGroup() || group == m_database->metadata()->recycleBin()
+        || group->isRecycled()) {
+        setError(error, tr("The group cannot be moved."));
+        return false;
+    }
+
+    auto* target = m_database->rootGroup()->findGroupByUuid(targetParentId);
+    if (!target || target->isRecycled() || isInSubtree(target, group)) {
+        setError(error, tr("Target parent group is invalid."));
+        return false;
+    }
+
+    if (group->parentGroup() != target) {
+        group->setParent(target);
+        m_database->updateTagList();
+        m_database->markAsModified();
+    }
+    return true;
+}
+
+bool VaultSession::recycleGroup(const QUuid& groupId, QString* error)
+{
+    auto* group = canEdit() && !m_busy ? m_database->rootGroup()->findGroupByUuid(groupId) : nullptr;
+    if (!group || group == m_database->rootGroup() || group == m_database->metadata()->recycleBin()
+        || group->isRecycled()) {
+        setError(error, tr("The group cannot be moved to the Recycle Bin."));
+        return false;
+    }
+    if (!recycleBinEnabled()) {
+        setError(error, tr("Recycle Bin is disabled for this database."));
+        return false;
+    }
+
+    m_database->recycleGroup(group);
+    m_database->updateTagList();
+    m_database->markAsModified();
+    return true;
+}
+
+bool VaultSession::restoreGroup(const QUuid& groupId, QString* error)
+{
+    auto* group = canEdit() && !m_busy ? m_database->rootGroup()->findGroupByUuid(groupId) : nullptr;
+    if (!group || !group->isRecycled() || group == m_database->metadata()->recycleBin()) {
+        setError(error, tr("Only groups in the Recycle Bin can be restored."));
+        return false;
+    }
+
+    const auto* prev = group->previousParentGroup();
+    auto* target = (prev && !prev->isRecycled()) ? m_database->rootGroup()->findGroupByUuid(prev->uuid()) : nullptr;
+    if (!target || target->isRecycled()) {
+        target = m_database->rootGroup();
+    }
+    group->setParent(target, -1, false);
+    group->setPreviousParentGroup(nullptr);
+    m_database->updateTagList();
+    m_database->markAsModified();
+    return true;
+}
+
+bool VaultSession::deleteGroupPermanently(const QUuid& groupId, QString* error)
+{
+    auto* group = canEdit() && !m_busy ? m_database->rootGroup()->findGroupByUuid(groupId) : nullptr;
+    if (!group || group == m_database->rootGroup() || group == m_database->metadata()->recycleBin()) {
+        setError(error, tr("The group is unavailable for deletion."));
+        return false;
+    }
+
+    delete group;
+    m_database->updateTagList();
+    m_database->markAsModified();
+    return true;
+}
+
+bool VaultSession::emptyRecycleBin(QString* error)
+{
+    if (!canEdit() || m_busy) {
+        setError(error, tr("The database is unavailable for editing."));
+        return false;
+    }
+    if (!recycleBinEnabled()) {
+        setError(error, tr("Recycle Bin is disabled for this database."));
+        return false;
+    }
+
+    auto* bin = m_database->metadata()->recycleBin();
+    if (!bin || (bin->entries().isEmpty() && bin->children().isEmpty())) {
+        return true;
+    }
+
+    m_database->emptyRecycleBin();
+    m_database->updateTagList();
+    m_database->markAsModified();
+    return true;
 }
 
 QList<VaultSession::TemplateInfo> VaultSession::templates() const
@@ -1624,6 +1808,19 @@ bool VaultSession::updateEntry(const QUuid& id, const EntryEdit& edit, QString* 
         return false;
     }
 
+    Group* targetGroup = nullptr;
+    if (edit.groupId && (!entry->group() || *edit.groupId != entry->group()->uuid())) {
+        if (entry->isRecycled()) {
+            setError(error, tr("Restore the entry from the Recycle Bin before moving it."));
+            return false;
+        }
+        targetGroup = m_database->rootGroup()->findGroupByUuid(*edit.groupId);
+        if (!targetGroup || targetGroup->isRecycled()) {
+            setError(error, tr("Target group is unavailable."));
+            return false;
+        }
+    }
+
     TemplateResolution resolution;
     if (!resolveTemplateEdit(*m_database, entry, edit, resolution, error)) {
         return false;
@@ -1651,7 +1848,33 @@ bool VaultSession::updateEntry(const QUuid& id, const EntryEdit& edit, QString* 
         entry->setIcon(*edit.iconNumber);
     }
     entry->endUpdate();
+    if (targetGroup && entry->group() != targetGroup) {
+        entry->setGroup(targetGroup);
+        m_database->markAsModified();
+    }
     m_database->updateTagList();
+    return true;
+}
+
+bool VaultSession::moveEntry(const QUuid& entryId, const QUuid& targetGroupId, QString* error)
+{
+    auto* entry = canEdit() && !m_busy ? m_database->rootGroup()->findEntryByUuid(entryId) : nullptr;
+    if (!entry || entry->isRecycled()) {
+        setError(error, tr("The entry cannot be moved."));
+        return false;
+    }
+
+    auto* target = m_database->rootGroup()->findGroupByUuid(targetGroupId);
+    if (!target || target->isRecycled()) {
+        setError(error, tr("Target group is unavailable."));
+        return false;
+    }
+
+    if (entry->group() != target) {
+        entry->setGroup(target);
+        m_database->updateTagList();
+        m_database->markAsModified();
+    }
     return true;
 }
 

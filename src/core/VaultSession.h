@@ -46,6 +46,19 @@ public:
         QUuid iconUuid;
         int entryCount = 0;
         bool isTemplatesGroup = false;
+        QString notes;
+        bool isRoot = false;
+        bool isRecycled = false;
+        bool canDelete = false;
+        bool canRestore = false;
+    };
+
+    struct GroupEdit
+    {
+        QString name;
+        QString notes;
+        std::optional<int> iconNumber;
+        std::optional<QUuid> iconUuid;
     };
 
     struct EntryItem
@@ -256,6 +269,7 @@ public:
         std::optional<QString> templateId;
         std::optional<int> iconNumber;
         std::optional<QUuid> iconUuid;
+        std::optional<QUuid> groupId;
     };
 
     enum class ReferenceHandling
@@ -298,6 +312,15 @@ public:
     QSharedPointer<Database> legacyDatabase() const;
 
     QList<GroupItem> groups() const;
+    GroupItem groupDetails(const QUuid& groupId) const;
+    QUuid createGroup(const QUuid& parentGroupId, const GroupEdit& edit, QString* error);
+    bool updateGroup(const QUuid& groupId, const GroupEdit& edit, QString* error);
+    bool moveGroup(const QUuid& groupId, const QUuid& targetParentId, QString* error);
+    bool recycleGroup(const QUuid& groupId, QString* error);
+    bool restoreGroup(const QUuid& groupId, QString* error);
+    bool deleteGroupPermanently(const QUuid& groupId, QString* error);
+    bool emptyRecycleBin(QString* error);
+
     QList<TemplateInfo> templates() const;
     QUuid defaultCreateGroup(const QUuid& preferredGroup = {}) const;
     QString defaultUserName() const;
@@ -315,6 +338,7 @@ public:
 
     QUuid createEntry(const QUuid& group, const EntryEdit& edit, QString* error);
     bool updateEntry(const QUuid& entry, const EntryEdit& edit, QString* error);
+    bool moveEntry(const QUuid& entryId, const QUuid& targetGroupId, QString* error);
     QUuid duplicateEntry(const QUuid& entry, QString* error);
     int referenceCount(const QUuid& entry) const;
     bool recycleEntry(const QUuid& entry, QString* error);

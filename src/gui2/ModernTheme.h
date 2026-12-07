@@ -55,7 +55,8 @@ namespace ModernTheme
         KindRole = Qt::UserRole + 10,
         CountRole,
         SmartFilterRole,
-        TagNameRole
+        TagNameRole,
+        RecycledRole
     };
 
     enum class SidebarKind

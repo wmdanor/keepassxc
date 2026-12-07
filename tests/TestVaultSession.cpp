@@ -62,6 +62,7 @@ private slots:
     void testSmartFiltersIconsAndSorting();
     void testAdoptDatabaseSaveAsAndLegacyBridge();
     void testTemplatesListBuiltInMaterializationAndCreditCard();
+    void testGroupManagementAndMoveEntry();
 
 private:
     QTemporaryDir m_dir;
@@ -1022,6 +1023,119 @@ void TestVaultSession::testTemplatesListBuiltInMaterializationAndCreditCard()
     QVERIFY(savedCard->username().isEmpty());
     QVERIFY(!savedCard->attributes()->value(QStringLiteral("_etm_template_uuid")).isEmpty());
     QVERIFY(!templatesGroup->entries().isEmpty());
+}
+
+void TestVaultSession::testGroupManagementAndMoveEntry()
+{
+    const auto path = m_dir.filePath(QStringLiteral("groups-and-move.kdbx"));
+    {
+        Database db;
+        QVERIFY(db.setKey(m_key));
+        db.metadata()->setName(QStringLiteral("RootVault"));
+        db.metadata()->setRecycleBinEnabled(true);
+        QString err;
+        QVERIFY2(db.saveAs(path, Database::Atomic, {}, &err), qPrintable(err));
+    }
+
+    VaultSession session;
+    QString error;
+    QVERIFY2(session.unlock(path, QStringLiteral("disposable"), {}, &error), qPrintable(error));
+
+    const auto initialGroups = session.groups();
+    QVERIFY(!initialGroups.isEmpty());
+    const auto rootId = initialGroups.first().id;
+    const auto rootDetails = session.groupDetails(rootId);
+    QVERIFY(rootDetails.isRoot);
+    QVERIFY(!rootDetails.canDelete);
+    QVERIFY(!rootDetails.canRestore);
+
+    // Reject empty group name
+    QVERIFY(session.createGroup(rootId, {QStringLiteral("   "), {}, {}, {}}, &error).isNull());
+
+    // Create parent group "Ops" and subgroup "Prod"
+    const auto opsId =
+        session.createGroup(rootId, {QStringLiteral("Ops"), QStringLiteral("Ops notes"), 48, {}}, &error);
+    QVERIFY2(!opsId.isNull(), qPrintable(error));
+    const auto opsDetails = session.groupDetails(opsId);
+    QCOMPARE(opsDetails.name, QStringLiteral("Ops"));
+    QCOMPARE(opsDetails.notes, QStringLiteral("Ops notes"));
+    QCOMPARE(opsDetails.iconNumber, 48);
+    QVERIFY(!opsDetails.isRoot);
+    QVERIFY(opsDetails.canDelete);
+    QVERIFY(!opsDetails.isRecycled);
+
+    const auto prodId = session.createGroup(opsId, {QStringLiteral("Prod"), {}, {}, {}}, &error);
+    QVERIFY2(!prodId.isNull(), qPrintable(error));
+
+    // Create entry inside Ops, move to Prod via moveEntry, then back to root via updateEntry groupId
+    VaultSession::EntryEdit createEdit;
+    createEdit.standardFields.insert(EntryAttributes::TitleKey, QStringLiteral("Prod DB"));
+    createEdit.standardFields.insert(EntryAttributes::PasswordKey, QStringLiteral("secret-1"));
+    const auto entryId = session.createEntry(opsId, createEdit, &error);
+    QVERIFY2(!entryId.isNull(), qPrintable(error));
+    QCOMPARE(session.details(entryId).groupId, opsId);
+
+    QVERIFY2(session.moveEntry(entryId, prodId, &error), qPrintable(error));
+    QCOMPARE(session.details(entryId).groupId, prodId);
+
+    VaultSession::EntryEdit moveEdit;
+    moveEdit.groupId = rootId;
+    QVERIFY2(session.updateEntry(entryId, moveEdit, &error), qPrintable(error));
+    QCOMPARE(session.details(entryId).groupId, rootId);
+
+    // Update Ops metadata
+    QVERIFY2(
+        session.updateGroup(opsId, {QStringLiteral("Platform Ops"), QStringLiteral("Updated notes"), 50, {}}, &error),
+        qPrintable(error));
+    QCOMPARE(session.groupDetails(opsId).name, QStringLiteral("Platform Ops"));
+    QCOMPARE(session.groupDetails(opsId).notes, QStringLiteral("Updated notes"));
+    QCOMPARE(session.groupDetails(opsId).iconNumber, 50);
+
+    // Cycle rejection: cannot move Platform Ops into itself or descendant Prod
+    QVERIFY(!session.moveGroup(opsId, opsId, &error));
+    QVERIFY(!session.moveGroup(opsId, prodId, &error));
+    QVERIFY(!session.moveGroup(rootId, opsId, &error));
+
+    // Move Prod under a new Staging group, then recycle & restore Staging
+    const auto stagingId = session.createGroup(rootId, {QStringLiteral("Staging"), {}, {}, {}}, &error);
+    QVERIFY2(!stagingId.isNull(), qPrintable(error));
+    QVERIFY2(session.moveGroup(prodId, stagingId, &error), qPrintable(error));
+    QCOMPARE(session.groupDetails(prodId).parent, stagingId);
+
+    QVERIFY2(session.recycleGroup(stagingId, &error), qPrintable(error));
+    QVERIFY(session.groupDetails(stagingId).isRecycled);
+    QVERIFY(session.groupDetails(stagingId).canRestore);
+    QVERIFY(session.groupDetails(prodId).isRecycled);
+    QVERIFY(!session.moveEntry(entryId, stagingId, &error));
+    QVERIFY(session.createGroup(stagingId, {QStringLiteral("Bad"), {}, {}, {}}, &error).isNull());
+
+    QVERIFY2(session.restoreGroup(stagingId, &error), qPrintable(error));
+    QVERIFY(!session.groupDetails(stagingId).isRecycled);
+    QVERIFY(!session.groupDetails(prodId).isRecycled);
+    QCOMPARE(session.groupDetails(stagingId).parent, rootId);
+
+    // Recycle Staging again, save, reopen, verify persisted & emptyRecycleBin cleans it permanently
+    QVERIFY2(session.recycleGroup(stagingId, &error), qPrintable(error));
+    QVERIFY2(session.save(&error), qPrintable(error));
+    QVERIFY2(session.emptyRecycleBin(&error), qPrintable(error));
+    QVERIFY(session.groupDetails(stagingId).id.isNull());
+    QVERIFY(session.groupDetails(prodId).id.isNull());
+
+    // Direct permanent deletion of an active group
+    const auto tempGroupId = session.createGroup(rootId, {QStringLiteral("Temp"), {}, {}, {}}, &error);
+    QVERIFY(!tempGroupId.isNull());
+    QVERIFY2(session.deleteGroupPermanently(tempGroupId, &error), qPrintable(error));
+    QVERIFY(session.groupDetails(tempGroupId).id.isNull());
+
+    QVERIFY2(session.save(&error), qPrintable(error));
+    session.lock();
+
+    Database reopened;
+    QVERIFY2(reopened.open(path, m_key, &error), qPrintable(error));
+    QVERIFY(reopened.rootGroup()->findGroupByPath(QStringLiteral("/Platform Ops")) != nullptr);
+    QVERIFY(reopened.rootGroup()->findGroupByPath(QStringLiteral("/Temp")) == nullptr);
+    QVERIFY(reopened.rootGroup()->findGroupByPath(QStringLiteral("/Staging")) == nullptr);
+    QVERIFY(reopened.rootGroup()->findEntryByUuid(entryId) != nullptr);
 }
 
 #include "TestVaultSession.moc"

@@ -57,10 +57,12 @@
 #include <QListWidget>
 #include <QMenu>
 #include <QMessageBox>
+#include <QPlainTextEdit>
 #include <QPushButton>
 #include <QScopeGuard>
 #include <QScrollArea>
 #include <QScrollBar>
+#include <QSpinBox>
 #include <QStackedWidget>
 #include <QTemporaryDir>
 #include <QTest>
@@ -167,6 +169,23 @@ namespace
         timer->start();
     }
 
+    template <typename Handler> void handleNextModalDialog(Handler&& handler)
+    {
+        auto* timer = new QTimer();
+        timer->setInterval(20);
+        QObject::connect(timer, &QTimer::timeout, timer, [timer, handler = std::forward<Handler>(handler)]() mutable {
+            if (auto* dlg = qobject_cast<QDialog*>(QApplication::activeModalWidget())) {
+                if (qobject_cast<QMessageBox*>(dlg)) {
+                    return;
+                }
+                timer->stop();
+                timer->deleteLater();
+                handler(dlg);
+            }
+        });
+        timer->start();
+    }
+
     QTreeWidgetItem* findSidebarItem(QTreeWidget* tree, const QString& text)
     {
         if (!tree) {
@@ -210,6 +229,7 @@ private slots:
     void testInterfaceAndThemeSwitcher();
     void testSyncButtonRemoteSyncAndMerge();
     void testCreditCardEmptyFieldsAndTemplates();
+    void testGroupManagementAndMoveEntry();
 
 private:
     QString createDisposableVault(const QString& filename, QUuid* entryUuid = nullptr);
@@ -1168,6 +1188,200 @@ void TestModernGui::testCreditCardEmptyFieldsAndTemplates()
     QVERIFY(!createdCard->attributes()->value(QStringLiteral("_etm_template_uuid")).isEmpty());
     QVERIFY(reopened.metadata()->entryTemplatesGroup() != nullptr);
     QVERIFY(reopened.rootGroup()->findEntryByPath(QStringLiteral("/Templates/Credit Card")) != nullptr);
+}
+
+void TestModernGui::testGroupManagementAndMoveEntry()
+{
+    const auto path = m_dir.filePath(QStringLiteral("groups-gui.kdbx"));
+    {
+        Database db;
+        QVERIFY(db.setKey(m_key));
+        db.metadata()->setName(QStringLiteral("VaultRoot"));
+        db.rootGroup()->setName(QStringLiteral("VaultRoot"));
+        db.metadata()->setRecycleBinEnabled(true);
+
+        auto* work = new Group;
+        work->setUuid(QUuid::createUuid());
+        work->setName(QStringLiteral("Work"));
+        work->setParent(db.rootGroup());
+
+        auto* payroll = new Entry;
+        payroll->setUuid(QUuid::createUuid());
+        payroll->setTitle(QStringLiteral("Payroll Portal"));
+        payroll->setUsername(QStringLiteral("alex"));
+        payroll->setPassword(QStringLiteral("Str0ngPass!"));
+        payroll->setGroup(work);
+
+        QString err;
+        QVERIFY2(db.saveAs(path, Database::Atomic, {}, &err), qPrintable(err));
+    }
+
+    m_window->openDatabase(path, QStringLiteral("disposable"));
+    auto* pages = m_window->findChild<QStackedWidget*>();
+    QVERIFY(pages);
+    QTRY_COMPARE(pages->currentIndex(), 1);
+
+    auto* groups = m_window->findChild<QTreeWidget*>(QStringLiteral("groupTree"));
+    auto* entries = m_window->findChild<QListWidget*>(QStringLiteral("entryList"));
+    auto* newGroupBtn = m_window->findChild<QPushButton*>(QStringLiteral("newGroupButton"));
+    QVERIFY(groups && entries && newGroupBtn);
+
+    // 1. Create a new group "Finance" via + Group button
+    auto* rootItem = findSidebarItem(groups, QStringLiteral("VaultRoot"));
+    QVERIFY(rootItem);
+    groups->setCurrentItem(rootItem);
+    QApplication::processEvents();
+
+    handleNextModalDialog([](QDialog* dlg) {
+        QCOMPARE(dlg->objectName(), QStringLiteral("groupEditDialog"));
+        auto* nameEdit = dlg->findChild<QLineEdit*>(QStringLiteral("groupNameEdit"));
+        auto* notesEdit = dlg->findChild<QPlainTextEdit*>(QStringLiteral("groupNotesEdit"));
+        auto* iconSpin = dlg->findChild<QSpinBox*>(QStringLiteral("groupIconSpin"));
+        auto* saveBtn = dlg->findChild<QPushButton*>(QStringLiteral("groupSaveButton"));
+        QVERIFY(nameEdit && notesEdit && iconSpin && saveBtn);
+        nameEdit->setText(QStringLiteral("Finance"));
+        notesEdit->setPlainText(QStringLiteral("Bank and cards"));
+        iconSpin->setValue(66);
+        saveBtn->click();
+    });
+    newGroupBtn->click();
+    QApplication::processEvents();
+
+    auto* financeItem = findSidebarItem(groups, QStringLiteral("Finance"));
+    QVERIFY(financeItem);
+
+    // 2. Edit Payroll Portal via EntryEditorWidget and change its Group from Work to Finance
+    auto* allItems = findSidebarItem(groups, QStringLiteral("All Items"));
+    QVERIFY(allItems);
+    groups->setCurrentItem(allItems);
+    QApplication::processEvents();
+    QVERIFY(entries->count() == 1);
+
+    auto* editBtn = m_window->findChild<QPushButton*>(QStringLiteral("viewEditButton"));
+    QVERIFY(editBtn);
+    editBtn->click();
+    QApplication::processEvents();
+
+    auto* editor = m_window->findChild<EntryEditorWidget*>();
+    QVERIFY(editor);
+    auto* groupCombo = editor->findChild<QComboBox*>(QStringLiteral("editorGroupCombo"));
+    auto* saveEditor = editor->findChild<QPushButton*>(QStringLiteral("editorSave"));
+    QVERIFY(groupCombo && saveEditor);
+
+    const int financeComboIdx = groupCombo->findText(QStringLiteral("Finance"), Qt::MatchEndsWith);
+    QVERIFY(financeComboIdx >= 0);
+    groupCombo->setCurrentIndex(financeComboIdx);
+    QVERIFY(editor->isDirty());
+    saveEditor->click();
+    QApplication::processEvents();
+    QVERIFY(!m_window->findChild<EntryEditorWidget*>());
+
+    financeItem = findSidebarItem(groups, QStringLiteral("Finance"));
+    QVERIFY(financeItem);
+    QCOMPARE(financeItem->data(0, ModernTheme::CountRole).toInt(), 1);
+
+    // 3. Edit group "Finance" -> rename to "Wealth" via groupTree context menu
+    groups->expandAll();
+    groups->scrollToItem(financeItem);
+    QApplication::processEvents();
+    const auto financeRect = groups->visualItemRect(financeItem);
+    QVERIFY(!financeRect.isEmpty());
+    QCOMPARE(groups->itemAt(financeRect.center()), financeItem);
+
+    emit groups->customContextMenuRequested(financeRect.center());
+    QPointer<QMenu> groupMenu = groups->findChild<QMenu*>(QStringLiteral("groupContextMenu"));
+    QVERIFY(groupMenu);
+    auto* editGroupAction = groupMenu->findChild<QAction*>(QStringLiteral("actionEditGroup"));
+    QVERIFY(editGroupAction);
+
+    bool editDialogHandled = false;
+    handleNextModalDialog([&editDialogHandled](QDialog* dlg) {
+        editDialogHandled = true;
+        auto* nameEdit = dlg->findChild<QLineEdit*>(QStringLiteral("groupNameEdit"));
+        auto* saveBtn = dlg->findChild<QPushButton*>(QStringLiteral("groupSaveButton"));
+        QVERIFY(nameEdit && saveBtn);
+        nameEdit->setText(QStringLiteral("Wealth"));
+        saveBtn->click();
+    });
+    groupMenu->close();
+    editGroupAction->trigger();
+    QApplication::processEvents();
+    QVERIFY(editDialogHandled);
+
+    auto* wealthItem = findSidebarItem(groups, QStringLiteral("Wealth"));
+    QVERIFY(wealthItem);
+
+    // 4. Recycle "Wealth" (plus Payroll Portal inside it) via groupTree context menu
+    groups->expandAll();
+    groups->scrollToItem(wealthItem);
+    QApplication::processEvents();
+    const auto wealthRect = groups->visualItemRect(wealthItem);
+    QVERIFY(!wealthRect.isEmpty());
+    QCOMPARE(groups->itemAt(wealthRect.center()), wealthItem);
+
+    emit groups->customContextMenuRequested(wealthRect.center());
+    groupMenu = groups->findChild<QMenu*>(QStringLiteral("groupContextMenu"));
+    QVERIFY(groupMenu);
+    auto* deleteGroupAction = groupMenu->findChild<QAction*>(QStringLiteral("actionDeleteGroup"));
+    QVERIFY(deleteGroupAction);
+
+    bool deleteBoxHandled = false;
+    handleNextMessageBox([&deleteBoxHandled](QMessageBox* box) {
+        deleteBoxHandled = true;
+        box->button(QMessageBox::Yes)->click();
+    });
+    groupMenu->close();
+    deleteGroupAction->trigger();
+    QApplication::processEvents();
+    QVERIFY(deleteBoxHandled);
+
+    auto* binItem = findSidebarItem(groups, QStringLiteral("Recycle Bin"));
+    QVERIFY(binItem);
+    QCOMPARE(binItem->data(0, ModernTheme::CountRole).toInt(), 1);
+    QCOMPARE(binItem->childCount(), 1);
+    QCOMPARE(binItem->child(0)->text(0), QStringLiteral("Wealth"));
+
+    // 5. Empty Recycle Bin via Recycle Bin context menu
+    groups->expandAll();
+    groups->scrollToItem(binItem);
+    QApplication::processEvents();
+    const auto binRect = groups->visualItemRect(binItem);
+    QVERIFY(!binRect.isEmpty());
+    QCOMPARE(groups->itemAt(binRect.center()), binItem);
+
+    emit groups->customContextMenuRequested(binRect.center());
+    groupMenu = groups->findChild<QMenu*>(QStringLiteral("groupContextMenu"));
+    QVERIFY(groupMenu);
+    auto* emptyAction = groupMenu->findChild<QAction*>(QStringLiteral("actionEmptyRecycleBin"));
+    QVERIFY(emptyAction && emptyAction->isEnabled());
+
+    bool emptyBoxHandled = false;
+    handleNextMessageBox([&emptyBoxHandled](QMessageBox* box) {
+        emptyBoxHandled = true;
+        box->button(QMessageBox::Yes)->click();
+    });
+    groupMenu->close();
+    emptyAction->trigger();
+    QApplication::processEvents();
+    QVERIFY(emptyBoxHandled);
+
+    binItem = findSidebarItem(groups, QStringLiteral("Recycle Bin"));
+    QVERIFY(binItem);
+    QCOMPARE(binItem->data(0, ModernTheme::CountRole).toInt(), 0);
+    QVERIFY(!findSidebarItem(groups, QStringLiteral("Wealth")));
+
+    // 6. Save and verify persistence
+    auto* saveDb = m_window->findChild<QPushButton*>(QStringLiteral("saveButton"));
+    QVERIFY(saveDb && saveDb->isEnabled());
+    saveDb->click();
+    QApplication::processEvents();
+
+    Database reopened;
+    QString err;
+    QVERIFY2(reopened.open(path, m_key, &err), qPrintable(err));
+    QVERIFY(reopened.rootGroup()->findGroupByPath(QStringLiteral("/Work")) != nullptr);
+    QVERIFY(reopened.rootGroup()->findGroupByPath(QStringLiteral("/Wealth")) == nullptr);
+    QVERIFY(reopened.rootGroup()->findEntryByPath(QStringLiteral("/Work/Payroll Portal")) == nullptr);
 }
 
 #include "TestModernGui.moc"

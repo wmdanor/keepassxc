@@ -119,7 +119,17 @@ private:
     void restoreEntry(const QUuid& id);
     void deleteOrRecycleEntry(const QUuid& id);
     void openEntryUrl(const QUuid& id);
+    void moveEntryToGroup(const QUuid& entryId, const QUuid& targetGroupId);
+    void populateMoveEntryMenu(QMenu* menu, const QUuid& entryId, const QUuid& currentGroupId);
     void showEntryContextMenu(const QPoint& pos);
+
+    void createGroupInteractive(const QUuid& parentGroupId = {});
+    void editGroupInteractive(const QUuid& groupId);
+    void moveGroupInteractive(const QUuid& groupId);
+    void restoreGroup(const QUuid& groupId);
+    void deleteOrRecycleGroup(const QUuid& groupId);
+    void emptyRecycleBin();
+    void showGroupContextMenu(const QPoint& pos);
 
     VaultSession m_session;
     QString m_path;
@@ -175,6 +185,7 @@ private:
     QPushButton* m_unlockButton = nullptr;
     QPushButton* m_lockButton = nullptr;
     QPushButton* m_saveButton = nullptr;
+    QPushButton* m_newGroupButton = nullptr;
     QPushButton* m_newEntryButton = nullptr;
     QPushButton* m_newTemplateButton = nullptr;
     QMenu* m_newTemplateMenu = nullptr;

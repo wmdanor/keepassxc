@@ -43,11 +43,14 @@ class EntryEditorWidget : public QWidget
 
 public:
     EntryEditorWidget(const VaultSession::EntryDetails& details,
+                      const QList<VaultSession::GroupItem>& groups,
                       const QStringList& vaultTags,
                       const QList<VaultSession::TemplateInfo>& templates,
                       bool autoSave,
                       QWidget* parent = nullptr);
-    EntryEditorWidget(const QString& targetGroupName,
+    EntryEditorWidget(const QUuid& targetGroupId,
+                      const QString& targetGroupName,
+                      const QList<VaultSession::GroupItem>& groups,
                       const QString& defaultUserName,
                       const QStringList& vaultTags,
                       const QList<VaultSession::TemplateInfo>& templates,
@@ -57,6 +60,7 @@ public:
 
     bool isNewEntry() const;
     bool isDirty() const;
+    QUuid selectedGroupId() const;
     VaultSession::EntryEdit buildEdit() const;
 
     void focusTitle();
@@ -99,6 +103,9 @@ private:
                 const VaultSession::TotpInfo& totp,
                 const QStringList& entryTags,
                 const QStringList& vaultTags,
+                const QList<VaultSession::GroupItem>& groups,
+                const QUuid& initialGroupId,
+                bool canChangeGroup,
                 const QList<VaultSession::TemplateInfo>& templates,
                 const QString& initialTemplateId,
                 bool autoSave);
@@ -116,6 +123,7 @@ private:
     bool m_tagsChanged = false;
     bool m_templateChanged = false;
     bool m_hasLoginValues = false;
+    QUuid m_initialGroupId;
     QString m_defaultUserName;
     QString m_selectedTemplateId;
     QList<VaultSession::TemplateInfo> m_templates;
@@ -127,6 +135,7 @@ private:
 
     QScrollArea* m_scroll = nullptr;
     QLabel* m_errorLabel = nullptr;
+    QComboBox* m_groupCombo = nullptr;
     QComboBox* m_templateCombo = nullptr;
     QWidget* m_templateFieldsHost = nullptr;
     QFormLayout* m_templateFieldsLayout = nullptr;

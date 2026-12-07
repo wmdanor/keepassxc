@@ -241,6 +241,7 @@ namespace
 } // namespace
 
 EntryEditorWidget::EntryEditorWidget(const VaultSession::EntryDetails& details,
+                                     const QList<VaultSession::GroupItem>& groups,
                                      const QStringList& vaultTags,
                                      const QList<VaultSession::TemplateInfo>& templates,
                                      bool autoSave,
@@ -260,12 +261,17 @@ EntryEditorWidget::EntryEditorWidget(const VaultSession::EntryDetails& details,
            details.totp,
            details.tags,
            vaultTags,
+           groups,
+           details.groupId,
+           !details.recycled,
            templates,
            initialTemplateId,
            autoSave);
 }
 
-EntryEditorWidget::EntryEditorWidget(const QString& targetGroupName,
+EntryEditorWidget::EntryEditorWidget(const QUuid& targetGroupId,
+                                     const QString& targetGroupName,
+                                     const QList<VaultSession::GroupItem>& groups,
                                      const QString& defaultUserName,
                                      const QStringList& vaultTags,
                                      const QList<VaultSession::TemplateInfo>& templates,
@@ -292,6 +298,9 @@ EntryEditorWidget::EntryEditorWidget(const QString& targetGroupName,
            {},
            {},
            vaultTags,
+           groups,
+           targetGroupId,
+           true,
            templates,
            initialTemplateId,
            autoSave);
@@ -304,11 +313,15 @@ void EntryEditorWidget::initUi(const QString& heading,
                                const VaultSession::TotpInfo& totp,
                                const QStringList& entryTags,
                                const QStringList& vaultTags,
+                               const QList<VaultSession::GroupItem>& groups,
+                               const QUuid& initialGroupId,
+                               bool canChangeGroup,
                                const QList<VaultSession::TemplateInfo>& templates,
                                const QString& initialTemplateId,
                                bool autoSave)
 {
     m_initialStrength = initialStrength;
+    m_initialGroupId = initialGroupId;
     m_templates = templates;
     m_selectedTemplateId = initialTemplateId;
 
@@ -398,6 +411,33 @@ void EntryEditorWidget::initUi(const QString& heading,
             break;
         }
     }
+
+    m_groupCombo = new QComboBox(topFormHost);
+    m_groupCombo->setObjectName(QStringLiteral("editorGroupCombo"));
+    QHash<QUuid, QString> pathById;
+    for (const auto& group : groups) {
+        if (group.isRecycleBin || group.isRecycled) {
+            continue;
+        }
+        const auto parentPath = pathById.value(group.parent);
+        const auto fullPath = parentPath.isEmpty() ? group.name : QStringLiteral("%1 / %2").arg(parentPath, group.name);
+        pathById.insert(group.id, fullPath);
+        m_groupCombo->addItem(fullPath, group.id);
+    }
+    if (!initialGroupId.isNull()) {
+        const int groupIdx = m_groupCombo->findData(initialGroupId);
+        if (groupIdx >= 0) {
+            m_groupCombo->setCurrentIndex(groupIdx);
+        } else if (!canChangeGroup) {
+            m_groupCombo->addItem(tr("Recycle Bin"), initialGroupId);
+            m_groupCombo->setCurrentIndex(m_groupCombo->count() - 1);
+        }
+    }
+    m_groupCombo->setEnabled(canChangeGroup && m_groupCombo->count() > 0);
+    if (!canChangeGroup) {
+        m_groupCombo->setToolTip(tr("Restore entry from Recycle Bin to change its group."));
+    }
+    topForm->addRow(makeLabel(tr("Group"), topFormHost, QStringLiteral("fieldLabel")), m_groupCombo);
 
     m_templateCombo = new QComboBox(topFormHost);
     m_templateCombo->setObjectName(QStringLiteral("editorTemplateCombo"));
@@ -619,6 +659,11 @@ void EntryEditorWidget::initUi(const QString& heading,
     saveShortcut->setContext(Qt::WidgetWithChildrenShortcut);
     connect(saveShortcut, &QShortcut::activated, this, &EntryEditorWidget::saveRequested);
 
+    connect(m_groupCombo, &QComboBox::currentIndexChanged, this, [this] {
+        if (m_groupCombo->currentData().toUuid() != m_initialGroupId) {
+            markDirty();
+        }
+    });
     connect(m_templateCombo, &QComboBox::currentIndexChanged, this, [this] {
         for (const auto& row : m_templateRows) {
             if (row.type == VaultSession::FieldType::Divider || row.originallyProtected) {
@@ -1072,11 +1117,22 @@ bool EntryEditorWidget::isDirty() const
     return m_dirty || m_customFields->isDirty();
 }
 
+QUuid EntryEditorWidget::selectedGroupId() const
+{
+    return m_groupCombo ? m_groupCombo->currentData().toUuid() : m_initialGroupId;
+}
+
 VaultSession::EntryEdit EntryEditorWidget::buildEdit() const
 {
     VaultSession::EntryEdit edit;
     if ((m_isNew && !m_selectedTemplateId.isEmpty()) || m_templateChanged) {
         edit.templateId = m_selectedTemplateId;
+    }
+    if (!m_isNew && m_groupCombo && m_groupCombo->isEnabled()) {
+        const auto chosenGroup = m_groupCombo->currentData().toUuid();
+        if (!chosenGroup.isNull() && chosenGroup != m_initialGroupId) {
+            edit.groupId = chosenGroup;
+        }
     }
 
     for (const auto& row : m_standardRows) {

@@ -25,6 +25,7 @@
 #include "core/Config.h"
 #include "core/Database.h"
 #include "core/EntryAttributes.h"
+#include "core/Group.h"
 #include "core/InactivityTimer.h"
 #include "core/Metadata.h"
 #include "core/Tools.h"
@@ -43,6 +44,9 @@
 #include <QDesktopServices>
 #include <QDialog>
 #include <QDir>
+#include <QDragEnterEvent>
+#include <QDragMoveEvent>
+#include <QDropEvent>
 #include <QFile>
 #include <QFileDialog>
 #include <QFileInfo>
@@ -57,7 +61,9 @@
 #include <QLocale>
 #include <QMenu>
 #include <QMessageBox>
+#include <QMimeData>
 #include <QPainter>
+#include <QPlainTextEdit>
 #include <QPointer>
 #include <QProcess>
 #include <QProgressBar>
@@ -66,21 +72,25 @@
 #include <QScrollArea>
 #include <QShortcut>
 #include <QSignalBlocker>
+#include <QSpinBox>
 #include <QSplitter>
 #include <QStackedWidget>
 #include <QStatusBar>
 #include <QStyle>
 #include <QStyleOption>
+#include <QTimer>
 #include <QTreeWidget>
 #include <QUrl>
 #include <QVBoxLayout>
 #include <QWindow>
 
 #include <algorithm>
+#include <functional>
 
 namespace
 {
     const auto MaskedPlaceholder = QStringLiteral("••••");
+    constexpr const char* EntryUuidMimeType = "application/x-keepassxc-entry-uuid";
 
     class WrappingLabel final : public QLabel
     {
@@ -295,6 +305,145 @@ namespace
         }
         return entry.groupName;
     }
+
+    class EntryDragListWidget final : public QListWidget
+    {
+    public:
+        explicit EntryDragListWidget(QWidget* parent = nullptr)
+            : QListWidget(parent)
+        {
+            setDragEnabled(true);
+            setDragDropMode(QAbstractItemView::DragOnly);
+            setDefaultDropAction(Qt::MoveAction);
+        }
+
+    protected:
+        QStringList mimeTypes() const override
+        {
+            return {QLatin1String(EntryUuidMimeType)};
+        }
+
+        QMimeData* mimeData(const QList<QListWidgetItem*>& items) const override
+        {
+            if (items.isEmpty()) {
+                return nullptr;
+            }
+            const auto id = items.first()->data(Qt::UserRole).toUuid();
+            if (id.isNull()) {
+                return nullptr;
+            }
+            auto* data = new QMimeData;
+            data->setData(QLatin1String(EntryUuidMimeType), id.toString(QUuid::WithoutBraces).toUtf8());
+            return data;
+        }
+    };
+
+    class GroupDropTreeWidget final : public QTreeWidget
+    {
+    public:
+        using DropCallback = std::function<void(const QUuid&, const QUuid&, bool)>;
+
+        explicit GroupDropTreeWidget(QWidget* parent = nullptr)
+            : QTreeWidget(parent)
+        {
+            setAcceptDrops(true);
+            setDragDropMode(QAbstractItemView::DropOnly);
+            setDropIndicatorShown(true);
+        }
+
+        void setDropCallback(DropCallback callback)
+        {
+            m_onDrop = std::move(callback);
+        }
+
+    protected:
+        QStringList mimeTypes() const override
+        {
+            return {QLatin1String(EntryUuidMimeType)};
+        }
+
+        Qt::DropActions supportedDropActions() const override
+        {
+            return Qt::MoveAction | Qt::CopyAction;
+        }
+
+        void dragEnterEvent(QDragEnterEvent* event) override
+        {
+            if (event->mimeData() && event->mimeData()->hasFormat(QLatin1String(EntryUuidMimeType))) {
+                event->acceptProposedAction();
+            } else {
+                event->ignore();
+            }
+        }
+
+        void dragMoveEvent(QDragMoveEvent* event) override
+        {
+            if (!event->mimeData() || !event->mimeData()->hasFormat(QLatin1String(EntryUuidMimeType))) {
+                event->ignore();
+                return;
+            }
+            auto* target = itemAt(event->position().toPoint());
+            if (!canDropOnItem(target)) {
+                event->ignore();
+                return;
+            }
+            event->acceptProposedAction();
+        }
+
+        void dropEvent(QDropEvent* event) override
+        {
+            if (!event->mimeData() || !event->mimeData()->hasFormat(QLatin1String(EntryUuidMimeType))) {
+                event->ignore();
+                return;
+            }
+            auto* target = itemAt(event->position().toPoint());
+            if (!canDropOnItem(target)) {
+                event->ignore();
+                return;
+            }
+            const auto entryId =
+                QUuid::fromString(QString::fromUtf8(event->mimeData()->data(QLatin1String(EntryUuidMimeType))));
+            if (entryId.isNull()) {
+                event->ignore();
+                return;
+            }
+            const auto smart =
+                static_cast<VaultSession::SmartFilter>(target->data(0, ModernTheme::SmartFilterRole).toInt());
+            const bool toBin = (smart == VaultSession::SmartFilter::RecycleBin);
+            const auto targetGroupId = toBin ? QUuid() : target->data(0, Qt::UserRole).toUuid();
+            event->acceptProposedAction();
+            if (m_onDrop) {
+                QPointer<QTreeWidget> guard(this);
+                auto cb = m_onDrop;
+                QTimer::singleShot(0, this, [guard, cb, entryId, targetGroupId, toBin]() {
+                    if (guard) {
+                        cb(entryId, targetGroupId, toBin);
+                    }
+                });
+            }
+        }
+
+    private:
+        bool canDropOnItem(const QTreeWidgetItem* item) const
+        {
+            if (!item) {
+                return false;
+            }
+            const auto kind = static_cast<ModernTheme::SidebarKind>(item->data(0, ModernTheme::KindRole).toInt());
+            if (kind == ModernTheme::SidebarKind::Group) {
+                return !item->data(0, ModernTheme::RecycledRole).toBool()
+                       && !item->data(0, Qt::UserRole).toUuid().isNull();
+            }
+            if (kind == ModernTheme::SidebarKind::SmartFilter) {
+                const auto smart =
+                    static_cast<VaultSession::SmartFilter>(item->data(0, ModernTheme::SmartFilterRole).toInt());
+                return smart == VaultSession::SmartFilter::RecycleBin;
+            }
+            return false;
+        }
+
+        DropCallback m_onDrop;
+    };
 } // namespace
 
 ModernWindow::ModernWindow(bool allowScreenCapture)
@@ -811,17 +960,38 @@ QWidget* ModernWindow::createVaultPage()
     auto* navLayout = new QVBoxLayout(navigation);
     navLayout->setContentsMargins(0, 0, 6, 0);
     navLayout->setSpacing(6);
-    navLayout->addWidget(label(tr("Vault"), navigation, QStringLiteral("paneTitle")));
 
-    m_groups = new QTreeWidget(navigation);
+    auto* navHeader = new QHBoxLayout;
+    navHeader->setSpacing(6);
+    navHeader->addWidget(label(tr("Vault"), navigation, QStringLiteral("paneTitle")), 1);
+    m_newGroupButton = new QPushButton(tr("+ Group"), navigation);
+    m_newGroupButton->setObjectName(QStringLiteral("newGroupButton"));
+    m_newGroupButton->setProperty("role", QStringLiteral("subtleAction"));
+    m_newGroupButton->setToolTip(tr("Create a new group"));
+    navHeader->addWidget(m_newGroupButton);
+    navLayout->addLayout(navHeader);
+
+    auto* dropGroups = new GroupDropTreeWidget(navigation);
+    m_groups = dropGroups;
     m_groups->setObjectName(QStringLiteral("groupTree"));
     m_groups->setHeaderHidden(true);
     m_groups->setTextElideMode(Qt::ElideRight);
     m_groups->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    m_groups->setContextMenuPolicy(Qt::CustomContextMenu);
     m_groups->setRootIsDecorated(true);
     m_groups->setIndentation(14);
     m_groups->setMouseTracking(true);
     m_groups->setItemDelegate(new SidebarDelegate(m_groups));
+    dropGroups->setDropCallback([this](const QUuid& entryId, const QUuid& targetGroupId, bool toBin) {
+        if (!m_session.isUnlocked() || !m_session.canEdit() || m_session.isBusy() || !confirmDiscardDraft()) {
+            return;
+        }
+        if (toBin) {
+            deleteOrRecycleEntry(entryId);
+        } else {
+            moveEntryToGroup(entryId, targetGroupId);
+        }
+    });
     navLayout->addWidget(m_groups, 1);
 
     auto* listPane = new QWidget(splitter);
@@ -892,7 +1062,7 @@ QWidget* ModernWindow::createVaultPage()
     filterRow->addWidget(m_sortCombo);
     listLayout->addLayout(filterRow);
 
-    m_entries = new QListWidget(listPane);
+    m_entries = new EntryDragListWidget(listPane);
     m_entries->setObjectName(QStringLiteral("entryList"));
     m_entries->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
     m_entries->setContextMenuPolicy(Qt::CustomContextMenu);
@@ -922,6 +1092,8 @@ QWidget* ModernWindow::createVaultPage()
     splitter->setChildrenCollapsible(false);
 
     connect(m_groups, &QTreeWidget::currentItemChanged, this, &ModernWindow::onGroupChanged);
+    connect(m_groups, &QWidget::customContextMenuRequested, this, &ModernWindow::showGroupContextMenu);
+    connect(m_newGroupButton, &QPushButton::clicked, this, [this] { createGroupInteractive(); });
     connect(m_search, &QLineEdit::textChanged, this, [this] { updateEntries(); });
     connect(m_filterTotpButton, &QPushButton::toggled, this, [this] { updateEntries(); });
     connect(m_filterUrlButton, &QPushButton::toggled, this, [this] { updateEntries(); });
@@ -1290,6 +1462,7 @@ void ModernWindow::syncWithRemote(const QString& profileName)
     QScopedValueRollback<bool> syncGuard(m_syncing, true);
     m_syncButton->setEnabled(false);
     m_saveButton->setEnabled(false);
+    m_newGroupButton->setEnabled(false);
     m_newEntryButton->setEnabled(false);
     m_newTemplateButton->setEnabled(false);
 
@@ -1314,6 +1487,7 @@ void ModernWindow::syncWithRemote(const QString& profileName)
     if (m_session.isUnlocked()) {
         const bool editable = m_session.canEdit() && !m_session.isBusy();
         m_syncButton->setEnabled(editable);
+        m_newGroupButton->setEnabled(editable);
         m_newEntryButton->setEnabled(editable);
         m_newTemplateButton->setEnabled(editable);
         m_customIconCache.clear();
@@ -1345,6 +1519,7 @@ void ModernWindow::mergeFromDatabase()
     QScopedValueRollback<bool> syncGuard(m_syncing, true);
     m_syncButton->setEnabled(false);
     m_saveButton->setEnabled(false);
+    m_newGroupButton->setEnabled(false);
     m_newEntryButton->setEnabled(false);
     m_newTemplateButton->setEnabled(false);
 
@@ -1355,6 +1530,7 @@ void ModernWindow::mergeFromDatabase()
     if (m_session.isUnlocked()) {
         const bool editable = m_session.canEdit() && !m_session.isBusy();
         m_syncButton->setEnabled(editable);
+        m_newGroupButton->setEnabled(editable);
         m_newEntryButton->setEnabled(editable);
         m_newTemplateButton->setEnabled(editable);
         m_customIconCache.clear();
@@ -1604,6 +1780,15 @@ void ModernWindow::refreshGroups(const QUuid& selectGroupId)
 
     addSection(tr("Filters"));
     const auto stats = m_session.summary();
+    const auto allGroups = m_session.groups();
+    bool hasRecycledGroups = false;
+    for (const auto& group : allGroups) {
+        if (group.isRecycled) {
+            hasRecycledGroups = true;
+            break;
+        }
+    }
+
     addSmartItem(
         tr("All Items"), VaultSession::SmartFilter::AllItems, QStringLiteral("database-search"), stats.totalEntries);
     addSmartItem(
@@ -1613,14 +1798,15 @@ void ModernWindow::refreshGroups(const QUuid& selectGroupId)
         addSmartItem(
             tr("Expired"), VaultSession::SmartFilter::Expired, QStringLiteral("entry-expire"), stats.expiredEntries);
     }
-    if (m_session.recycleBinEnabled() || stats.recycledEntries > 0) {
-        addSmartItem(
+    QTreeWidgetItem* recycleBinItem = nullptr;
+    if (m_session.recycleBinEnabled() || stats.recycledEntries > 0 || hasRecycledGroups) {
+        recycleBinItem = addSmartItem(
             tr("Recycle Bin"), VaultSession::SmartFilter::RecycleBin, QStringLiteral("trash"), stats.recycledEntries);
     }
 
     addSection(tr("Groups"));
     QHash<QUuid, QTreeWidgetItem*> items;
-    for (const auto& group : m_session.groups()) {
+    for (const auto& group : allGroups) {
         if (group.isRecycleBin) {
             continue;
         }
@@ -1630,7 +1816,16 @@ void ModernWindow::refreshGroups(const QUuid& selectGroupId)
         item->setData(0, ModernTheme::KindRole, static_cast<int>(ModernTheme::SidebarKind::Group));
         item->setData(0, ModernTheme::SmartFilterRole, static_cast<int>(VaultSession::SmartFilter::None));
         item->setData(0, ModernTheme::CountRole, group.entryCount);
-        if (auto* parent = items.value(group.parent)) {
+        item->setData(0, ModernTheme::RecycledRole, group.isRecycled);
+        if (group.isRecycled) {
+            if (auto* parent = items.value(group.parent)) {
+                parent->addChild(item);
+            } else if (recycleBinItem) {
+                recycleBinItem->addChild(item);
+            } else {
+                m_groups->addTopLevelItem(item);
+            }
+        } else if (auto* parent = items.value(group.parent)) {
             parent->addChild(item);
         } else {
             m_groups->addTopLevelItem(item);
@@ -1795,6 +1990,7 @@ void ModernWindow::updateSession(bool unlocked)
     m_lockButton->setEnabled(unlocked);
     const bool canEdit = unlocked && m_session.canEdit() && !m_session.isBusy();
     m_syncButton->setEnabled(canEdit && !m_syncing);
+    m_newGroupButton->setEnabled(canEdit);
     m_newEntryButton->setEnabled(canEdit);
     m_newTemplateButton->setEnabled(canEdit);
     if (m_saveAsAction) {
@@ -1996,6 +2192,11 @@ void ModernWindow::updateDetail()
         auto* duplicateAction = moreMenu->addAction(icons()->icon(QStringLiteral("entry-clone")), tr("Duplicate"));
         duplicateAction->setEnabled(editable && !details.recycled);
         connect(duplicateAction, &QAction::triggered, this, [this, id] { duplicateEntry(id); });
+        auto* moveMenu = moreMenu->addMenu(icons()->icon(QStringLiteral("folder")), tr("Move to Group"));
+        moveMenu->setEnabled(editable && !details.recycled);
+        if (editable && !details.recycled) {
+            populateMoveEntryMenu(moveMenu, id, details.groupId);
+        }
         if (details.recycled) {
             auto* restoreAction = moreMenu->addAction(icons()->icon(QStringLiteral("entry-restore")), tr("Restore"));
             connect(restoreAction, &QAction::triggered, this, [this, id] { restoreEntry(id); });
@@ -2578,8 +2779,9 @@ void ModernWindow::startNewEntryWithTemplate(const QString& templateId)
         return;
     }
 
+    const auto allGroups = m_session.groups();
     QString targetGroupName;
-    for (const auto& group : m_session.groups()) {
+    for (const auto& group : allGroups) {
         if (group.id == targetGroupId) {
             targetGroupName = group.name;
             break;
@@ -2591,7 +2793,9 @@ void ModernWindow::startNewEntryWithTemplate(const QString& templateId)
     m_editingTargetGroupId = targetGroupId;
 
     const auto autoSave = config()->get(Config::AutoSaveAfterEveryChange).toBool();
-    auto* editor = new EntryEditorWidget(targetGroupName,
+    auto* editor = new EntryEditorWidget(targetGroupId,
+                                         targetGroupName,
+                                         allGroups,
                                          m_session.defaultUserName(),
                                          m_session.tags(),
                                          m_session.templates(),
@@ -2637,7 +2841,8 @@ void ModernWindow::startEditEntry(const QUuid& id, bool focusCustomFields)
     m_editingTargetGroupId = details.groupId;
 
     const auto autoSave = config()->get(Config::AutoSaveAfterEveryChange).toBool();
-    auto* editor = new EntryEditorWidget(details, m_session.tags(), m_session.templates(), autoSave, m_editorContainer);
+    auto* editor = new EntryEditorWidget(
+        details, m_session.groups(), m_session.tags(), m_session.templates(), autoSave, m_editorContainer);
     m_editor = editor;
     m_editorContainer->layout()->addWidget(editor);
     connect(editor, &EntryEditorWidget::saveRequested, this, &ModernWindow::commitEdit);
@@ -2665,7 +2870,8 @@ bool ModernWindow::commitEdit()
     const auto edit = m_editor->buildEdit();
     QString error;
     if (m_editor->isNewEntry()) {
-        const auto targetGroup = m_editingTargetGroupId;
+        const auto targetGroup =
+            m_editor->selectedGroupId().isNull() ? m_editingTargetGroupId : m_editor->selectedGroupId();
         const auto createdId = m_session.createEntry(targetGroup, edit, &error);
         if (createdId.isNull()) {
             m_editor->setError(error);
@@ -2902,6 +3108,48 @@ void ModernWindow::openEntryUrl(const QUuid& id)
     }
 }
 
+void ModernWindow::moveEntryToGroup(const QUuid& entryId, const QUuid& targetGroupId)
+{
+    if (!m_session.isUnlocked() || !m_session.canEdit() || m_session.isBusy() || entryId.isNull()
+        || targetGroupId.isNull() || !confirmDiscardDraft()) {
+        return;
+    }
+    QString error;
+    if (!m_session.moveEntry(entryId, targetGroupId, &error)) {
+        statusBar()->showMessage(error, 5000);
+        return;
+    }
+    refreshGroups();
+    updateEntries(entryId);
+    updateSaveAction();
+    if (config()->get(Config::AutoSaveAfterEveryChange).toBool()) {
+        save();
+    }
+}
+
+void ModernWindow::populateMoveEntryMenu(QMenu* menu, const QUuid& entryId, const QUuid& currentGroupId)
+{
+    if (!menu) {
+        return;
+    }
+    QHash<QUuid, QString> pathById;
+    for (const auto& group : m_session.groups()) {
+        if (group.isRecycleBin || group.isRecycled) {
+            continue;
+        }
+        const auto parentPath = pathById.value(group.parent);
+        const auto fullPath = parentPath.isEmpty() ? group.name : QStringLiteral("%1 / %2").arg(parentPath, group.name);
+        pathById.insert(group.id, fullPath);
+
+        const auto icon = resolveIcon(group.iconNumber, group.iconUuid, false, IconSize::Default);
+        auto* action = menu->addAction(QIcon(icon), fullPath);
+        action->setEnabled(group.id != currentGroupId);
+        connect(action, &QAction::triggered, this, [this, entryId, groupId = group.id] {
+            moveEntryToGroup(entryId, groupId);
+        });
+    }
+}
+
 void ModernWindow::showEntryContextMenu(const QPoint& pos)
 {
     auto* item = m_entries->itemAt(pos);
@@ -2919,21 +3167,24 @@ void ModernWindow::showEntryContextMenu(const QPoint& pos)
     const auto details = m_session.details(id);
     const auto editable = m_session.canEdit();
 
-    QMenu menu(m_entries);
-    auto* copyUser = menu.addAction(icons()->icon(QStringLiteral("username-copy")), tr("Copy username"));
+    auto* menu = new QMenu(m_entries);
+    menu->setObjectName(QStringLiteral("entryContextMenu"));
+    menu->setAttribute(Qt::WA_DeleteOnClose);
+
+    auto* copyUser = menu->addAction(icons()->icon(QStringLiteral("username-copy")), tr("Copy username"));
     copyUser->setEnabled(fieldHasValue(details, EntryAttributes::UserNameKey));
     connect(copyUser, &QAction::triggered, this, [this, id] {
         clipboard()->setText(m_session.fieldValue(id, EntryAttributes::UserNameKey));
     });
 
-    auto* copyPassword = menu.addAction(icons()->icon(QStringLiteral("password-copy")), tr("Copy password"));
+    auto* copyPassword = menu->addAction(icons()->icon(QStringLiteral("password-copy")), tr("Copy password"));
     copyPassword->setEnabled(fieldHasValue(details, EntryAttributes::PasswordKey));
     connect(copyPassword, &QAction::triggered, this, [this, id] {
         clipboard()->setText(m_session.fieldValue(id, EntryAttributes::PasswordKey));
     });
 
     if (details.totp.valid) {
-        auto* copyTotp = menu.addAction(icons()->icon(QStringLiteral("totp-copy")), tr("Copy one-time password"));
+        auto* copyTotp = menu->addAction(icons()->icon(QStringLiteral("totp-copy")), tr("Copy one-time password"));
         connect(copyTotp, &QAction::triggered, this, [this, id] {
             const auto code = m_session.totpCode(id);
             if (code.valid) {
@@ -2943,33 +3194,544 @@ void ModernWindow::showEntryContextMenu(const QPoint& pos)
     }
 
     if (fieldHasValue(details, EntryAttributes::URLKey)) {
-        auto* openUrl = menu.addAction(icons()->icon(QStringLiteral("web")), tr("Open URL"));
+        auto* openUrl = menu->addAction(icons()->icon(QStringLiteral("web")), tr("Open URL"));
         connect(openUrl, &QAction::triggered, this, [this, id] { openEntryUrl(id); });
     }
 
-    menu.addSeparator();
-    auto* editAction = menu.addAction(icons()->icon(QStringLiteral("entry-edit")), tr("Edit"));
+    menu->addSeparator();
+    auto* editAction = menu->addAction(icons()->icon(QStringLiteral("entry-edit")), tr("Edit"));
     editAction->setEnabled(editable);
     connect(editAction, &QAction::triggered, this, [this, id] { startEditEntry(id, false); });
 
-    auto* duplicateAction = menu.addAction(icons()->icon(QStringLiteral("entry-clone")), tr("Duplicate"));
+    auto* duplicateAction = menu->addAction(icons()->icon(QStringLiteral("entry-clone")), tr("Duplicate"));
     duplicateAction->setEnabled(editable && !details.recycled);
     connect(duplicateAction, &QAction::triggered, this, [this, id] { duplicateEntry(id); });
 
+    auto* moveMenu = menu->addMenu(icons()->icon(QStringLiteral("folder")), tr("Move to Group"));
+    moveMenu->setEnabled(editable && !details.recycled);
+    if (editable && !details.recycled) {
+        populateMoveEntryMenu(moveMenu, id, details.groupId);
+    }
+
     if (details.recycled) {
-        auto* restoreAction = menu.addAction(icons()->icon(QStringLiteral("entry-restore")), tr("Restore"));
+        auto* restoreAction = menu->addAction(icons()->icon(QStringLiteral("entry-restore")), tr("Restore"));
         restoreAction->setEnabled(editable);
         connect(restoreAction, &QAction::triggered, this, [this, id] { restoreEntry(id); });
     }
 
     const bool permanent = details.recycled || !m_session.recycleBinEnabled();
     auto* deleteAction =
-        menu.addAction(icons()->icon(permanent ? QStringLiteral("trash") : QStringLiteral("entry-delete")),
-                       permanent ? tr("Delete permanently…") : tr("Move to Recycle Bin"));
+        menu->addAction(icons()->icon(permanent ? QStringLiteral("trash") : QStringLiteral("entry-delete")),
+                        permanent ? tr("Delete permanently…") : tr("Move to Recycle Bin"));
     deleteAction->setEnabled(editable);
     connect(deleteAction, &QAction::triggered, this, [this, id] { deleteOrRecycleEntry(id); });
 
-    menu.exec(m_entries->viewport()->mapToGlobal(pos));
+    menu->popup(m_entries->viewport()->mapToGlobal(pos));
+}
+
+void ModernWindow::createGroupInteractive(const QUuid& parentGroupId)
+{
+    if (!m_session.isUnlocked() || !m_session.canEdit() || m_session.isBusy() || !confirmDiscardDraft()) {
+        return;
+    }
+
+    const auto preferredParent =
+        !parentGroupId.isNull() ? parentGroupId
+                                : (m_activeSmartFilter == VaultSession::SmartFilter::None ? m_currentGroupId : QUuid());
+    const auto targetParentId = m_session.defaultCreateGroup(preferredParent);
+    if (targetParentId.isNull()) {
+        return;
+    }
+
+    QDialog dlg(this);
+    dlg.setObjectName(QStringLiteral("groupEditDialog"));
+    dlg.setWindowTitle(tr("New Group"));
+    dlg.setMinimumWidth(380);
+    dlg.setStyleSheet(ModernTheme::buildStylesheet(ModernTheme::colors(palette())));
+
+    auto* layout = new QVBoxLayout(&dlg);
+    layout->setContentsMargins(18, 16, 18, 16);
+    layout->setSpacing(12);
+    layout->addWidget(label(tr("New Group"), &dlg, QStringLiteral("entryTitle")));
+
+    auto* form = new QFormLayout;
+    form->setRowWrapPolicy(QFormLayout::WrapAllRows);
+    form->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
+
+    auto* nameEdit = new QLineEdit(&dlg);
+    nameEdit->setObjectName(QStringLiteral("groupNameEdit"));
+    nameEdit->setPlaceholderText(tr("Group name"));
+    form->addRow(label(tr("Name"), &dlg, QStringLiteral("fieldLabel")), nameEdit);
+
+    auto* iconRow = new QHBoxLayout;
+    auto* iconPreview = new QLabel(&dlg);
+    iconPreview->setFixedSize(24, 24);
+    auto* iconSpin = new QSpinBox(&dlg);
+    iconSpin->setObjectName(QStringLiteral("groupIconSpin"));
+    iconSpin->setRange(0, std::max(0, databaseIcons()->count() - 1));
+    iconSpin->setValue(Group::DefaultIconNumber);
+    const auto updateIconPreview = [&](int idx) {
+        iconPreview->setPixmap(resolveIcon(idx, {}, false, IconSize::Medium).scaled(20, 20, Qt::KeepAspectRatio));
+    };
+    updateIconPreview(iconSpin->value());
+    connect(iconSpin, qOverload<int>(&QSpinBox::valueChanged), &dlg, updateIconPreview);
+    iconRow->addWidget(iconPreview);
+    iconRow->addWidget(iconSpin, 1);
+    form->addRow(label(tr("Icon"), &dlg, QStringLiteral("fieldLabel")), iconRow);
+
+    auto* notesEdit = new QPlainTextEdit(&dlg);
+    notesEdit->setObjectName(QStringLiteral("groupNotesEdit"));
+    notesEdit->setFixedHeight(84);
+    form->addRow(label(tr("Notes"), &dlg, QStringLiteral("fieldLabel")), notesEdit);
+    layout->addLayout(form);
+
+    auto* errorLabel = label({}, &dlg, QStringLiteral("infoText"));
+    errorLabel->setObjectName(QStringLiteral("groupDialogError"));
+    errorLabel->setVisible(false);
+    layout->addWidget(errorLabel);
+
+    auto* buttons = new QHBoxLayout;
+    buttons->addStretch();
+    auto* cancelBtn = new QPushButton(tr("Cancel"), &dlg);
+    cancelBtn->setObjectName(QStringLiteral("groupCancelButton"));
+    cancelBtn->setProperty("role", QStringLiteral("subtleAction"));
+    auto* okBtn = new QPushButton(tr("Create"), &dlg);
+    okBtn->setObjectName(QStringLiteral("groupSaveButton"));
+    okBtn->setProperty("role", QStringLiteral("primaryAction"));
+    okBtn->setDefault(true);
+    buttons->addWidget(cancelBtn);
+    buttons->addWidget(okBtn);
+    layout->addLayout(buttons);
+
+    connect(cancelBtn, &QPushButton::clicked, &dlg, &QDialog::reject);
+    connect(okBtn, &QPushButton::clicked, &dlg, [&] {
+        if (nameEdit->text().trimmed().isEmpty()) {
+            errorLabel->setText(tr("Group name cannot be empty."));
+            errorLabel->setVisible(true);
+            nameEdit->setFocus();
+            return;
+        }
+        dlg.accept();
+    });
+
+    nameEdit->setFocus();
+    if (dlg.exec() != QDialog::Accepted) {
+        return;
+    }
+
+    VaultSession::GroupEdit edit;
+    edit.name = nameEdit->text();
+    edit.notes = notesEdit->toPlainText();
+    edit.iconNumber = iconSpin->value();
+
+    QString error;
+    const auto createdId = m_session.createGroup(targetParentId, edit, &error);
+    if (createdId.isNull()) {
+        statusBar()->showMessage(error, 5000);
+        return;
+    }
+    refreshGroups(createdId);
+    updateEntries();
+    updateSaveAction();
+    if (config()->get(Config::AutoSaveAfterEveryChange).toBool()) {
+        save();
+    }
+}
+
+void ModernWindow::editGroupInteractive(const QUuid& groupId)
+{
+    if (!m_session.isUnlocked() || !m_session.canEdit() || m_session.isBusy() || groupId.isNull()
+        || !confirmDiscardDraft()) {
+        return;
+    }
+
+    const auto group = m_session.groupDetails(groupId);
+    if (group.id.isNull() || group.isRecycleBin) {
+        return;
+    }
+
+    QDialog dlg(this);
+    dlg.setObjectName(QStringLiteral("groupEditDialog"));
+    dlg.setWindowTitle(tr("Edit Group"));
+    dlg.setMinimumWidth(380);
+    dlg.setStyleSheet(ModernTheme::buildStylesheet(ModernTheme::colors(palette())));
+
+    auto* layout = new QVBoxLayout(&dlg);
+    layout->setContentsMargins(18, 16, 18, 16);
+    layout->setSpacing(12);
+    layout->addWidget(label(tr("Edit Group"), &dlg, QStringLiteral("entryTitle")));
+
+    auto* form = new QFormLayout;
+    form->setRowWrapPolicy(QFormLayout::WrapAllRows);
+    form->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
+
+    auto* nameEdit = new QLineEdit(group.name, &dlg);
+    nameEdit->setObjectName(QStringLiteral("groupNameEdit"));
+    form->addRow(label(tr("Name"), &dlg, QStringLiteral("fieldLabel")), nameEdit);
+
+    bool iconModified = false;
+    auto* iconRow = new QHBoxLayout;
+    auto* iconPreview = new QLabel(&dlg);
+    iconPreview->setFixedSize(24, 24);
+    auto* iconSpin = new QSpinBox(&dlg);
+    iconSpin->setObjectName(QStringLiteral("groupIconSpin"));
+    iconSpin->setRange(0, std::max(0, databaseIcons()->count() - 1));
+    iconSpin->setValue(group.iconNumber);
+    iconPreview->setPixmap(
+        resolveIcon(group.iconNumber, group.iconUuid, false, IconSize::Medium).scaled(20, 20, Qt::KeepAspectRatio));
+    connect(iconSpin, qOverload<int>(&QSpinBox::valueChanged), &dlg, [&](int idx) {
+        iconModified = true;
+        iconPreview->setPixmap(resolveIcon(idx, {}, false, IconSize::Medium).scaled(20, 20, Qt::KeepAspectRatio));
+    });
+    iconRow->addWidget(iconPreview);
+    iconRow->addWidget(iconSpin, 1);
+    form->addRow(label(tr("Icon"), &dlg, QStringLiteral("fieldLabel")), iconRow);
+
+    auto* notesEdit = new QPlainTextEdit(group.notes, &dlg);
+    notesEdit->setObjectName(QStringLiteral("groupNotesEdit"));
+    notesEdit->setFixedHeight(84);
+    form->addRow(label(tr("Notes"), &dlg, QStringLiteral("fieldLabel")), notesEdit);
+    layout->addLayout(form);
+
+    auto* errorLabel = label({}, &dlg, QStringLiteral("infoText"));
+    errorLabel->setObjectName(QStringLiteral("groupDialogError"));
+    errorLabel->setVisible(false);
+    layout->addWidget(errorLabel);
+
+    auto* buttons = new QHBoxLayout;
+    buttons->addStretch();
+    auto* cancelBtn = new QPushButton(tr("Cancel"), &dlg);
+    cancelBtn->setObjectName(QStringLiteral("groupCancelButton"));
+    cancelBtn->setProperty("role", QStringLiteral("subtleAction"));
+    auto* okBtn = new QPushButton(tr("Save"), &dlg);
+    okBtn->setObjectName(QStringLiteral("groupSaveButton"));
+    okBtn->setProperty("role", QStringLiteral("primaryAction"));
+    okBtn->setDefault(true);
+    buttons->addWidget(cancelBtn);
+    buttons->addWidget(okBtn);
+    layout->addLayout(buttons);
+
+    connect(cancelBtn, &QPushButton::clicked, &dlg, &QDialog::reject);
+    connect(okBtn, &QPushButton::clicked, &dlg, [&] {
+        if (nameEdit->text().trimmed().isEmpty()) {
+            errorLabel->setText(tr("Group name cannot be empty."));
+            errorLabel->setVisible(true);
+            nameEdit->setFocus();
+            return;
+        }
+        dlg.accept();
+    });
+
+    nameEdit->setFocus();
+    nameEdit->selectAll();
+    if (dlg.exec() != QDialog::Accepted) {
+        return;
+    }
+
+    VaultSession::GroupEdit edit;
+    edit.name = nameEdit->text();
+    edit.notes = notesEdit->toPlainText();
+    if (iconModified) {
+        edit.iconNumber = iconSpin->value();
+    }
+
+    QString error;
+    if (!m_session.updateGroup(groupId, edit, &error)) {
+        statusBar()->showMessage(error, 5000);
+        return;
+    }
+    refreshGroups();
+    updateEntries(m_currentEntryId);
+    updateSaveAction();
+    if (config()->get(Config::AutoSaveAfterEveryChange).toBool()) {
+        save();
+    }
+}
+
+void ModernWindow::moveGroupInteractive(const QUuid& groupId)
+{
+    if (!m_session.isUnlocked() || !m_session.canEdit() || m_session.isBusy() || groupId.isNull()
+        || !confirmDiscardDraft()) {
+        return;
+    }
+
+    const auto group = m_session.groupDetails(groupId);
+    if (!group.canDelete || group.isRecycled) {
+        return;
+    }
+
+    QSet<QUuid> excluded{groupId};
+    const auto allGroups = m_session.groups();
+    for (const auto& candidate : allGroups) {
+        if (excluded.contains(candidate.parent)) {
+            excluded.insert(candidate.id);
+        }
+    }
+
+    QDialog dlg(this);
+    dlg.setObjectName(QStringLiteral("groupMoveDialog"));
+    dlg.setWindowTitle(tr("Move Group"));
+    dlg.setMinimumWidth(360);
+    dlg.setStyleSheet(ModernTheme::buildStylesheet(ModernTheme::colors(palette())));
+
+    auto* layout = new QVBoxLayout(&dlg);
+    layout->setContentsMargins(18, 16, 18, 16);
+    layout->setSpacing(12);
+    layout->addWidget(label(tr("Move \"%1\"").arg(group.name), &dlg, QStringLiteral("entryTitle")));
+
+    auto* form = new QFormLayout;
+    form->setRowWrapPolicy(QFormLayout::WrapAllRows);
+    form->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
+    auto* targetCombo = new QComboBox(&dlg);
+    targetCombo->setObjectName(QStringLiteral("groupMoveCombo"));
+    QHash<QUuid, QString> pathById;
+    for (const auto& candidate : allGroups) {
+        if (candidate.isRecycleBin || candidate.isRecycled) {
+            continue;
+        }
+        const auto parentPath = pathById.value(candidate.parent);
+        const auto fullPath =
+            parentPath.isEmpty() ? candidate.name : QStringLiteral("%1 / %2").arg(parentPath, candidate.name);
+        pathById.insert(candidate.id, fullPath);
+        if (!excluded.contains(candidate.id)) {
+            targetCombo->addItem(fullPath, candidate.id);
+        }
+    }
+    if (const int idx = targetCombo->findData(group.parent); idx >= 0) {
+        targetCombo->setCurrentIndex(idx);
+    }
+    form->addRow(label(tr("Destination parent"), &dlg, QStringLiteral("fieldLabel")), targetCombo);
+    layout->addLayout(form);
+
+    auto* buttons = new QHBoxLayout;
+    buttons->addStretch();
+    auto* cancelBtn = new QPushButton(tr("Cancel"), &dlg);
+    cancelBtn->setObjectName(QStringLiteral("groupMoveCancel"));
+    cancelBtn->setProperty("role", QStringLiteral("subtleAction"));
+    auto* moveBtn = new QPushButton(tr("Move"), &dlg);
+    moveBtn->setObjectName(QStringLiteral("groupMoveConfirm"));
+    moveBtn->setProperty("role", QStringLiteral("primaryAction"));
+    moveBtn->setEnabled(targetCombo->count() > 0);
+    moveBtn->setDefault(true);
+    buttons->addWidget(cancelBtn);
+    buttons->addWidget(moveBtn);
+    layout->addLayout(buttons);
+
+    connect(cancelBtn, &QPushButton::clicked, &dlg, &QDialog::reject);
+    connect(moveBtn, &QPushButton::clicked, &dlg, &QDialog::accept);
+    if (dlg.exec() != QDialog::Accepted || targetCombo->count() == 0) {
+        return;
+    }
+
+    QString error;
+    if (!m_session.moveGroup(groupId, targetCombo->currentData().toUuid(), &error)) {
+        statusBar()->showMessage(error, 5000);
+        return;
+    }
+    refreshGroups(groupId);
+    updateEntries();
+    updateSaveAction();
+    if (config()->get(Config::AutoSaveAfterEveryChange).toBool()) {
+        save();
+    }
+}
+
+void ModernWindow::restoreGroup(const QUuid& groupId)
+{
+    if (!m_session.isUnlocked() || !m_session.canEdit() || m_session.isBusy() || groupId.isNull()
+        || !confirmDiscardDraft()) {
+        return;
+    }
+    QString error;
+    if (!m_session.restoreGroup(groupId, &error)) {
+        statusBar()->showMessage(error, 5000);
+        return;
+    }
+    refreshGroups(groupId);
+    updateEntries();
+    updateSaveAction();
+    if (config()->get(Config::AutoSaveAfterEveryChange).toBool()) {
+        save();
+    }
+}
+
+void ModernWindow::deleteOrRecycleGroup(const QUuid& groupId)
+{
+    if (!m_session.isUnlocked() || !m_session.canEdit() || m_session.isBusy() || m_confirming || groupId.isNull()
+        || !confirmDiscardDraft()) {
+        return;
+    }
+    const auto group = m_session.groupDetails(groupId);
+    if (!group.canDelete) {
+        return;
+    }
+
+    const bool permanent = group.isRecycled || !m_session.recycleBinEnabled();
+    QString error;
+    if (!permanent) {
+        QScopedValueRollback<bool> confirming(m_confirming, true);
+        const auto choice =
+            QMessageBox::question(this,
+                                  tr("Move Group to Recycle Bin"),
+                                  tr("Move \"%1\" and all its contents to the Recycle Bin?").arg(group.name),
+                                  QMessageBox::Yes | QMessageBox::Cancel,
+                                  QMessageBox::Cancel);
+        if (choice != QMessageBox::Yes) {
+            return;
+        }
+        if (m_activeSmartFilter == VaultSession::SmartFilter::None && m_currentGroupId == groupId) {
+            m_currentGroupId = group.parent;
+        }
+        if (!m_session.recycleGroup(groupId, &error)) {
+            statusBar()->showMessage(error, 5000);
+            return;
+        }
+    } else {
+        QScopedValueRollback<bool> confirming(m_confirming, true);
+        const auto choice = QMessageBox::warning(
+            this,
+            tr("Delete Group Permanently"),
+            tr("Permanently delete \"%1\" and all its entries? This cannot be undone.").arg(group.name),
+            QMessageBox::Yes | QMessageBox::Cancel,
+            QMessageBox::Cancel);
+        if (choice != QMessageBox::Yes) {
+            return;
+        }
+        if (m_activeSmartFilter == VaultSession::SmartFilter::None && m_currentGroupId == groupId) {
+            m_currentGroupId = group.parent;
+        }
+        if (!m_session.deleteGroupPermanently(groupId, &error)) {
+            statusBar()->showMessage(error, 5000);
+            return;
+        }
+    }
+
+    refreshGroups();
+    updateEntries();
+    updateSaveAction();
+    if (config()->get(Config::AutoSaveAfterEveryChange).toBool()) {
+        save();
+    }
+}
+
+void ModernWindow::emptyRecycleBin()
+{
+    if (!m_session.isUnlocked() || !m_session.canEdit() || m_session.isBusy() || m_confirming
+        || !confirmDiscardDraft()) {
+        return;
+    }
+    {
+        QScopedValueRollback<bool> confirming(m_confirming, true);
+        const auto choice =
+            QMessageBox::warning(this,
+                                 tr("Empty Recycle Bin"),
+                                 tr("Permanently delete everything in the Recycle Bin? This cannot be undone."),
+                                 QMessageBox::Yes | QMessageBox::Cancel,
+                                 QMessageBox::Cancel);
+        if (choice != QMessageBox::Yes) {
+            return;
+        }
+    }
+    QString error;
+    if (!m_session.emptyRecycleBin(&error)) {
+        statusBar()->showMessage(error, 5000);
+        return;
+    }
+    refreshGroups();
+    updateEntries();
+    updateSaveAction();
+    if (config()->get(Config::AutoSaveAfterEveryChange).toBool()) {
+        save();
+    }
+}
+
+void ModernWindow::showGroupContextMenu(const QPoint& pos)
+{
+    auto* item = m_groups->itemAt(pos);
+    if (!item || !m_session.isUnlocked() || m_session.isBusy()) {
+        return;
+    }
+    const auto kind = static_cast<ModernTheme::SidebarKind>(item->data(0, ModernTheme::KindRole).toInt());
+    if (kind == ModernTheme::SidebarKind::SectionHeader) {
+        return;
+    }
+    const auto editable = m_session.canEdit();
+
+    if (kind == ModernTheme::SidebarKind::SmartFilter) {
+        const auto smart = static_cast<VaultSession::SmartFilter>(item->data(0, ModernTheme::SmartFilterRole).toInt());
+        if (smart != VaultSession::SmartFilter::RecycleBin) {
+            return;
+        }
+        bool hasBinItems = m_session.summary().recycledEntries > 0;
+        if (!hasBinItems) {
+            for (const auto& group : m_session.groups()) {
+                if (group.isRecycled) {
+                    hasBinItems = true;
+                    break;
+                }
+            }
+        }
+        auto* menu = new QMenu(m_groups);
+        menu->setObjectName(QStringLiteral("groupContextMenu"));
+        menu->setAttribute(Qt::WA_DeleteOnClose);
+        auto* emptyAction = menu->addAction(icons()->icon(QStringLiteral("trash")), tr("Empty Recycle Bin…"));
+        emptyAction->setObjectName(QStringLiteral("actionEmptyRecycleBin"));
+        emptyAction->setEnabled(editable && m_session.recycleBinEnabled() && hasBinItems);
+        connect(emptyAction, &QAction::triggered, this, &ModernWindow::emptyRecycleBin);
+        menu->popup(m_groups->viewport()->mapToGlobal(pos));
+        return;
+    }
+
+    if (kind != ModernTheme::SidebarKind::Group) {
+        return;
+    }
+    const auto groupId = item->data(0, Qt::UserRole).toUuid();
+    const auto group = m_session.groupDetails(groupId);
+    if (group.id.isNull()) {
+        return;
+    }
+
+    auto* menu = new QMenu(m_groups);
+    menu->setObjectName(QStringLiteral("groupContextMenu"));
+    menu->setAttribute(Qt::WA_DeleteOnClose);
+    if (group.isRecycled) {
+        auto* restoreAction = menu->addAction(icons()->icon(QStringLiteral("entry-restore")), tr("Restore Group"));
+        restoreAction->setObjectName(QStringLiteral("actionRestoreGroup"));
+        restoreAction->setEnabled(editable);
+        connect(restoreAction, &QAction::triggered, this, [this, groupId] { restoreGroup(groupId); });
+
+        auto* deleteAction = menu->addAction(icons()->icon(QStringLiteral("trash")), tr("Delete Permanently…"));
+        deleteAction->setObjectName(QStringLiteral("actionDeleteGroup"));
+        deleteAction->setEnabled(editable);
+        connect(deleteAction, &QAction::triggered, this, [this, groupId] { deleteOrRecycleGroup(groupId); });
+    } else {
+        auto* newSubAction = menu->addAction(icons()->icon(QStringLiteral("folder")), tr("New Subgroup…"));
+        newSubAction->setObjectName(QStringLiteral("actionNewSubgroup"));
+        newSubAction->setEnabled(editable);
+        connect(newSubAction, &QAction::triggered, this, [this, groupId] { createGroupInteractive(groupId); });
+
+        auto* editAction = menu->addAction(icons()->icon(QStringLiteral("entry-edit")), tr("Edit Group…"));
+        editAction->setObjectName(QStringLiteral("actionEditGroup"));
+        editAction->setEnabled(editable);
+        connect(editAction, &QAction::triggered, this, [this, groupId] { editGroupInteractive(groupId); });
+
+        if (group.canDelete) {
+            auto* moveAction = menu->addAction(icons()->icon(QStringLiteral("folder")), tr("Move Group…"));
+            moveAction->setObjectName(QStringLiteral("actionMoveGroup"));
+            moveAction->setEnabled(editable);
+            connect(moveAction, &QAction::triggered, this, [this, groupId] { moveGroupInteractive(groupId); });
+
+            menu->addSeparator();
+            const bool permanent = !m_session.recycleBinEnabled();
+            auto* deleteAction =
+                menu->addAction(icons()->icon(permanent ? QStringLiteral("trash") : QStringLiteral("entry-delete")),
+                                permanent ? tr("Delete Permanently…") : tr("Move to Recycle Bin"));
+            deleteAction->setObjectName(QStringLiteral("actionDeleteGroup"));
+            deleteAction->setEnabled(editable);
+            connect(deleteAction, &QAction::triggered, this, [this, groupId] { deleteOrRecycleGroup(groupId); });
+        }
+    }
+    menu->popup(m_groups->viewport()->mapToGlobal(pos));
 }
 
 void ModernWindow::bringToFront()
