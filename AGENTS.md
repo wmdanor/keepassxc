@@ -1,34 +1,22 @@
 # Agent Development Guide
 
-This repository uses a two-branch stacked layout off `develop` so the minimal upstream-ready UI/theme switcher stays isolated from the experimental Modern GUI and agent tooling.
+This repository maintains all fork additions on a single feature branch, `feature/alternative-gui`, branched off upstream `develop` (`origin/develop`).
 
-## Stacked Branch Topology
+## Branch Topology & Upstream Hygiene
 
 ```text
-develop
-  └── feature/ui-switcher         # Upstream-clean C++/Qt changes ONLY
-        └── feature/alternative-gui   # Experimental Modern GUI + VaultSession + agent tooling
+origin/develop                # Upstream KeePassXC history (unchanged)
+  └── feature/alternative-gui # UI switcher + VaultSession + Modern GUI + agent tooling
 ```
 
-### Strict Separation Rules
-- **`feature/ui-switcher`** is the upstream PR candidate. Keep it strictly limited to C++/Qt UI & test code:
-  - `GuiFrontendRegistry` (`src/gui/GuiFrontend.{h,cpp}`), `Config::GUI_Interface`, and `Application::activeGuiInterface()`
-  - Settings General & Classic `View -> Interface` / `View -> Theme` switchers
-  - Shared dialog/icon null-`MainWindow` guards and runtime `BaseStyle::applicationStyleSheet()` theme-switch fix
-  - **NEVER** commit `src/gui2/`, `src/core/VaultSession.*`, `AGENTS.md`, or `scripts/dev/` onto `feature/ui-switcher`.
-- **`feature/alternative-gui`** stacks on top of `feature/ui-switcher` and holds:
-  - `AGENTS.md` and `scripts/dev/`
+### Maintenance Guidelines
+- **`feature/alternative-gui`** holds all fork changes:
+  - Runtime UI/theme switcher (`GuiFrontendRegistry` in `src/gui/GuiFrontend.{h,cpp}`, `Config::GUI_Interface`, Settings/View switchers, null-`MainWindow` guards, runtime `BaseStyle::applicationStyleSheet()` theme-switch fix)
   - Frontend-agnostic `VaultSession` & helpers (`src/core/VaultSession.{h,cpp}`, `src/core/DatabaseSave.h`, `tests/TestVaultSession.cpp`)
-  - The experimental Modern GUI (`src/gui2/*`, `keepassxc_gui_2` target, `tests/gui/TestModernGui.cpp`) registered via `registerModernFrontend()`.
-
-### Updating the Stack
-When adding or revising commits on `feature/ui-switcher`:
-```bash
-git checkout feature/alternative-gui
-git rebase feature/ui-switcher
-git push --force-with-lease origin feature/alternative-gui
-```
-Only use `--force-with-lease` on `feature/alternative-gui` after restacking; never force-push `develop` or rewrite shared upstream history.
+  - The Modern GUI (`src/gui2/*`, `keepassxc_gui_2` target, `tests/gui/TestModernGui.cpp`) registered via `registerModernFrontend()`
+  - `AGENTS.md`, `RELEASE_NOTES.md`, and `scripts/dev/`
+- Keep edits to existing upstream files minimal and isolated (never modify upstream `CHANGELOG.md`), so rebasing or merging upstream `origin/develop` updates and security fixes stays low-conflict.
+- Never rewrite shared upstream history on `develop`.
 
 ---
 
@@ -43,7 +31,7 @@ Only use `--force-with-lease` on `feature/alternative-gui` after restacking; nev
 | Xvfb GUI + CLI tests (excludes `testguifdosecrets` hang) | `./scripts/dev/test.sh gui` |
 | Config & `KEEPASSXC_GUI` smoke launches (`default_classic`, `config_modern`, `env_override_classic`) | `./scripts/dev/test.sh smoke` |
 | Full verification (`unit` + `gui` + `smoke`) | `./scripts/dev/test.sh all` |
-| Line-scoped format check against `feature/ui-switcher` | `./scripts/dev/format.sh --check --base feature/ui-switcher` |
+| Line-scoped format check (`HEAD` or `--base <commit>`) | `./scripts/dev/format.sh --check` |
 | Auto-format only your changed C++ lines | `./scripts/dev/format.sh` |
 | Capture headless Light/Dark Modern GUI screenshots (+ optional MP4/GIF) | `./scripts/dev/capture-modern.sh /tmp/modern-verify [--video]` |
 
@@ -52,7 +40,7 @@ Only use `--force-with-lease` on `feature/alternative-gui` after restacking; nev
 ## Architecture & Module Map
 
 - **`src/gui/GuiFrontend.{h,cpp}`**: Pluggable `GuiFrontendRegistry` (`classicId()`, `registerFrontend()`, `hasMultipleFrontends()`, `resolveId()`, `isOverriddenByEnv()`, `persistId()`). Hides Interface switcher UI automatically when only Classic is linked.
-- **`src/main.cpp`**: Registers Classic (`MainWindow`) and, on `feature/alternative-gui`, calls `registerModernFrontend()`; preserves `--config`, `--localconfig`, and `--allow-screencapture` across `RESTART_EXITCODE`.
+- **`src/main.cpp`**: Registers Classic (`MainWindow`) and Modern (`registerModernFrontend()`); preserves `--config`, `--localconfig`, and `--allow-screencapture` across `RESTART_EXITCODE`.
 - **`src/gui/Application.{h,cpp}` & `src/gui/styles/base/BaseStyle.{h,cpp}`**: Tracks `activeGuiInterface()`, applies font sizes, and applies `BaseStyle::applicationStyleSheet()` outside `QApplication::setStyle()`.
 - **`src/gui/MainWindow.{ui,h,cpp}` & `src/gui/ApplicationSettingsWidget.{h,cpp}`**: Classic `View -> Theme` / dynamic `View -> Interface` menus and Settings -> General dropdowns.
 - **`src/core/VaultSession.{h,cpp}` & `src/core/DatabaseSave.h`**: Frontend-agnostic vault unlock/save, search, TOTP, password generator, and shared DB operations (`Database::saveAs`, `EntrySearcher`).
@@ -89,9 +77,7 @@ Only use `--force-with-lease` on `feature/alternative-gui` after restacking; nev
 ## Versioning & Release Notes
 
 - Document releases and fork changes in [`RELEASE_NOTES.md`](RELEASE_NOTES.md) on `feature/alternative-gui`; never modify upstream [`CHANGELOG.md`](CHANGELOG.md).
-- Use annotated SemVer 2.0 prerelease tags matching each branch track:
-  - `2.8.0-ui-switcher.<N>` at verified tips of `feature/ui-switcher`
-  - `2.8.0-modern-gui.<N>` at verified tips of `feature/alternative-gui`
+- Use annotated SemVer 2.0 prerelease tags (`2.8.0-modern-gui.<N>`) at verified tips of `feature/alternative-gui`.
 - `CMakeLists.txt` automatically reads `git tag --points-at HEAD` when a tag contains `[0-9]+\.[0-9]+\.[0-9]+`, preserves `KEEPASSXC_BUILD_TYPE=Snapshot` due to the prerelease suffix, and strips `-.*$` for `KEEPASSXC_VERSION_CLEAN`.
 
 ---
@@ -99,7 +85,7 @@ Only use `--force-with-lease` on `feature/alternative-gui` after restacking; nev
 ## Definition of Done
 
 - [ ] Code compiles cleanly with `cmake --build build -j"$(nproc)"` with zero new warnings.
-- [ ] `./scripts/dev/format.sh --check` (or `--base feature/ui-switcher`) passes cleanly.
+- [ ] `./scripts/dev/format.sh --check` (or `--base <commit>`) passes cleanly.
 - [ ] `./scripts/dev/test.sh all` passes (`unit`, `gui` under Xvfb, and all 3 `smoke` launches).
 - [ ] For visual or layout edits in `src/gui2/`, run `./scripts/dev/capture-modern.sh /tmp/modern-verify` and visually inspect the affected Light/Dark PNGs.
-- [ ] `git status --short` is clean and changes are committed on the correct branch (`feature/ui-switcher` vs `feature/alternative-gui`).
+- [ ] `git status --short` is clean and changes are committed on `feature/alternative-gui`.

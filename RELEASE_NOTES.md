@@ -1,17 +1,16 @@
 # Release Notes
 
-This fork maintains two stacked feature tracks off KeePassXC `develop` (`2bc4c18`), each versioned with SemVer 2.0 prerelease tags:
+All fork additions live on a single active branch, `feature/alternative-gui`, off upstream KeePassXC `develop` (`2bc4c18`), versioned with SemVer 2.0 prerelease tags:
 
-- **`2.8.0-ui-switcher.<N>`** (`feature/ui-switcher`): Upstream-clean runtime GUI frontend registry, interface & theme switchers, null-`MainWindow` safety guards, and runtime theme-switch fix.
-- **`2.8.0-modern-gui.<N>`** (`feature/alternative-gui`): Experimental 3-pane Modern Qt Widgets frontend, `VaultSession` core layer, `ClassicBridge`, and agentic development tooling stacked on `feature/ui-switcher`.
+- **`2.8.0-modern-gui.<N>`** (`feature/alternative-gui`): Includes the runtime GUI frontend registry / interface & theme switcher, `VaultSession` core layer, `ClassicBridge`, the Modern Qt Widgets frontend (`src/gui2/`), and agentic development tooling. (The earlier `feature/ui-switcher` stack branch was consolidated into `feature/alternative-gui`.)
 
-Upstream [`CHANGELOG.md`](CHANGELOG.md) is left untouched so `feature/ui-switcher` and rebases onto `develop` stay conflict-free.
+Upstream [`CHANGELOG.md`](CHANGELOG.md) is left untouched so rebases/merges from `origin/develop` stay conflict-free.
 
 ---
 
 ## 2.8.0-modern-gui.1 (2026-12-06)
 
-Branch: `feature/alternative-gui` (stacked on [`2.8.0-ui-switcher.1`](#280-ui-switcher1-2026-12-06))
+Branch: `feature/alternative-gui` (originally stacked on [`2.8.0-ui-switcher.1`](#280-ui-switcher1-2026-12-06), now consolidated)
 
 ### Highlights
 - **Experimental Modern GUI (`src/gui2/`)**: Registered via `registerModernFrontend()` into `GuiFrontendRegistry` and built into `keepassxc_gui_2`. Provides a 3-pane Qt Widgets layout (group/filter sidebar, searchable entry list with favicons/icons, live entry preview with TOTP countdown and quick copy, and an inline entry editor with a collapsible password/passphrase generator drawer).
@@ -51,7 +50,7 @@ Branch: `feature/ui-switcher` (upstream PR candidate off `develop`)
 
 ## Versioning & Tagging Convention
 
-- **Upstream switcher track**: `2.8.0-ui-switcher.<N>`
-- **Modern GUI stacked track**: `2.8.0-modern-gui.<N>`
+- **Active fork track (`feature/alternative-gui`)**: `2.8.0-modern-gui.<N>`
+- **Historical switcher baseline**: `2.8.0-ui-switcher.1` (preserved as tag; `feature/ui-switcher` branch was consolidated into `feature/alternative-gui`)
 - KeePassXC's `CMakeLists.txt` automatically reads `git tag --points-at HEAD` when a tag matches `[0-9]+\.[0-9]+\.[0-9]+`, retains `KEEPASSXC_BUILD_TYPE=Snapshot` when a `-<prerelease>` suffix is present, and strips `-.*$` to `KEEPASSXC_VERSION_CLEAN=2.8.0` for packaging and version comparisons.
 - Do **not** edit upstream `CHANGELOG.md` for fork/experiment releases; append new sections here instead.
