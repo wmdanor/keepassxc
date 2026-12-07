@@ -14,7 +14,7 @@ origin/develop                # Upstream KeePassXC history (unchanged)
   - Runtime UI/theme switcher (`GuiFrontendRegistry` in `src/gui/GuiFrontend.{h,cpp}`, `Config::GUI_Interface`, Settings/View switchers, null-`MainWindow` guards, runtime `BaseStyle::applicationStyleSheet()` theme-switch fix)
   - Frontend-agnostic `VaultSession` & helpers (`src/core/VaultSession.{h,cpp}`, `src/core/DatabaseSave.h`, `tests/TestVaultSession.cpp`)
   - The Modern GUI (`src/gui2/*`, `keepassxc_gui_2` target, `tests/gui/TestModernGui.cpp`) registered via `registerModernFrontend()`
-  - `AGENTS.md`, `RELEASE_NOTES.md`, and `scripts/dev/`
+  - `AGENTS.md`, `RELEASE_NOTES.md`, `.agents/skills/`, and `scripts/dev/`
 - Keep edits to existing upstream files minimal and isolated (never modify upstream `CHANGELOG.md`), so rebasing or merging upstream `origin/develop` updates and security fixes stays low-conflict.
 - Never rewrite shared upstream history on `develop`.
 
@@ -34,6 +34,25 @@ origin/develop                # Upstream KeePassXC history (unchanged)
 | Line-scoped format check (`HEAD` or `--base <commit>`) | `./scripts/dev/format.sh --check` |
 | Auto-format only your changed C++ lines | `./scripts/dev/format.sh` |
 | Capture headless Light/Dark Modern GUI screenshots (+ optional MP4/GIF) | `./scripts/dev/capture-modern.sh /tmp/modern-verify [--video]` |
+
+---
+
+## Reusable Skills & Auto-Application Policy
+
+Canonical skill definitions live in [`.agents/skills/`](.agents/skills/) (and are registered in the local agent skill library). Load a skill via `lookup_skill` when available, or read `.agents/skills/<name>/SKILL.md` directly.
+
+| Skill | Repo Path | Policy | Trigger Condition |
+| :--- | :--- | :--- | :--- |
+| `quota-checkpoint-delivery` | `.agents/skills/quota-checkpoint-delivery/SKILL.md` | **Auto-apply** | Any multi-step feature, refactor, or task spanning 3+ files or >1 milestone, or when quota/session resumability helps. |
+| `keepassxc-sync-upstream` | `.agents/skills/keepassxc-sync-upstream/SKILL.md` | **Auto-apply** | Any upstream KeePassXC sync, merge, rebase, or upstream drift inspection (`develop` or release tags) into `feature/alternative-gui`. |
+| `keepassxc-fork-release` | `.agents/skills/keepassxc-fork-release/SKILL.md` | **Auto-apply** | Preparing a verified milestone release, updating `RELEASE_NOTES.md` for a release, or cutting an annotated `2.8.0-modern-gui.<N>` tag. |
+| `gui-visual-ux-audit` | `.agents/skills/gui-visual-ux-audit/SKILL.md` | **Auto-apply** | Any visual, layout, widget, icon, QSS, or theme-token edit in `src/gui2/` (or diagnosing wrapping, horizontal scrollbars, clipping, contrast, or focus bugs). |
+| `deep-security-audit` | `.agents/skills/deep-security-audit/SKILL.md` | **Explicit request ONLY (never auto-apply)** | Deep security audits are token-/quota-expensive. Invoke **only** when the user explicitly requests a security audit (or asks to resume an existing security audit checkpoint). |
+
+### Auto-Application Guidelines
+- **Apply the 4 auto-apply skills proactively based on judgement:** Do not wait for the user to explicitly name them when a task clearly matches their trigger condition.
+- **Never auto-invoke `deep-security-audit`:** During normal feature work or upstream syncs, keep standard security hygiene (and use `keepassxc-sync-upstream`'s security sweep during syncs). If you notice a broader security concern warranting a full audit, mention it briefly and wait for explicit user approval before running `deep-security-audit`.
+- **Keep repo and skill registry in sync:** Treat `.agents/skills/<name>/SKILL.md` as the source of truth when editing a skill, and re-sync via `save_skill` / `update_skill` when changing instructions.
 
 ---
 
