@@ -181,7 +181,14 @@ namespace
         github->setTotp(Totp::createSettings(QStringLiteral("GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ")));
         github->attributes()->set(QStringLiteral("Recovery PIN"), QStringLiteral("482910"), true);
         github->attributes()->set(QStringLiteral("SSH Key"), QStringLiteral("ed25519-demo"), false);
+        github->attachments()->set(QStringLiteral("recovery-codes.txt"),
+                                   QByteArrayLiteral("1142-8839\n5520-7741\n9031-2248\n"));
         github->setGroup(work);
+
+        // Record one clean history revision on GitHub (Demo)
+        github->beginUpdate();
+        github->setNotes(QStringLiteral("Disposable demo entry for KeePassXC Modern (updated)."));
+        github->endUpdate();
 
         auto* cloud = new Entry();
         cloud->setUuid(QUuid::createUuid());
@@ -192,6 +199,8 @@ namespace
         cloud->setUrl(QStringLiteral("https://console.example.org"));
         cloud->setTags(QStringLiteral("work, infra"));
         cloud->setTotp(Totp::createSettings(QStringLiteral("JBSWY3DPEHPK3PXP")));
+        cloud->setExpires(true);
+        cloud->setExpiryTime(QDateTime::currentDateTimeUtc().addDays(21));
         cloud->setGroup(work);
 
         auto* legacy = new Entry();
@@ -313,6 +322,7 @@ int main(int argc, char* argv[])
     config()->set(Config::Security_ClearClipboard, true);
     config()->set(Config::Security_ClearClipboardTimeout, 10);
     config()->set(Config::Security_NoConfirmMoveEntryToRecycleBin, true);
+    config()->set(Config::RememberLastDatabases, true);
 
     app.applyTheme();
     Application::bootstrap();
@@ -323,6 +333,13 @@ int main(int argc, char* argv[])
         qWarning("Failed to create demo vault: %s", qPrintable(vaultError));
         return 1;
     }
+    const auto secondVaultPath = tempDir.filePath(QStringLiteral("TeamVault.kdbx"));
+    const auto secondError = createDemoVault(secondVaultPath);
+    if (!secondError.isEmpty()) {
+        qWarning("Failed to create second demo vault: %s", qPrintable(secondError));
+        return 1;
+    }
+    config()->set(Config::LastDatabases, QStringList{vaultPath, secondVaultPath});
 
     ModernWindow window(true);
     window.resize(1180, 740);

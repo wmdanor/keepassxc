@@ -38,11 +38,13 @@
 #include "gui/SquareSvgWidget.h"
 #include "gui/osutils/OSUtils.h"
 #include "gui/osutils/ScreenLockListener.h"
+#include "keys/ChallengeResponseKey.h"
 #include "qrcode/QrCode.h"
 
 #include <QAction>
 #include <QActionGroup>
 #include <QBuffer>
+#include <QCheckBox>
 #include <QCloseEvent>
 #include <QComboBox>
 #include <QDesktopServices>
@@ -592,8 +594,37 @@ ModernWindow::ModernWindow(bool allowScreenCapture)
         m_inactivityTimer->activate(config()->get(Config::Security_LockDatabaseIdleSeconds).toInt() * 1000);
     }
 
+    connect(YubiKey::instance(),
+            &YubiKey::detectComplete,
+            this,
+            &ModernWindow::onHardwareKeysDetected,
+            Qt::QueuedConnection);
+    connect(
+        YubiKey::instance(),
+        &YubiKey::userInteractionRequest,
+        this,
+        [this] {
+            if (m_status && m_pages && m_pages->currentIndex() == 0) {
+                m_showingTouchPrompt = true;
+                m_status->setText(tr("Touch your hardware key to continue…"));
+            }
+        },
+        Qt::QueuedConnection);
+    connect(
+        YubiKey::instance(),
+        &YubiKey::challengeCompleted,
+        this,
+        [this] {
+            if (m_showingTouchPrompt && m_status) {
+                m_showingTouchPrompt = false;
+                m_status->clear();
+            }
+        },
+        Qt::QueuedConnection);
+
     applyThemeStyles();
     updateThemeMenu();
+    refreshRecentDatabases();
     updateSession(false);
 }
 
@@ -604,6 +635,9 @@ void ModernWindow::buildVaultMenu()
 
     m_openAction = m_vaultMenu->addAction(tr("Open database…"), this, &ModernWindow::chooseDatabase);
     m_openAction->setObjectName(QStringLiteral("actionOpenDatabase"));
+    m_recentMenu = m_vaultMenu->addMenu(tr("Recent Databases"));
+    m_recentMenu->setObjectName(QStringLiteral("recentDatabasesMenu"));
+    connect(m_recentMenu, &QMenu::aboutToShow, this, &ModernWindow::rebuildRecentDatabasesMenu);
     m_newDatabaseAction = m_vaultMenu->addAction(tr("New database…"), this, &ModernWindow::createNewDatabase);
     m_newDatabaseAction->setObjectName(QStringLiteral("actionNewDatabase"));
     m_importAction = m_vaultMenu->addAction(tr("Import…"), this, &ModernWindow::importDatabase);
@@ -803,6 +837,7 @@ void ModernWindow::applySettingsChanges()
     updateThemeMenu();
     applyThemeStyles();
     updateSaveAction();
+    refreshRecentDatabases();
     if (m_session.isUnlocked() && !m_editor) {
         m_customIconCache.clear();
         refreshGroups();
@@ -954,10 +989,33 @@ QWidget* ModernWindow::createUnlockPage()
     auto* keyRow = new QHBoxLayout;
     keyRow->addWidget(m_keyFile, 1);
     keyRow->addWidget(keyButton);
+
+    m_useHardwareKey = new QCheckBox(tr("Use hardware key (YubiKey)"), card);
+    m_useHardwareKey->setObjectName(QStringLiteral("unlockUseHardwareKey"));
+    m_useHardwareKey->setEnabled(false);
+
+    auto* hwRow = new QHBoxLayout;
+    hwRow->setSpacing(6);
+    m_hardwareKeyCombo = new QComboBox(card);
+    m_hardwareKeyCombo->setObjectName(QStringLiteral("unlockHardwareKeyCombo"));
+    m_hardwareKeyCombo->addItem(tr("No hardware keys detected"));
+    m_hardwareKeyCombo->setEnabled(false);
+    m_refreshHardwareKeys = new QPushButton(tr("Refresh"), card);
+    m_refreshHardwareKeys->setObjectName(QStringLiteral("unlockRefreshHardwareKeys"));
+    m_refreshHardwareKeys->setProperty("role", QStringLiteral("subtleAction"));
+    hwRow->addWidget(m_hardwareKeyCombo, 1);
+    hwRow->addWidget(m_refreshHardwareKeys);
+
+    auto* hwBox = new QVBoxLayout;
+    hwBox->setSpacing(6);
+    hwBox->addWidget(m_useHardwareKey);
+    hwBox->addLayout(hwRow);
+
     m_unlockButton = new QPushButton(tr("Unlock"), card);
     m_unlockButton->setProperty("role", QStringLiteral("primaryAction"));
     form->addRow(label(tr("Password"), card, QStringLiteral("fieldLabel")), m_password);
     form->addRow(label(tr("Key file"), card, QStringLiteral("fieldLabel")), keyRow);
+    form->addRow(label(tr("Hardware key"), card, QStringLiteral("fieldLabel")), hwBox);
     cardLayout->addLayout(form);
     cardLayout->addWidget(m_unlockButton);
 
@@ -975,6 +1033,29 @@ QWidget* ModernWindow::createUnlockPage()
 
     cardLayout->addWidget(m_status);
 
+    m_recentSection = new QWidget(card);
+    m_recentSection->setObjectName(QStringLiteral("unlockRecentSection"));
+    auto* recentLayout = new QVBoxLayout(m_recentSection);
+    recentLayout->setContentsMargins(0, 4, 0, 0);
+    recentLayout->setSpacing(6);
+
+    auto* recentHeader = new QHBoxLayout;
+    recentHeader->addWidget(label(tr("RECENT DATABASES"), m_recentSection, QStringLiteral("sectionHeader")), 1);
+    auto* clearRecentBtn = new QPushButton(tr("Clear"), m_recentSection);
+    clearRecentBtn->setObjectName(QStringLiteral("unlockClearRecentButton"));
+    clearRecentBtn->setProperty("role", QStringLiteral("subtleAction"));
+    recentHeader->addWidget(clearRecentBtn);
+    recentLayout->addLayout(recentHeader);
+
+    m_recentList = new QListWidget(m_recentSection);
+    m_recentList->setObjectName(QStringLiteral("recentDatabasesList"));
+    m_recentList->setMaximumHeight(132);
+    m_recentList->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    m_recentList->setTextElideMode(Qt::ElideMiddle);
+    recentLayout->addWidget(m_recentList);
+    m_recentSection->setVisible(false);
+    cardLayout->addWidget(m_recentSection);
+
     layout->addWidget(card, 0, Qt::AlignCenter);
     connect(m_password, &QLineEdit::returnPressed, m_unlockButton, &QPushButton::click);
     connect(m_unlockButton, &QPushButton::clicked, this, [this] { unlock(m_password->text()); });
@@ -982,6 +1063,23 @@ QWidget* ModernWindow::createUnlockPage()
         const auto path = QFileDialog::getOpenFileName(this, tr("Select key file"));
         if (!path.isEmpty()) {
             m_keyFile->setText(path);
+        }
+    });
+    connect(m_useHardwareKey, &QCheckBox::toggled, this, [this](bool checked) {
+        const bool hasValidKey = m_hardwareKeyCombo && m_hardwareKeyCombo->currentData().canConvert<YubiKeySlot>();
+        if (m_hardwareKeyCombo) {
+            m_hardwareKeyCombo->setEnabled(checked && hasValidKey && !m_path.isEmpty() && !m_session.isUnlocked());
+        }
+    });
+    connect(m_refreshHardwareKeys, &QPushButton::clicked, this, &ModernWindow::pollHardwareKeys);
+    connect(clearRecentBtn, &QPushButton::clicked, this, &ModernWindow::clearRecentDatabases);
+    connect(m_recentList, &QListWidget::itemClicked, this, [this](QListWidgetItem* item) {
+        if (!item) {
+            return;
+        }
+        const auto dbPath = item->data(Qt::UserRole).toString();
+        if (!dbPath.isEmpty()) {
+            openDatabase(dbPath);
         }
     });
     return page;
@@ -1260,6 +1358,7 @@ void ModernWindow::recordRecentDatabase(const QString& path)
     }
     if (!config()->get(Config::RememberLastDatabases).toBool()) {
         config()->remove(Config::LastDatabases);
+        refreshRecentDatabases();
         return;
     }
     auto lastDatabases = config()->get(Config::LastDatabases).toStringList();
@@ -1269,6 +1368,144 @@ void ModernWindow::recordRecentDatabase(const QString& path)
         lastDatabases.removeLast();
     }
     config()->set(Config::LastDatabases, lastDatabases);
+    refreshRecentDatabases();
+}
+
+void ModernWindow::rebuildRecentDatabasesMenu()
+{
+    if (!m_recentMenu) {
+        return;
+    }
+    m_recentMenu->clear();
+    QStringList existing;
+    if (config()->get(Config::RememberLastDatabases).toBool()) {
+        const auto candidates = config()->get(Config::LastDatabases).toStringList();
+        for (const auto& candidate : candidates) {
+            if (!candidate.isEmpty() && QFileInfo::exists(candidate) && !existing.contains(candidate)) {
+                existing.append(candidate);
+            }
+        }
+    }
+    if (existing.isEmpty()) {
+        auto* emptyAction = m_recentMenu->addAction(tr("No recent databases"));
+        emptyAction->setEnabled(false);
+        return;
+    }
+
+    for (int i = 0; i < existing.size(); ++i) {
+        const auto& dbPath = existing.at(i);
+        const QFileInfo fi(dbPath);
+        auto* action = m_recentMenu->addAction(QStringLiteral("%1 — %2").arg(fi.fileName(), dbPath));
+        action->setObjectName(QStringLiteral("actionRecentDatabase_%1").arg(i));
+        action->setToolTip(dbPath);
+        connect(action, &QAction::triggered, this, [this, dbPath] { openDatabase(dbPath); });
+    }
+    m_recentMenu->addSeparator();
+    auto* clearAction = m_recentMenu->addAction(tr("Clear Recent"), this, &ModernWindow::clearRecentDatabases);
+    clearAction->setObjectName(QStringLiteral("actionClearRecentDatabases"));
+}
+
+void ModernWindow::refreshRecentDatabases()
+{
+    if (!m_recentList || !m_recentSection) {
+        return;
+    }
+    const QSignalBlocker blocker(m_recentList);
+    m_recentList->clear();
+
+    QStringList existing;
+    if (config()->get(Config::RememberLastDatabases).toBool()) {
+        const auto candidates = config()->get(Config::LastDatabases).toStringList();
+        for (const auto& candidate : candidates) {
+            if (!candidate.isEmpty() && QFileInfo::exists(candidate) && !existing.contains(candidate)) {
+                existing.append(candidate);
+            }
+        }
+    }
+
+    for (const auto& dbPath : existing) {
+        const QFileInfo fi(dbPath);
+        auto* item = new QListWidgetItem(QStringLiteral("%1\n%2").arg(fi.fileName(), dbPath), m_recentList);
+        item->setData(Qt::UserRole, dbPath);
+        item->setToolTip(dbPath);
+        item->setIcon(icons()->icon(QStringLiteral("database-lock")));
+    }
+    m_recentSection->setVisible(!existing.isEmpty());
+}
+
+void ModernWindow::clearRecentDatabases()
+{
+    config()->remove(Config::LastDatabases);
+    refreshRecentDatabases();
+    if (m_recentMenu) {
+        rebuildRecentDatabasesMenu();
+    }
+}
+
+void ModernWindow::pollHardwareKeys()
+{
+    if (m_pollingHardwareKeys) {
+        return;
+    }
+    m_pollingHardwareKeys = true;
+    if (m_refreshHardwareKeys) {
+        m_refreshHardwareKeys->setEnabled(false);
+    }
+    if (m_hardwareKeyCombo && !m_hardwareKeyCombo->currentData().canConvert<YubiKeySlot>()) {
+        const QSignalBlocker comboBlock(m_hardwareKeyCombo);
+        m_hardwareKeyCombo->clear();
+        m_hardwareKeyCombo->addItem(tr("Checking for hardware keys…"));
+    }
+    QTimer::singleShot(0, this, [] { YubiKey::instance()->findValidKeysAsync(); });
+}
+
+void ModernWindow::onHardwareKeysDetected(bool found)
+{
+    m_pollingHardwareKeys = false;
+    if (m_refreshHardwareKeys) {
+        m_refreshHardwareKeys->setEnabled(true);
+    }
+    if (!m_useHardwareKey || !m_hardwareKeyCombo) {
+        return;
+    }
+
+    const QSignalBlocker comboBlock(m_hardwareKeyCombo);
+    const QSignalBlocker checkBlock(m_useHardwareKey);
+    m_hardwareKeyCombo->clear();
+
+    if (!found) {
+        m_hardwareKeyCombo->addItem(tr("No hardware keys detected"));
+        m_hardwareKeyCombo->setEnabled(false);
+        m_useHardwareKey->setChecked(false);
+        m_useHardwareKey->setEnabled(false);
+        return;
+    }
+
+    const auto keys = YubiKey::instance()->foundKeys();
+    int selectedIndex = 0;
+    bool matchedRemembered = false;
+    for (auto it = keys.cbegin(); it != keys.cend(); ++it) {
+        m_hardwareKeyCombo->addItem(it.value(), QVariant::fromValue(it.key()));
+        if (m_rememberedYubiKeySlot && *m_rememberedYubiKeySlot == it.key()) {
+            selectedIndex = m_hardwareKeyCombo->count() - 1;
+            matchedRemembered = true;
+        }
+    }
+
+    const bool hasKeys = m_hardwareKeyCombo->count() > 0;
+    const bool allowSelect = hasKeys && !m_path.isEmpty() && !m_session.isUnlocked();
+    if (!hasKeys) {
+        m_hardwareKeyCombo->addItem(tr("No hardware keys detected"));
+        m_useHardwareKey->setChecked(false);
+        m_useHardwareKey->setEnabled(false);
+        m_hardwareKeyCombo->setEnabled(false);
+        return;
+    }
+
+    m_hardwareKeyCombo->setCurrentIndex(selectedIndex);
+    m_useHardwareKey->setEnabled(allowSelect);
+    m_useHardwareKey->setChecked(allowSelect && matchedRemembered);
+    m_hardwareKeyCombo->setEnabled(allowSelect && matchedRemembered);
 }
 
 void ModernWindow::saveLastDatabase()
@@ -1340,11 +1577,40 @@ void ModernWindow::openDatabase(const QString& path, const QString& password, co
     m_session.lock();
     m_path = absolutePath;
     recordRecentDatabase(m_path);
-    m_keyFile->setText(keyFile);
+
+    QString effectiveKeyFile = keyFile;
+    m_rememberedYubiKeySlot.reset();
+    if (config()->get(Config::RememberLastKeyFiles).toBool()) {
+        const auto dbKey = QDir::toNativeSeparators(m_path);
+        if (effectiveKeyFile.isEmpty()) {
+            const auto lastKeyFiles = config()->get(Config::LastKeyFiles).toHash();
+            const auto remembered = lastKeyFiles.contains(dbKey) ? lastKeyFiles.value(dbKey).toString()
+                                                                 : lastKeyFiles.value(m_path).toString();
+            if (!remembered.isEmpty() && QFile::exists(remembered)) {
+                effectiveKeyFile = remembered;
+            }
+        }
+        const auto lastCr = config()->get(Config::LastChallengeResponse).toHash();
+        const auto rawSlot = lastCr.contains(dbKey) ? lastCr.value(dbKey).toString() : lastCr.value(m_path).toString();
+        const auto parts = rawSlot.split(QLatin1Char(':'));
+        if (parts.size() > 1) {
+            bool okSerial = false;
+            bool okSlot = false;
+            const uint serial = parts.at(0).toUInt(&okSerial);
+            const int slot = parts.at(1).toInt(&okSlot);
+            if (okSerial && okSlot) {
+                m_rememberedYubiKeySlot = YubiKeySlot(serial, slot);
+            }
+        }
+    }
+
+    m_keyFile->setText(effectiveKeyFile);
     updateSession(false);
     m_password->setFocus();
     if (!password.isNull() || !keyFile.isEmpty()) {
         unlock(password);
+    } else {
+        QTimer::singleShot(0, this, &ModernWindow::pollHardwareKeys);
     }
 }
 
@@ -1353,11 +1619,40 @@ void ModernWindow::unlock(const QString& password)
     if (m_session.isBusy()) {
         return;
     }
+    QSharedPointer<ChallengeResponseKey> crKey;
+    if (m_useHardwareKey && m_useHardwareKey->isChecked() && m_hardwareKeyCombo
+        && m_hardwareKeyCombo->currentData().canConvert<YubiKeySlot>()) {
+        crKey = QSharedPointer<ChallengeResponseKey>::create(m_hardwareKeyCombo->currentData().value<YubiKeySlot>());
+    }
+    const auto keyFile = m_keyFile->text();
+    const auto dbPath = m_path;
     QString error;
     m_password->clear();
-    if (!m_session.unlock(m_path, password, m_keyFile->text(), &error)) {
+    if (!m_session.unlock(dbPath, password, keyFile, &error, crKey)) {
+        m_showingTouchPrompt = false;
         m_status->setText(error);
         m_password->setFocus();
+        return;
+    }
+    m_showingTouchPrompt = false;
+    if (!dbPath.isEmpty() && config()->get(Config::RememberLastKeyFiles).toBool()) {
+        const auto dbKey = QDir::toNativeSeparators(QFileInfo(dbPath).absoluteFilePath());
+        auto lastKeyFiles = config()->get(Config::LastKeyFiles).toHash();
+        lastKeyFiles.remove(dbKey);
+        lastKeyFiles.remove(dbPath);
+        if (!keyFile.isEmpty()) {
+            lastKeyFiles.insert(dbKey, QDir::toNativeSeparators(keyFile));
+        }
+        config()->set(Config::LastKeyFiles, lastKeyFiles);
+
+        auto lastChallengeResponse = config()->get(Config::LastChallengeResponse).toHash();
+        lastChallengeResponse.remove(dbKey);
+        lastChallengeResponse.remove(dbPath);
+        if (crKey) {
+            const auto slot = crKey->slotData();
+            lastChallengeResponse.insert(dbKey, QStringLiteral("%1:%2").arg(slot.first).arg(slot.second));
+        }
+        config()->set(Config::LastChallengeResponse, lastChallengeResponse);
     }
 }
 
@@ -2051,6 +2346,36 @@ void ModernWindow::updateSession(bool unlocked)
     m_keyFile->setEnabled(selected);
     m_unlockButton->setEnabled(selected);
     m_status->setText(selected ? QString() : tr("Choose a database to continue."));
+
+    const bool hasValidHardwareKey = m_hardwareKeyCombo && m_hardwareKeyCombo->currentData().canConvert<YubiKeySlot>();
+    if (m_useHardwareKey) {
+        const QSignalBlocker checkBlock(m_useHardwareKey);
+        m_useHardwareKey->setEnabled(selected && !unlocked && hasValidHardwareKey);
+        if (!selected || unlocked || !hasValidHardwareKey) {
+            m_useHardwareKey->setChecked(false);
+        } else if (m_rememberedYubiKeySlot) {
+            bool matched = false;
+            for (int i = 0; i < m_hardwareKeyCombo->count(); ++i) {
+                if (m_hardwareKeyCombo->itemData(i).canConvert<YubiKeySlot>()
+                    && m_hardwareKeyCombo->itemData(i).value<YubiKeySlot>() == *m_rememberedYubiKeySlot) {
+                    const QSignalBlocker comboBlock(m_hardwareKeyCombo);
+                    m_hardwareKeyCombo->setCurrentIndex(i);
+                    matched = true;
+                    break;
+                }
+            }
+            m_useHardwareKey->setChecked(matched);
+        } else {
+            m_useHardwareKey->setChecked(false);
+        }
+    }
+    if (m_hardwareKeyCombo) {
+        m_hardwareKeyCombo->setEnabled(selected && !unlocked && hasValidHardwareKey && m_useHardwareKey
+                                       && m_useHardwareKey->isChecked());
+    }
+    if (!unlocked) {
+        refreshRecentDatabases();
+    }
 
     {
         const QSignalBlocker groupBlock(m_groups);

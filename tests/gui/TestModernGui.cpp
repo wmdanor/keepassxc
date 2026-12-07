@@ -41,6 +41,7 @@
 #include "gui2/ModernTheme.h"
 #include "gui2/ModernWindow.h"
 #include "gui2/PasswordGeneratorPanel.h"
+#include "keys/FileKey.h"
 #include "keys/PasswordKey.h"
 #include "mock/MockClock.h"
 #include "util/TemporaryFile.h"
@@ -52,6 +53,7 @@
 #include <QDateTimeEdit>
 #include <QDialog>
 #include <QDialogButtonBox>
+#include <QDir>
 #include <QFile>
 #include <QFileInfo>
 #include <QImage>
@@ -253,6 +255,7 @@ private slots:
     void testGroupManagementAndMoveEntry();
     void testAttachmentsAndHistory();
     void testMetadataIconsExpiryAndTotpQr();
+    void testUnlockRecentDatabasesAndHardwareKeyUi();
 
 private:
     QString createDisposableVault(const QString& filename, QUuid* entryUuid = nullptr);
@@ -1769,6 +1772,115 @@ void TestModernGui::testMetadataIconsExpiryAndTotpQr()
     m_window->findChild<QPushButton*>(QStringLiteral("lockButton"))->click();
     QTRY_VERIFY(qrDlg.isNull());
     QVERIFY(QApplication::clipboard()->text().isEmpty());
+}
+
+void TestModernGui::testUnlockRecentDatabasesAndHardwareKeyUi()
+{
+    config()->set(Config::RememberLastDatabases, true);
+    config()->set(Config::NumberOfRememberedLastDatabases, 5);
+    config()->set(Config::RememberLastKeyFiles, true);
+    config()->remove(Config::LastDatabases);
+    config()->remove(Config::LastKeyFiles);
+    config()->remove(Config::LastChallengeResponse);
+
+    const auto db1Path = createDisposableVault(QStringLiteral("recent-one.kdbx"));
+    QVERIFY(!db1Path.isEmpty());
+
+    const auto keyFilePath = m_dir.filePath(QStringLiteral("recent-two.keyx"));
+    QString keyErr;
+    QVERIFY2(FileKey::create(keyFilePath, &keyErr), qPrintable(keyErr));
+    const auto db2Path = m_dir.filePath(QStringLiteral("recent-two.kdbx"));
+    {
+        auto kfKey = QSharedPointer<CompositeKey>::create();
+        kfKey->addKey(QSharedPointer<PasswordKey>::create(QStringLiteral("disposable")));
+        auto fileKey = QSharedPointer<FileKey>::create();
+        QVERIFY2(fileKey->load(keyFilePath, &keyErr), qPrintable(keyErr));
+        kfKey->addKey(fileKey);
+
+        Database db;
+        QVERIFY(db.setKey(kfKey));
+        db.rootGroup()->setName(QStringLiteral("Second Vault"));
+        QVERIFY2(db.saveAs(db2Path, Database::Atomic, {}, &keyErr), qPrintable(keyErr));
+    }
+
+    auto* pages = m_window->findChild<QStackedWidget*>();
+    QVERIFY(pages);
+
+    m_window->openDatabase(db1Path, QStringLiteral("disposable"));
+    QTRY_COMPARE(pages->currentIndex(), 1);
+    m_window->findChild<QPushButton*>(QStringLiteral("lockButton"))->click();
+    QTRY_COMPARE(pages->currentIndex(), 0);
+
+    m_window->openDatabase(db2Path, QStringLiteral("disposable"), keyFilePath);
+    QTRY_COMPARE(pages->currentIndex(), 1);
+    m_window->findChild<QPushButton*>(QStringLiteral("lockButton"))->click();
+    QTRY_COMPARE(pages->currentIndex(), 0);
+
+    // 1. Recent Databases list & Vault submenu contain both unlocked vaults in MRU order
+    auto* recentSection = m_window->findChild<QWidget*>(QStringLiteral("unlockRecentSection"));
+    auto* recentList = m_window->findChild<QListWidget*>(QStringLiteral("recentDatabasesList"));
+    auto* clearRecentBtn = m_window->findChild<QPushButton*>(QStringLiteral("unlockClearRecentButton"));
+    auto* recentMenu = m_window->findChild<QMenu*>(QStringLiteral("recentDatabasesMenu"));
+    QVERIFY(recentSection && recentList && clearRecentBtn && recentMenu);
+    QVERIFY(recentSection->isVisible());
+    QCOMPARE(recentList->count(), 2);
+    QCOMPARE(recentList->item(0)->data(Qt::UserRole).toString(), QDir::toNativeSeparators(db2Path));
+    QCOMPARE(recentList->item(1)->data(Qt::UserRole).toString(), QDir::toNativeSeparators(db1Path));
+
+    emit recentMenu->aboutToShow();
+    QApplication::processEvents();
+    auto* recentAct0 = recentMenu->findChild<QAction*>(QStringLiteral("actionRecentDatabase_0"));
+    auto* recentAct1 = recentMenu->findChild<QAction*>(QStringLiteral("actionRecentDatabase_1"));
+    auto* clearMenuAct = recentMenu->findChild<QAction*>(QStringLiteral("actionClearRecentDatabases"));
+    QVERIFY(recentAct0 && recentAct1 && clearMenuAct);
+    QVERIFY(recentAct0->text().contains(QStringLiteral("recent-two.kdbx")));
+    QVERIFY(recentAct1->text().contains(QStringLiteral("recent-one.kdbx")));
+
+    // 2. Hardware key unlock widgets & non-blocking refresh under Xvfb
+    auto* useHwCheck = m_window->findChild<QCheckBox*>(QStringLiteral("unlockUseHardwareKey"));
+    auto* hwCombo = m_window->findChild<QComboBox*>(QStringLiteral("unlockHardwareKeyCombo"));
+    auto* hwRefresh = m_window->findChild<QPushButton*>(QStringLiteral("unlockRefreshHardwareKeys"));
+    QVERIFY(useHwCheck && hwCombo && hwRefresh);
+    hwRefresh->click();
+    QTRY_VERIFY(hwRefresh->isEnabled());
+    if (YubiKey::instance()->foundKeys().isEmpty()) {
+        QVERIFY(!useHwCheck->isChecked());
+        QVERIFY(!hwCombo->isEnabled());
+    }
+
+    // 3. Remembered LastChallengeResponse parsing + LastKeyFiles prefill via recentDatabasesList click
+    auto lastCr = config()->get(Config::LastChallengeResponse).toHash();
+    lastCr.insert(QDir::toNativeSeparators(db2Path), QStringLiteral("987654:2"));
+    config()->set(Config::LastChallengeResponse, lastCr);
+
+    QLineEdit* pwEdit = nullptr;
+    QLineEdit* keyFileEdit = nullptr;
+    for (auto* edit : m_window->findChildren<QLineEdit*>()) {
+        if (edit->echoMode() == QLineEdit::Password && edit->objectName().isEmpty()) {
+            pwEdit = edit;
+        } else if (edit->parent() == recentSection->parentWidget() && edit->echoMode() == QLineEdit::Normal
+                   && edit->objectName().isEmpty()) {
+            keyFileEdit = edit;
+        }
+    }
+    QVERIFY(pwEdit && keyFileEdit);
+    keyFileEdit->clear();
+
+    emit recentList->itemClicked(recentList->item(0));
+    QTRY_COMPARE(keyFileEdit->text(), QDir::toNativeSeparators(keyFilePath));
+    QCOMPARE(pages->currentIndex(), 0);
+    pwEdit->setText(QStringLiteral("disposable"));
+    QTest::keyClick(pwEdit, Qt::Key_Return);
+    QTRY_COMPARE(pages->currentIndex(), 1);
+    QVERIFY(m_window->findChild<QPushButton*>(QStringLiteral("lockButton"))->isEnabled());
+
+    m_window->findChild<QPushButton*>(QStringLiteral("lockButton"))->click();
+    QTRY_COMPARE(pages->currentIndex(), 0);
+
+    clearRecentBtn->click();
+    QTRY_COMPARE(recentList->count(), 0);
+    QVERIFY(!recentSection->isVisible());
+    QVERIFY(config()->get(Config::LastDatabases).toStringList().isEmpty());
 }
 
 #include "TestModernGui.moc"

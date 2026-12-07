@@ -29,6 +29,7 @@
 
 #include <optional>
 
+class ChallengeResponseKey;
 class Database;
 
 class VaultSession : public QObject
@@ -328,7 +329,11 @@ public:
     explicit VaultSession(QObject* parent = nullptr);
     ~VaultSession() override;
 
-    bool unlock(const QString& path, const QString& password, const QString& keyFile, QString* error);
+    bool unlock(const QString& path,
+                const QString& password,
+                const QString& keyFile,
+                QString* error,
+                const QSharedPointer<ChallengeResponseKey>& challengeResponseKey = {});
     bool adoptDatabase(const QSharedPointer<Database>& database, QString* error = nullptr);
     void lock();
     bool isUnlocked() const;

@@ -33,6 +33,7 @@
 #include "core/PasswordHealth.h"
 #include "core/Tools.h"
 #include "core/Totp.h"
+#include "keys/ChallengeResponseKey.h"
 #include "keys/FileKey.h"
 
 #include <QHash>
@@ -1189,7 +1190,11 @@ VaultSession::VaultSession(QObject* parent)
 
 VaultSession::~VaultSession() = default;
 
-bool VaultSession::unlock(const QString& path, const QString& password, const QString& keyFile, QString* error)
+bool VaultSession::unlock(const QString& path,
+                          const QString& password,
+                          const QString& keyFile,
+                          QString* error,
+                          const QSharedPointer<ChallengeResponseKey>& challengeResponseKey)
 {
     if (m_database || m_busy) {
         setError(error, tr("Lock the current database before opening another."));
@@ -1208,6 +1213,9 @@ bool VaultSession::unlock(const QString& path, const QString& password, const QS
             return false;
         }
         key->addKey(fileKey);
+    }
+    if (challengeResponseKey) {
+        key->addChallengeResponseKey(challengeResponseKey);
     }
 
     auto database = QSharedPointer<Database>::create();

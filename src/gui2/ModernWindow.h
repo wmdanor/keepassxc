@@ -26,11 +26,15 @@
 
 #include "core/VaultSession.h"
 #include "gui/DatabaseIcons.h"
+#include "keys/drivers/YubiKey.h"
+
+#include <optional>
 
 class EntryEditorWidget;
 class InactivityTimer;
 class QAction;
 class QActionGroup;
+class QCheckBox;
 class QComboBox;
 class QDialog;
 class QLabel;
@@ -63,6 +67,11 @@ private:
     QWidget* createUnlockPage();
     QWidget* createVaultPage();
     void buildVaultMenu();
+    void rebuildRecentDatabasesMenu();
+    void refreshRecentDatabases();
+    void clearRecentDatabases();
+    void pollHardwareKeys();
+    void onHardwareKeysDetected(bool found);
     void buildSyncMenu();
     void rebuildSyncMenu();
     void buildNewTemplateMenu();
@@ -154,6 +163,9 @@ private:
     bool m_confirming = false;
     bool m_syncing = false;
     bool m_restartRequested = false;
+    bool m_pollingHardwareKeys = false;
+    bool m_showingTouchPrompt = false;
+    std::optional<YubiKeySlot> m_rememberedYubiKeySlot;
     QHash<QUuid, QPixmap> m_customIconCache;
 
     InactivityTimer* m_inactivityTimer = nullptr;
@@ -172,8 +184,14 @@ private:
     QLabel* m_status = nullptr;
     QLineEdit* m_password = nullptr;
     QLineEdit* m_keyFile = nullptr;
+    QCheckBox* m_useHardwareKey = nullptr;
+    QComboBox* m_hardwareKeyCombo = nullptr;
+    QPushButton* m_refreshHardwareKeys = nullptr;
+    QWidget* m_recentSection = nullptr;
+    QListWidget* m_recentList = nullptr;
     QPushButton* m_vaultMenuButton = nullptr;
     QMenu* m_vaultMenu = nullptr;
+    QMenu* m_recentMenu = nullptr;
     QMenu* m_exportMenu = nullptr;
     QPushButton* m_syncButton = nullptr;
     QMenu* m_syncMenu = nullptr;

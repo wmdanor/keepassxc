@@ -27,8 +27,12 @@
 #include "crypto/Crypto.h"
 #include "format/BitwardenReader.h"
 #include "format/OPUXReader.h"
+#include "keys/ChallengeResponseKey.h"
+#include "keys/FileKey.h"
+#include "keys/PasswordKey.h"
 #include "mock/MockClock.h"
 
+#include <QCryptographicHash>
 #include <QDir>
 #include <QTemporaryDir>
 #include <QTest>
@@ -65,6 +69,7 @@ private slots:
     void testGroupManagementAndMoveEntry();
     void testAttachmentsAndHistory();
     void testMetadataIconsExpiryAndTotpUri();
+    void testChallengeResponseUnlock();
 
 private:
     QTemporaryDir m_dir;
@@ -1378,6 +1383,110 @@ void TestVaultSession::testMetadataIconsExpiryAndTotpUri()
     QVERIFY(exportedUri.contains(QStringLiteral("digits=8")));
     QVERIFY(exportedUri.contains(QStringLiteral("period=60")));
     QVERIFY(exportedUri.contains(QStringLiteral("algorithm=SHA256")));
+}
+
+void TestVaultSession::testChallengeResponseUnlock()
+{
+    class MockChallengeResponseKey final : public ChallengeResponseKey
+    {
+    public:
+        explicit MockChallengeResponseKey(QByteArray secret)
+            : ChallengeResponseKey(YubiKeySlot{123456, 2})
+            , m_secret(std::move(secret))
+        {
+        }
+
+        QByteArray rawKey() const override
+        {
+            return m_response;
+        }
+
+        bool challenge(const QByteArray& challenge) override
+        {
+            setError({});
+            m_response = QCryptographicHash::hash(challenge + m_secret, QCryptographicHash::Sha256);
+            return true;
+        }
+
+    private:
+        QByteArray m_secret;
+        QByteArray m_response;
+    };
+
+    const auto matchingCr = QSharedPointer<MockChallengeResponseKey>::create(QByteArrayLiteral("yubi-secret-A"));
+    const auto wrongCr = QSharedPointer<MockChallengeResponseKey>::create(QByteArrayLiteral("yubi-secret-WRONG"));
+
+    // 1. Password + Challenge-Response
+    const auto passCrPath = m_dir.filePath(QStringLiteral("pass-cr.kdbx"));
+    {
+        auto key = QSharedPointer<CompositeKey>::create();
+        key->addKey(QSharedPointer<PasswordKey>::create(QStringLiteral("disposable")));
+        key->addChallengeResponseKey(matchingCr);
+        Database db;
+        QVERIFY(db.setKey(key));
+        db.rootGroup()->setName(QStringLiteral("VaultRoot"));
+        QString err;
+        QVERIFY2(db.saveAs(passCrPath, Database::Atomic, {}, &err), qPrintable(err));
+    }
+
+    VaultSession session;
+    QString error;
+    QVERIFY(!session.unlock(passCrPath, QStringLiteral("disposable"), {}, &error));
+    QVERIFY(!session.unlock(passCrPath, QStringLiteral("disposable"), {}, &error, wrongCr));
+    QVERIFY2(session.unlock(passCrPath, QStringLiteral("disposable"), {}, &error, matchingCr), qPrintable(error));
+    session.lock();
+
+    // 2. Challenge-Response only (no PasswordKey)
+    const auto crOnlyPath = m_dir.filePath(QStringLiteral("cr-only.kdbx"));
+    {
+        auto key = QSharedPointer<CompositeKey>::create();
+        key->addChallengeResponseKey(matchingCr);
+        Database db;
+        QVERIFY(db.setKey(key));
+        db.rootGroup()->setName(QStringLiteral("VaultRoot"));
+        QString err;
+        QVERIFY2(db.saveAs(crOnlyPath, Database::Atomic, {}, &err), qPrintable(err));
+    }
+    QVERIFY(!session.unlock(crOnlyPath, {}, {}, &error, wrongCr));
+    QVERIFY2(session.unlock(crOnlyPath, {}, {}, &error, matchingCr), qPrintable(error));
+    session.lock();
+
+    // 3. Explicit empty password + Challenge-Response (exercises empty-password retry path)
+    const auto emptyPassCrPath = m_dir.filePath(QStringLiteral("empty-pass-cr.kdbx"));
+    {
+        auto key = QSharedPointer<CompositeKey>::create();
+        key->addKey(QSharedPointer<PasswordKey>::create(QString()));
+        key->addChallengeResponseKey(matchingCr);
+        Database db;
+        QVERIFY(db.setKey(key));
+        db.rootGroup()->setName(QStringLiteral("VaultRoot"));
+        QString err;
+        QVERIFY2(db.saveAs(emptyPassCrPath, Database::Atomic, {}, &err), qPrintable(err));
+    }
+    QVERIFY2(session.unlock(emptyPassCrPath, {}, {}, &error, matchingCr), qPrintable(error));
+    session.lock();
+
+    // 4. Password + KeyFile + Challenge-Response
+    const auto keyFilePath = m_dir.filePath(QStringLiteral("cr.keyx"));
+    QString keyError;
+    QVERIFY2(FileKey::create(keyFilePath, &keyError), qPrintable(keyError));
+    const auto kfCrPath = m_dir.filePath(QStringLiteral("kf-cr.kdbx"));
+    {
+        auto key = QSharedPointer<CompositeKey>::create();
+        key->addKey(QSharedPointer<PasswordKey>::create(QStringLiteral("disposable")));
+        auto fileKey = QSharedPointer<FileKey>::create();
+        QVERIFY2(fileKey->load(keyFilePath, &keyError), qPrintable(keyError));
+        key->addKey(fileKey);
+        key->addChallengeResponseKey(matchingCr);
+        Database db;
+        QVERIFY(db.setKey(key));
+        db.rootGroup()->setName(QStringLiteral("VaultRoot"));
+        QVERIFY2(db.saveAs(kfCrPath, Database::Atomic, {}, &error), qPrintable(error));
+    }
+    QVERIFY(!session.unlock(kfCrPath, QStringLiteral("disposable"), {}, &error, matchingCr));
+    QVERIFY2(session.unlock(kfCrPath, QStringLiteral("disposable"), keyFilePath, &error, matchingCr),
+             qPrintable(error));
+    session.lock();
 }
 
 #include "TestVaultSession.moc"
