@@ -19,6 +19,7 @@
 
 #include "core/Base32.h"
 #include "core/Clock.h"
+#include "core/Config.h"
 #include "core/CustomData.h"
 #include "core/Database.h"
 #include "core/DatabaseSave.h"
@@ -31,11 +32,15 @@
 #include "core/PassphraseGenerator.h"
 #include "core/PasswordGenerator.h"
 #include "core/PasswordHealth.h"
+#include "core/Resources.h"
 #include "core/Tools.h"
 #include "core/Totp.h"
 #include "keys/ChallengeResponseKey.h"
 #include "keys/FileKey.h"
 
+#include <QDir>
+#include <QFile>
+#include <QFileInfo>
 #include <QHash>
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -2311,34 +2316,68 @@ bool VaultSession::saveAs(const QString& filePath, QString* error)
     return saved;
 }
 
-VaultSession::PasswordStrength VaultSession::evaluatePassword(const QString& password)
+namespace
 {
-    PasswordStrength result;
-    if (password.isEmpty()) {
+    VaultSession::PasswordStrength strengthFromHealth(const PasswordHealth& health)
+    {
+        VaultSession::PasswordStrength result;
+        result.entropy = health.entropy();
+        result.score = health.score();
+        switch (health.quality()) {
+        case PasswordHealth::Quality::Bad:
+            result.quality = VaultSession::PasswordStrength::Quality::Bad;
+            break;
+        case PasswordHealth::Quality::Poor:
+            result.quality = VaultSession::PasswordStrength::Quality::Poor;
+            break;
+        case PasswordHealth::Quality::Weak:
+            result.quality = VaultSession::PasswordStrength::Quality::Weak;
+            break;
+        case PasswordHealth::Quality::Good:
+            result.quality = VaultSession::PasswordStrength::Quality::Good;
+            break;
+        case PasswordHealth::Quality::Excellent:
+            result.quality = VaultSession::PasswordStrength::Quality::Excellent;
+            break;
+        }
         return result;
     }
 
-    PasswordHealth health(password);
-    result.entropy = health.entropy();
-    result.score = health.score();
-    switch (health.quality()) {
-    case PasswordHealth::Quality::Bad:
-        result.quality = PasswordStrength::Quality::Bad;
-        break;
-    case PasswordHealth::Quality::Poor:
-        result.quality = PasswordStrength::Quality::Poor;
-        break;
-    case PasswordHealth::Quality::Weak:
-        result.quality = PasswordStrength::Quality::Weak;
-        break;
-    case PasswordHealth::Quality::Good:
-        result.quality = PasswordStrength::Quality::Good;
-        break;
-    case PasswordHealth::Quality::Excellent:
-        result.quality = PasswordStrength::Quality::Excellent;
-        break;
+    QString configurePassphraseGenerator(PassphraseGenerator& generator, const VaultSession::PassphraseOptions& options)
+    {
+        const auto resolvedPath = VaultSession::resolveWordListPath(options.wordList);
+        if (!resolvedPath.isEmpty()) {
+            generator.setWordList(resolvedPath);
+        } else {
+            generator.setDefaultWordList();
+        }
+        generator.setWordCount(qBound(1, options.wordCount, 20));
+        generator.setWordSeparator(options.separator);
+        switch (options.wordCase) {
+        case 1:
+            generator.setWordCase(PassphraseGenerator::TITLECASE);
+            break;
+        case 2:
+            generator.setWordCase(PassphraseGenerator::UPPERCASE);
+            break;
+        case 3:
+            generator.setWordCase(PassphraseGenerator::MIXEDCASE);
+            break;
+        default:
+            generator.setWordCase(PassphraseGenerator::LOWERCASE);
+            break;
+        }
+        return resolvedPath;
     }
-    return result;
+} // namespace
+
+VaultSession::PasswordStrength VaultSession::evaluatePassword(const QString& password)
+{
+    if (password.isEmpty()) {
+        return {};
+    }
+
+    return strengthFromHealth(PasswordHealth(password));
 }
 
 VaultSession::PasswordOptions VaultSession::defaultPasswordOptions()
@@ -2412,29 +2451,166 @@ bool VaultSession::isPassphraseAvailable()
     return generator.isWordListValid();
 }
 
+QList<VaultSession::WordListInfo> VaultSession::availableWordLists()
+{
+    QList<WordListInfo> result;
+
+    QDir systemDir(resources()->wordlistPath(QString()));
+    if (systemDir.exists()) {
+        const auto sysFiles = systemDir.entryList(QDir::Files | QDir::Readable, QDir::Name | QDir::IgnoreCase);
+        for (const auto& fileName : sysFiles) {
+            result.append({fileName, fileName, false});
+        }
+    }
+
+    QDir userDir(resources()->userWordlistPath(QString()));
+    if (userDir.exists()) {
+        const auto userFiles = userDir.entryList(QDir::Files | QDir::Readable, QDir::Name | QDir::IgnoreCase);
+        for (const auto& fileName : userFiles) {
+            result.append({fileName, userDir.absoluteFilePath(fileName), true});
+        }
+    }
+
+    return result;
+}
+
+QString VaultSession::resolveWordListPath(const QString& value)
+{
+    const auto trimmed = value.trimmed();
+    if (trimmed.isEmpty()) {
+        return resources()->wordlistPath(PassphraseGenerator::DefaultWordList);
+    }
+    const QFileInfo fi(trimmed);
+    if (fi.isAbsolute() || fi.exists()) {
+        return trimmed;
+    }
+    const auto sysPath = resources()->wordlistPath(trimmed);
+    if (QFileInfo::exists(sysPath)) {
+        return sysPath;
+    }
+    const auto userPath = resources()->userWordlistPath(trimmed);
+    if (QFileInfo::exists(userPath)) {
+        return userPath;
+    }
+    return sysPath;
+}
+
+bool VaultSession::importCustomWordList(const QString& sourcePath,
+                                        QString* importedValue,
+                                        QString* error,
+                                        bool overwrite)
+{
+    const QFileInfo sourceInfo(sourcePath);
+    if (sourcePath.trimmed().isEmpty() || !sourceInfo.exists() || !sourceInfo.isFile()) {
+        setError(error, tr("Word list file could not be found."));
+        return false;
+    }
+
+    PassphraseGenerator validator;
+    validator.setWordList(sourceInfo.absoluteFilePath());
+    if (!validator.isWordListValid()) {
+        setError(error, tr("Word list must contain at least 1,296 unique words."));
+        return false;
+    }
+
+    QDir destDir(resources()->userWordlistPath(QString()));
+    if (!destDir.mkpath(QStringLiteral("."))) {
+        setError(error, tr("Unable to create custom word list directory."));
+        return false;
+    }
+
+    const auto destPath = destDir.absoluteFilePath(sourceInfo.fileName());
+    const auto srcCanon = sourceInfo.canonicalFilePath();
+    const auto dstCanon = QFileInfo(destPath).canonicalFilePath();
+    if (!srcCanon.isEmpty() && srcCanon == dstCanon) {
+        if (importedValue) {
+            *importedValue = destPath;
+        }
+        return true;
+    }
+
+    if (QFile::exists(destPath)) {
+        if (!overwrite) {
+            setError(error, tr("A custom word list named \"%1\" already exists.").arg(sourceInfo.fileName()));
+            return false;
+        }
+        QFile existingFile(destPath);
+        if (!existingFile.remove()) {
+            setError(error, tr("Failed to replace existing word list: %1").arg(existingFile.errorString()));
+            return false;
+        }
+    }
+
+    QFile srcFile(sourceInfo.absoluteFilePath());
+    if (!srcFile.copy(destPath)) {
+        setError(error, tr("Failed to copy word list: %1").arg(srcFile.errorString()));
+        return false;
+    }
+
+    if (importedValue) {
+        *importedValue = destPath;
+    }
+    return true;
+}
+
+bool VaultSession::removeCustomWordList(const QString& value, QString* error)
+{
+    const QFileInfo userDirInfo(QDir(resources()->userWordlistPath(QString())).absolutePath());
+    const auto userDirCanon = userDirInfo.canonicalFilePath();
+    const QFileInfo targetInfo(resolveWordListPath(value));
+    const auto targetCanon = targetInfo.canonicalFilePath();
+    if (userDirCanon.isEmpty() || targetCanon.isEmpty() || !targetCanon.startsWith(userDirCanon + QLatin1Char('/'))
+        || !targetInfo.isFile()) {
+        setError(error, tr("Only user-added custom word lists can be removed."));
+        return false;
+    }
+
+    QFile targetFile(targetCanon);
+    if (!targetFile.remove()) {
+        setError(error, tr("Failed to remove word list: %1").arg(targetFile.errorString()));
+        return false;
+    }
+    return true;
+}
+
+VaultSession::PassphraseOptions VaultSession::defaultPassphraseOptions()
+{
+    PassphraseOptions options;
+    if (config()) {
+        options.wordCount = qBound(4, config()->get(Config::PasswordGenerator_WordCount).toInt(), 20);
+        options.separator = config()->get(Config::PasswordGenerator_WordSeparator).toString();
+        options.wordCase = qBound(0, config()->get(Config::PasswordGenerator_WordCase).toInt(), 3);
+        options.wordList = config()->get(Config::PasswordGenerator_WordList).toString();
+    } else {
+        options.wordCount = PassphraseGenerator::DefaultWordCount;
+        options.separator = QString::fromLatin1(PassphraseGenerator::DefaultSeparator);
+        options.wordCase = 0;
+        options.wordList = QString::fromLatin1(PassphraseGenerator::DefaultWordList);
+    }
+    return options;
+}
+
+VaultSession::PasswordStrength VaultSession::evaluatePassphrase(const PassphraseOptions& options)
+{
+    PassphraseGenerator generator;
+    configurePassphraseGenerator(generator, options);
+    if (!generator.isWordListValid()) {
+        return {};
+    }
+    const double entropy = generator.estimateEntropy(qBound(1, options.wordCount, 20));
+    if (entropy <= 0.0) {
+        return {};
+    }
+    return strengthFromHealth(PasswordHealth(entropy));
+}
+
 QString VaultSession::generatePassphrase(const PassphraseOptions& options, QString* error)
 {
     PassphraseGenerator generator;
+    configurePassphraseGenerator(generator, options);
     if (!generator.isWordListValid()) {
-        setError(error, tr("Passphrase word list is unavailable."));
+        setError(error, tr("Passphrase word list is unavailable or contains fewer than 1,296 unique words."));
         return {};
-    }
-
-    generator.setWordCount(qBound(1, options.wordCount, 20));
-    generator.setWordSeparator(options.separator);
-    switch (options.wordCase) {
-    case 1:
-        generator.setWordCase(PassphraseGenerator::TITLECASE);
-        break;
-    case 2:
-        generator.setWordCase(PassphraseGenerator::UPPERCASE);
-        break;
-    case 3:
-        generator.setWordCase(PassphraseGenerator::MIXEDCASE);
-        break;
-    default:
-        generator.setWordCase(PassphraseGenerator::LOWERCASE);
-        break;
     }
     return generator.generatePassphrase();
 }

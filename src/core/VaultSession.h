@@ -324,6 +324,14 @@ public:
         int wordCount = 6;
         QString separator = QStringLiteral("-");
         int wordCase = 0;
+        QString wordList;
+    };
+
+    struct WordListInfo
+    {
+        QString name;
+        QString value;
+        bool isCustom = false;
     };
 
     explicit VaultSession(QObject* parent = nullptr);
@@ -400,6 +408,15 @@ public:
     static PasswordOptions defaultPasswordOptions();
     static QString generatePassword(const PasswordOptions& options, QString* error = nullptr);
     static bool isPassphraseAvailable();
+    static QList<WordListInfo> availableWordLists();
+    static QString resolveWordListPath(const QString& value);
+    static bool importCustomWordList(const QString& sourcePath,
+                                     QString* importedValue,
+                                     QString* error = nullptr,
+                                     bool overwrite = false);
+    static bool removeCustomWordList(const QString& value, QString* error = nullptr);
+    static PassphraseOptions defaultPassphraseOptions();
+    static PasswordStrength evaluatePassphrase(const PassphraseOptions& options);
     static QString generatePassphrase(const PassphraseOptions& options, QString* error = nullptr);
 
 signals:

@@ -18,12 +18,17 @@
 #include "PasswordGeneratorPanel.h"
 
 #include "ModernTheme.h"
+#include "core/Config.h"
+#include "core/Resources.h"
 #include "gui/Clipboard.h"
 #include "gui/Icons.h"
+#include "gui/MessageBox.h"
 
 #include <QButtonGroup>
 #include <QCheckBox>
 #include <QComboBox>
+#include <QFileDialog>
+#include <QFileInfo>
 #include <QFontDatabase>
 #include <QFormLayout>
 #include <QHBoxLayout>
@@ -53,8 +58,9 @@ PasswordGeneratorPanel::PasswordGeneratorPanel(Mode mode, QWidget* parent)
     auto* modeRow = new QHBoxLayout;
     m_passwordMode = new QRadioButton(tr("Password"), this);
     m_passphraseMode = new QRadioButton(tr("Passphrase"), this);
+    m_passphraseMode->setObjectName(QStringLiteral("generatorPassphraseMode"));
     m_passwordMode->setChecked(true);
-    m_passphraseMode->setEnabled(VaultSession::isPassphraseAvailable());
+    m_passphraseMode->setEnabled(true);
     auto* modeGroup = new QButtonGroup(this);
     modeGroup->addButton(m_passwordMode);
     modeGroup->addButton(m_passphraseMode);
@@ -83,6 +89,7 @@ PasswordGeneratorPanel::PasswordGeneratorPanel(Mode mode, QWidget* parent)
     layout->addLayout(strengthRow);
 
     m_errorLabel = new QLabel(this);
+    m_errorLabel->setProperty("role", QStringLiteral("errorText"));
     m_errorLabel->setTextFormat(Qt::PlainText);
     m_errorLabel->setWordWrap(true);
     m_errorLabel->setVisible(false);
@@ -130,26 +137,64 @@ PasswordGeneratorPanel::PasswordGeneratorPanel(Mode mode, QWidget* parent)
     passwordLayout->addWidget(m_excludeLookAlike);
     m_optionPages->addWidget(passwordPage);
 
+    const auto passphraseDefaults = VaultSession::defaultPassphraseOptions();
+
     auto* passphrasePage = new QWidget(m_optionPages);
     auto* passphraseForm = new QFormLayout(passphrasePage);
     passphraseForm->setContentsMargins(0, 0, 0, 0);
     m_wordCount = new QSpinBox(passphrasePage);
     m_wordCount->setObjectName(QStringLiteral("generatorWordCount"));
-    m_wordCount->setRange(4, 12);
-    m_wordCount->setValue(6);
+    m_wordCount->setRange(4, 20);
+    m_wordCount->setValue(passphraseDefaults.wordCount);
     m_separator = new QComboBox(passphrasePage);
     m_separator->addItem(tr("Hyphen (-)"), QStringLiteral("-"));
     m_separator->addItem(tr("Space"), QStringLiteral(" "));
     m_separator->addItem(tr("Period (.)"), QStringLiteral("."));
     m_separator->addItem(tr("Underscore (_)"), QStringLiteral("_"));
     m_separator->addItem(tr("Comma (,)"), QStringLiteral(","));
+    {
+        int sepIndex = m_separator->findData(passphraseDefaults.separator);
+        if (sepIndex < 0 && !passphraseDefaults.separator.isNull()) {
+            const auto label = passphraseDefaults.separator.isEmpty()
+                                   ? tr("None")
+                                   : tr("Custom (%1)").arg(passphraseDefaults.separator);
+            m_separator->addItem(label, passphraseDefaults.separator);
+            sepIndex = m_separator->count() - 1;
+        }
+        if (sepIndex >= 0) {
+            m_separator->setCurrentIndex(sepIndex);
+        }
+    }
     m_wordCase = new QComboBox(passphrasePage);
     m_wordCase->addItem(tr("lowercase"), 0);
     m_wordCase->addItem(tr("Title Case"), 1);
     m_wordCase->addItem(tr("UPPERCASE"), 2);
+    m_wordCase->addItem(tr("MiXeD Case"), 3);
+    if (const int caseIdx = m_wordCase->findData(passphraseDefaults.wordCase); caseIdx >= 0) {
+        m_wordCase->setCurrentIndex(caseIdx);
+    }
+
+    auto* wordListRow = new QHBoxLayout;
+    wordListRow->setSpacing(6);
+    m_wordListCombo = new QComboBox(passphrasePage);
+    m_wordListCombo->setObjectName(QStringLiteral("generatorWordListCombo"));
+    m_addWordListButton = new QPushButton(tr("Add…"), passphrasePage);
+    m_addWordListButton->setObjectName(QStringLiteral("generatorAddWordList"));
+    m_addWordListButton->setProperty("role", QStringLiteral("subtleAction"));
+    m_addWordListButton->setAutoDefault(false);
+    m_removeWordListButton = new QPushButton(tr("Remove"), passphrasePage);
+    m_removeWordListButton->setObjectName(QStringLiteral("generatorRemoveWordList"));
+    m_removeWordListButton->setProperty("role", QStringLiteral("subtleAction"));
+    m_removeWordListButton->setAutoDefault(false);
+    wordListRow->addWidget(m_wordListCombo, 1);
+    wordListRow->addWidget(m_addWordListButton);
+    wordListRow->addWidget(m_removeWordListButton);
+    reloadWordLists(passphraseDefaults.wordList);
+
     passphraseForm->addRow(tr("Words"), m_wordCount);
     passphraseForm->addRow(tr("Separator"), m_separator);
     passphraseForm->addRow(tr("Case"), m_wordCase);
+    passphraseForm->addRow(tr("Word list"), wordListRow);
     m_optionPages->addWidget(passphrasePage);
 
     auto* actions = new QHBoxLayout;
@@ -207,14 +252,78 @@ PasswordGeneratorPanel::PasswordGeneratorPanel(Mode mode, QWidget* parent)
     });
 
     const auto onOptionChanged = [this] { regenerate(); };
+    const auto onPassphraseOptionChanged = [this] {
+        saveGeneratorSettings();
+        regenerate();
+    };
     connect(m_lower, &QCheckBox::toggled, this, onOptionChanged);
     connect(m_upper, &QCheckBox::toggled, this, onOptionChanged);
     connect(m_numbers, &QCheckBox::toggled, this, onOptionChanged);
     connect(m_symbols, &QCheckBox::toggled, this, onOptionChanged);
     connect(m_excludeLookAlike, &QCheckBox::toggled, this, onOptionChanged);
-    connect(m_wordCount, &QSpinBox::valueChanged, this, onOptionChanged);
-    connect(m_separator, &QComboBox::currentIndexChanged, this, onOptionChanged);
-    connect(m_wordCase, &QComboBox::currentIndexChanged, this, onOptionChanged);
+    connect(m_wordCount, &QSpinBox::valueChanged, this, onPassphraseOptionChanged);
+    connect(m_separator, &QComboBox::currentIndexChanged, this, onPassphraseOptionChanged);
+    connect(m_wordCase, &QComboBox::currentIndexChanged, this, onPassphraseOptionChanged);
+    connect(m_wordListCombo, &QComboBox::currentIndexChanged, this, [this] {
+        updateWordListButtons();
+        saveGeneratorSettings();
+        regenerate();
+    });
+    connect(m_addWordListButton, &QPushButton::clicked, this, [this] {
+        const auto filter = QStringLiteral("%1 (*.txt *.asc *.wordlist);;%2 (*)").arg(tr("Wordlists"), tr("All files"));
+        const auto filePath = QFileDialog::getOpenFileName(this, tr("Select Custom Wordlist"), QString(), filter);
+        if (filePath.isEmpty()) {
+            return;
+        }
+
+        bool overwrite = false;
+        const auto targetPath = resources()->userWordlistPath(QFileInfo(filePath).fileName());
+        if (QFileInfo::exists(targetPath)) {
+            const auto ans = MessageBox::warning(
+                this,
+                tr("Overwrite Wordlist?"),
+                tr("Word list \"%1\" already exists as a custom word list.\nDo you want to overwrite it?")
+                    .arg(QFileInfo(filePath).fileName()),
+                MessageBox::Overwrite | MessageBox::Cancel,
+                MessageBox::Cancel);
+            if (ans != MessageBox::Overwrite) {
+                return;
+            }
+            overwrite = true;
+        }
+
+        QString error;
+        if (!addCustomWordListFromFile(filePath, &error, overwrite)) {
+            m_errorLabel->setText(error);
+            m_errorLabel->setVisible(!error.isEmpty());
+        }
+    });
+    connect(m_removeWordListButton, &QPushButton::clicked, this, [this] {
+        if (!m_wordListCombo || m_wordListCombo->currentIndex() < 0
+            || !m_wordListCombo->currentData(Qt::UserRole + 1).toBool()) {
+            return;
+        }
+        const auto name = m_wordListCombo->currentText();
+        const auto value = m_wordListCombo->currentData().toString();
+        const auto ans = MessageBox::question(this,
+                                              tr("Confirm Remove Wordlist"),
+                                              tr("Do you really want to remove the custom word list \"%1\"?").arg(name),
+                                              MessageBox::Remove | MessageBox::Cancel,
+                                              MessageBox::Cancel);
+        if (ans != MessageBox::Remove) {
+            return;
+        }
+
+        QString error;
+        if (!VaultSession::removeCustomWordList(value, &error)) {
+            m_errorLabel->setText(error);
+            m_errorLabel->setVisible(!error.isEmpty());
+            return;
+        }
+        reloadWordLists();
+        saveGeneratorSettings();
+        regenerate();
+    });
     connect(regenerateButton, &QPushButton::clicked, this, onOptionChanged);
     connect(m_copyButton, &QPushButton::clicked, this, [this] {
         if (!m_preview->text().isEmpty()) {
@@ -239,11 +348,7 @@ void PasswordGeneratorPanel::regenerate()
         options.excludeLookAlike = m_excludeLookAlike->isChecked();
         generated = VaultSession::generatePassword(options, &error);
     } else {
-        VaultSession::PassphraseOptions options;
-        options.wordCount = m_wordCount->value();
-        options.separator = m_separator->currentData().toString();
-        options.wordCase = m_wordCase->currentData().toInt();
-        generated = VaultSession::generatePassphrase(options, &error);
+        generated = VaultSession::generatePassphrase(currentPassphraseOptions(), &error);
     }
 
     m_preview->setText(generated);
@@ -274,9 +379,106 @@ QString PasswordGeneratorPanel::currentPassword() const
     return m_preview->text();
 }
 
+bool PasswordGeneratorPanel::addCustomWordListFromFile(const QString& filePath, QString* error, bool overwrite)
+{
+    QString importedValue;
+    QString localError;
+    if (!VaultSession::importCustomWordList(filePath, &importedValue, &localError, overwrite)) {
+        if (error) {
+            *error = localError;
+        }
+        return false;
+    }
+
+    reloadWordLists(importedValue);
+    if (m_passphraseMode && !m_passphraseMode->isChecked()) {
+        const QSignalBlocker block(m_passwordMode);
+        m_passphraseMode->setChecked(true);
+        m_optionPages->setCurrentIndex(1);
+    }
+    saveGeneratorSettings();
+    regenerate();
+    return true;
+}
+
+void PasswordGeneratorPanel::reloadWordLists(const QString& preferredValue)
+{
+    if (!m_wordListCombo) {
+        return;
+    }
+    const QSignalBlocker block(m_wordListCombo);
+    const auto previous = preferredValue.isEmpty() ? m_wordListCombo->currentData().toString() : preferredValue;
+    m_wordListCombo->clear();
+
+    const auto lists = VaultSession::availableWordLists();
+    for (const auto& item : lists) {
+        const auto label = item.isCustom ? item.name : tr("(System) %1").arg(item.name);
+        m_wordListCombo->addItem(label, item.value);
+        const int idx = m_wordListCombo->count() - 1;
+        m_wordListCombo->setItemData(idx, item.isCustom, Qt::UserRole + 1);
+    }
+
+    if (lists.isEmpty()) {
+        m_wordListCombo->addItem(tr("No word lists available"), QString());
+        m_wordListCombo->setEnabled(false);
+    } else {
+        m_wordListCombo->setEnabled(true);
+        int selectedIdx = m_wordListCombo->findData(previous);
+        if (selectedIdx < 0 && !previous.isEmpty()) {
+            const auto prevFile = QFileInfo(previous).fileName();
+            for (int i = 0; i < m_wordListCombo->count(); ++i) {
+                if (QFileInfo(m_wordListCombo->itemData(i).toString()).fileName() == prevFile) {
+                    selectedIdx = i;
+                    break;
+                }
+            }
+        }
+        if (selectedIdx < 0) {
+            selectedIdx = 0;
+        }
+        m_wordListCombo->setCurrentIndex(selectedIdx);
+    }
+    updateWordListButtons();
+}
+
+VaultSession::PassphraseOptions PasswordGeneratorPanel::currentPassphraseOptions() const
+{
+    VaultSession::PassphraseOptions options;
+    options.wordCount = m_wordCount ? m_wordCount->value() : 6;
+    options.separator = m_separator ? m_separator->currentData().toString() : QStringLiteral("-");
+    options.wordCase = m_wordCase ? m_wordCase->currentData().toInt() : 0;
+    options.wordList = m_wordListCombo ? m_wordListCombo->currentData().toString() : QString();
+    return options;
+}
+
+void PasswordGeneratorPanel::saveGeneratorSettings() const
+{
+    if (!config()) {
+        return;
+    }
+    const auto options = currentPassphraseOptions();
+    config()->set(Config::PasswordGenerator_WordCount, options.wordCount);
+    config()->set(Config::PasswordGenerator_WordSeparator, options.separator);
+    config()->set(Config::PasswordGenerator_WordCase, options.wordCase);
+    if (!options.wordList.isEmpty()) {
+        config()->set(Config::PasswordGenerator_WordList, options.wordList);
+    }
+}
+
+void PasswordGeneratorPanel::updateWordListButtons()
+{
+    const bool isCustom = m_wordListCombo && m_wordListCombo->currentIndex() >= 0
+                          && m_wordListCombo->currentData(Qt::UserRole + 1).toBool();
+    if (m_removeWordListButton) {
+        m_removeWordListButton->setEnabled(isCustom);
+    }
+}
+
 void PasswordGeneratorPanel::updateStrength(const QString& password)
 {
-    const auto strength = VaultSession::evaluatePassword(password);
+    const auto strength = (m_passphraseMode && m_passphraseMode->isChecked() && !password.isEmpty())
+                              ? VaultSession::evaluatePassphrase(currentPassphraseOptions())
+                              : VaultSession::evaluatePassword(password);
     m_strengthBar->setValue(strengthPercent(strength));
     m_strengthBar->setStyleSheet(
         ModernTheme::strengthProgressBarStylesheet(ModernTheme::colors(palette()), strength.quality));

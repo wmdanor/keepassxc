@@ -34,8 +34,11 @@
 
 #include <QCryptographicHash>
 #include <QDir>
+#include <QFile>
+#include <QScopeGuard>
 #include <QTemporaryDir>
 #include <QTest>
+#include <QTextStream>
 
 namespace
 {
@@ -70,6 +73,7 @@ private slots:
     void testAttachmentsAndHistory();
     void testMetadataIconsExpiryAndTotpUri();
     void testChallengeResponseUnlock();
+    void testPassphraseCustomWordList();
 
 private:
     QTemporaryDir m_dir;
@@ -1487,6 +1491,80 @@ void TestVaultSession::testChallengeResponseUnlock()
     QVERIFY2(session.unlock(kfCrPath, QStringLiteral("disposable"), keyFilePath, &error, matchingCr),
              qPrintable(error));
     session.lock();
+}
+
+void TestVaultSession::testPassphraseCustomWordList()
+{
+    // 1. Short / invalid wordlist (< 1296 unique words) is rejected
+    const auto invalidPath = m_dir.filePath(QStringLiteral("too-short.wordlist"));
+    {
+        QFile f(invalidPath);
+        QVERIFY(f.open(QIODevice::WriteOnly | QIODevice::Text));
+        QTextStream out(&f);
+        for (int i = 0; i < 20; ++i) {
+            out << "word" << i << '\n';
+        }
+    }
+    QString importedValue;
+    QString error;
+    QVERIFY(!VaultSession::importCustomWordList(invalidPath, &importedValue, &error));
+    QVERIFY(!error.isEmpty());
+
+    // 2. Valid wordlist (>= 1296 unique words) imports cleanly
+    const auto validPath = m_dir.filePath(QStringLiteral("custom-slice2.wordlist"));
+    {
+        QFile f(validPath);
+        QVERIFY(f.open(QIODevice::WriteOnly | QIODevice::Text));
+        QTextStream out(&f);
+        for (int i = 0; i < 1400; ++i) {
+            out << QStringLiteral("cword%1").arg(i, 4, 10, QLatin1Char('0')) << '\n';
+        }
+    }
+    auto cleanupWordlist = qScopeGuard([&] {
+        if (!importedValue.isEmpty()) {
+            VaultSession::removeCustomWordList(importedValue, nullptr);
+        }
+    });
+
+    error.clear();
+    QVERIFY2(VaultSession::importCustomWordList(validPath, &importedValue, &error), qPrintable(error));
+    QVERIFY(!importedValue.isEmpty());
+    // Overwrite false refuses duplicate, overwrite true succeeds
+    QVERIFY(!VaultSession::importCustomWordList(validPath, &importedValue, &error, false));
+    QVERIFY2(VaultSession::importCustomWordList(validPath, &importedValue, &error, true), qPrintable(error));
+
+    const auto lists = VaultSession::availableWordLists();
+    bool foundCustom = false;
+    for (const auto& item : lists) {
+        if (item.isCustom && item.name == QStringLiteral("custom-slice2.wordlist")) {
+            foundCustom = true;
+            QCOMPARE(item.value, importedValue);
+        }
+    }
+    QVERIFY(foundCustom);
+
+    VaultSession::PassphraseOptions opts;
+    opts.wordCount = 5;
+    opts.separator = QStringLiteral("-");
+    opts.wordCase = 0;
+    opts.wordList = importedValue;
+
+    const auto generated = VaultSession::generatePassphrase(opts, &error);
+    QVERIFY2(!generated.isEmpty(), qPrintable(error));
+    const auto words = generated.split(QLatin1Char('-'));
+    QCOMPARE(words.size(), 5);
+    for (const auto& w : words) {
+        QVERIFY2(w.startsWith(QStringLiteral("cword")), qPrintable(w));
+    }
+
+    const auto strength = VaultSession::evaluatePassphrase(opts);
+    QVERIFY(strength.entropy > 45.0);
+    QVERIFY(strength.quality != VaultSession::PasswordStrength::Quality::Empty);
+
+    // 3. Removing a built-in/non-custom path must fail; removing custom succeeds
+    QVERIFY(!VaultSession::removeCustomWordList(QStringLiteral("eff_large.wordlist"), &error));
+    QVERIFY2(VaultSession::removeCustomWordList(importedValue, &error), qPrintable(error));
+    importedValue.clear();
 }
 
 #include "TestVaultSession.moc"

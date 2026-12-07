@@ -49,6 +49,7 @@ public:
     void regenerate();
     void clearSecrets();
     QString currentPassword() const;
+    bool addCustomWordListFromFile(const QString& filePath, QString* error = nullptr, bool overwrite = true);
 
     static QString strengthText(const VaultSession::PasswordStrength& strength);
     static int strengthPercent(const VaultSession::PasswordStrength& strength);
@@ -58,6 +59,10 @@ signals:
     void closeRequested();
 
 private:
+    void reloadWordLists(const QString& preferredValue = {});
+    VaultSession::PassphraseOptions currentPassphraseOptions() const;
+    void saveGeneratorSettings() const;
+    void updateWordListButtons();
     void updateStrength(const QString& password);
 
     QRadioButton* m_passwordMode;
@@ -75,6 +80,9 @@ private:
     QSpinBox* m_wordCount;
     QComboBox* m_separator;
     QComboBox* m_wordCase;
+    QComboBox* m_wordListCombo = nullptr;
+    QPushButton* m_addWordListButton = nullptr;
+    QPushButton* m_removeWordListButton = nullptr;
 
     QLineEdit* m_preview;
     QProgressBar* m_strengthBar;

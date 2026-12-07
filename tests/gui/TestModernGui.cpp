@@ -65,6 +65,7 @@
 #include <QPlainTextEdit>
 #include <QProgressBar>
 #include <QPushButton>
+#include <QRadioButton>
 #include <QScopeGuard>
 #include <QScrollArea>
 #include <QScrollBar>
@@ -72,6 +73,7 @@
 #include <QStackedWidget>
 #include <QTemporaryDir>
 #include <QTest>
+#include <QTextStream>
 #include <QTimer>
 #include <QTreeWidget>
 
@@ -258,6 +260,7 @@ private slots:
     void testMetadataIconsExpiryAndTotpQr();
     void testUnlockRecentDatabasesAndHardwareKeyUi();
     void testUnlockErrorLayoutAndBusyState();
+    void testPassphraseCustomWordList();
 
 private:
     QString createDisposableVault(const QString& filename, QUuid* entryUuid = nullptr);
@@ -1940,6 +1943,60 @@ void TestModernGui::testUnlockErrorLayoutAndBusyState()
     QTest::keyClick(pwEdit, Qt::Key_Return);
     QTRY_COMPARE(pages->currentIndex(), 1);
     QVERIFY(pwEdit->text().isEmpty());
+}
+
+void TestModernGui::testPassphraseCustomWordList()
+{
+    const auto origWordList = config()->get(Config::PasswordGenerator_WordList);
+    const auto origWordCount = config()->get(Config::PasswordGenerator_WordCount);
+    const auto origSep = config()->get(Config::PasswordGenerator_WordSeparator);
+    const auto origCase = config()->get(Config::PasswordGenerator_WordCase);
+    auto restoreConfig = qScopeGuard([&] {
+        config()->set(Config::PasswordGenerator_WordList, origWordList);
+        config()->set(Config::PasswordGenerator_WordCount, origWordCount);
+        config()->set(Config::PasswordGenerator_WordSeparator, origSep);
+        config()->set(Config::PasswordGenerator_WordCase, origCase);
+    });
+
+    const auto customSrc = m_dir.filePath(QStringLiteral("gui-custom-words.txt"));
+    {
+        QFile f(customSrc);
+        QVERIFY(f.open(QIODevice::WriteOnly | QIODevice::Text));
+        QTextStream out(&f);
+        for (int i = 0; i < 1350; ++i) {
+            out << QStringLiteral("gword%1").arg(i, 4, 10, QLatin1Char('0')) << '\n';
+        }
+    }
+
+    auto* generatorButton = m_window->findChild<QPushButton*>(QStringLiteral("generatorButton"));
+    QVERIFY(generatorButton);
+    generatorButton->click();
+    QTRY_VERIFY(m_window->findChild<QDialog*>(QStringLiteral("modernDialog")) != nullptr);
+    auto* dialog = m_window->findChild<QDialog*>(QStringLiteral("modernDialog"));
+    auto* panel = dialog->findChild<PasswordGeneratorPanel*>();
+    QVERIFY(panel);
+
+    auto* phraseRadio = panel->findChild<QRadioButton*>(QStringLiteral("generatorPassphraseMode"));
+    auto* wordListCombo = panel->findChild<QComboBox*>(QStringLiteral("generatorWordListCombo"));
+    auto* addBtn = panel->findChild<QPushButton*>(QStringLiteral("generatorAddWordList"));
+    auto* removeBtn = panel->findChild<QPushButton*>(QStringLiteral("generatorRemoveWordList"));
+    auto* preview = panel->findChild<QLineEdit*>(QStringLiteral("generatorPreview"));
+    QVERIFY(phraseRadio && wordListCombo && addBtn && removeBtn && preview);
+
+    phraseRadio->click();
+    QApplication::processEvents();
+
+    QString error;
+    QVERIFY2(panel->addCustomWordListFromFile(customSrc, &error, true), qPrintable(error));
+    const auto importedPath = wordListCombo->currentData().toString();
+    auto cleanupFile = qScopeGuard([&] { VaultSession::removeCustomWordList(importedPath, nullptr); });
+
+    QVERIFY(wordListCombo->currentData(Qt::UserRole + 1).toBool());
+    QVERIFY(removeBtn->isEnabled());
+    QCOMPARE(config()->get(Config::PasswordGenerator_WordList).toString(), importedPath);
+    QVERIFY(preview->text().contains(QStringLiteral("gword"), Qt::CaseInsensitive));
+
+    dialog->close();
 }
 
 #include "TestModernGui.moc"
