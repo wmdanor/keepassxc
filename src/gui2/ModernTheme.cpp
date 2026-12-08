@@ -498,7 +498,8 @@ namespace ModernTheme
                                       c.accentText.name(),
                                       (c.dark ? c.accent.lighter(114) : c.accent.darker(108)).name());
 
-        const auto controlsCss = QStringLiteral(R"(
+        const auto controlsCss =
+            QStringLiteral(R"(
             QComboBox {
                 padding: 5px 26px 5px 8px;
             }
@@ -618,7 +619,7 @@ namespace ModernTheme
             }
             QCheckBox::indicator:disabled {
                 background: %11;
-                border: 1px solid %5;
+                border: 1px solid %12;
             }
             QRadioButton {
                 spacing: 7px;
@@ -646,7 +647,7 @@ namespace ModernTheme
             }
             QRadioButton::indicator:disabled {
                 background: %11;
-                border: 1px solid %5;
+                border: 1px solid %12;
             }
             QPushButton[hasMenu="true"] {
                 padding-right: 22px;
@@ -660,17 +661,18 @@ namespace ModernTheme
                 right: 6px;
             }
         )")
-                                     .arg(chevronDown,
-                                          chevronUp,
-                                          c.primaryText.name(),
-                                          c.divider.name(),
-                                          c.cardBorder.name(),
-                                          c.paneBg.name(),
-                                          c.accent.name(),
-                                          c.hoverBg.name(),
-                                          c.infoText.name(),
-                                          c.accentText.name(),
-                                          c.cardBg.name());
+                .arg(chevronDown,
+                     chevronUp,
+                     c.primaryText.name(),
+                     c.divider.name(),
+                     (c.dark ? blend(c.primaryText, c.cardBg, 0.38) : blend(c.primaryText, c.cardBg, 0.34)).name(),
+                     c.paneBg.name(),
+                     c.accent.name(),
+                     c.hoverBg.name(),
+                     (c.dark ? blend(c.primaryText, c.cardBg, 0.58) : blend(c.primaryText, c.cardBg, 0.50)).name(),
+                     c.accentText.name(),
+                     c.cardBg.name(),
+                     (c.dark ? blend(c.primaryText, c.cardBg, 0.28) : blend(c.primaryText, c.cardBg, 0.24)).name());
 
         return baseCss + controlsCss;
     }

@@ -1906,8 +1906,16 @@ void TestModernGui::testUnlockRecentDatabasesAndHardwareKeyUi()
 
 void TestModernGui::testUnlockErrorLayoutAndBusyState()
 {
+    const auto oldTheme = config()->get(Config::GUI_ApplicationTheme);
+    const auto restoreTheme = qScopeGuard([&] {
+        config()->set(Config::GUI_ApplicationTheme, oldTheme);
+        kpxcApp->applyTheme();
+    });
+    config()->set(Config::GUI_ApplicationTheme, QStringLiteral("dark"));
+    kpxcApp->applyTheme();
+
     const auto dbPath = createDisposableVault(QStringLiteral("unlock-error-layout.kdbx"));
-    m_window->resize(1000, 660);
+    m_window->resize(960, 640);
     m_window->show();
     QVERIFY(QTest::qWaitForWindowExposed(m_window.get()));
 
@@ -1926,7 +1934,16 @@ void TestModernGui::testUnlockErrorLayoutAndBusyState()
     auto* useHwCheck = m_window->findChild<QCheckBox*>(QStringLiteral("unlockUseHardwareKey"));
     auto* hwCombo = m_window->findChild<QComboBox*>(QStringLiteral("unlockHardwareKeyCombo"));
     auto* hwRefresh = m_window->findChild<QPushButton*>(QStringLiteral("unlockRefreshHardwareKeys"));
-    QVERIFY(unlockScroll && recentSection && statusLabel && progress && useHwCheck && hwCombo && hwRefresh);
+    auto* openBtn = m_window->findChild<QPushButton*>(QStringLiteral("openDatabaseButton"));
+    QPushButton* unlockBtn = nullptr;
+    for (auto* btn : unlockScroll->findChildren<QPushButton*>()) {
+        if (btn->text() == tr("Unlock")) {
+            unlockBtn = btn;
+            break;
+        }
+    }
+    QVERIFY(unlockScroll && recentSection && statusLabel && progress && useHwCheck && hwCombo && hwRefresh && openBtn
+            && unlockBtn);
     QVERIFY(recentSection->isVisible());
 
     QLineEdit* pwEdit = nullptr;
@@ -1953,6 +1970,28 @@ void TestModernGui::testUnlockErrorLayoutAndBusyState()
     QVERIFY2(useHwCheck->height() >= 20, qPrintable(QStringLiteral("useHwCheck height=%1").arg(useHwCheck->height())));
     QVERIFY2(hwCombo->height() >= 28, qPrintable(QStringLiteral("hwCombo height=%1").arg(hwCombo->height())));
     QVERIFY2(hwRefresh->height() >= 28, qPrintable(QStringLiteral("hwRefresh height=%1").arg(hwRefresh->height())));
+    QVERIFY2(statusLabel->height() >= statusLabel->heightForWidth(statusLabel->width()) - 2,
+             qPrintable(QStringLiteral("status height=%1, needed=%2")
+                            .arg(statusLabel->height())
+                            .arg(statusLabel->heightForWidth(statusLabel->width()))));
+
+    auto* card = unlockScroll->findChild<QFrame*>(QStringLiteral("fieldCard"));
+    QVERIFY(card);
+    const auto rectInCard = [card](const QWidget* w) { return QRect(w->mapTo(card, QPoint(0, 0)), w->size()); };
+    const QRect useHwRect = rectInCard(useHwCheck);
+    const QRect hwComboRect = rectInCard(hwCombo);
+    const QRect hwRefreshRect = rectInCard(hwRefresh);
+    const QRect unlockBtnRect = rectInCard(unlockBtn);
+    const QRect openBtnRect = rectInCard(openBtn);
+    const QRect statusRect = rectInCard(statusLabel);
+    const QRect recentRect = rectInCard(recentSection);
+
+    QVERIFY(useHwRect.bottom() < hwComboRect.top());
+    QVERIFY(hwComboRect.bottom() < unlockBtnRect.top());
+    QVERIFY(hwRefreshRect.bottom() < unlockBtnRect.top());
+    QVERIFY(openBtnRect.bottom() < statusRect.top());
+    QVERIFY(!statusRect.intersects(recentRect));
+    QVERIFY(statusRect.bottom() < recentRect.top());
     QCOMPARE(unlockScroll->horizontalScrollBar()->maximum(), 0);
 
     pwEdit->setText(QStringLiteral("disposable"));

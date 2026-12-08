@@ -84,6 +84,7 @@
 #include <QProcess>
 #include <QProgressBar>
 #include <QPushButton>
+#include <QResizeEvent>
 #include <QScopeGuard>
 #include <QScopedValueRollback>
 #include <QScrollArea>
@@ -96,6 +97,8 @@
 #include <QStringDecoder>
 #include <QStyle>
 #include <QStyleOption>
+#include <QTextLayout>
+#include <QTextOption>
 #include <QTimer>
 #include <QTreeWidget>
 #include <QUrl>
@@ -103,6 +106,7 @@
 #include <QWindow>
 
 #include <algorithm>
+#include <cmath>
 #include <functional>
 
 namespace
@@ -135,6 +139,46 @@ namespace
         return false;
     }
 
+    int layoutWrappedLines(const QString& text,
+                           const QFont& font,
+                           int innerWidth,
+                           QPainter* painter = nullptr,
+                           const QPoint& origin = {})
+    {
+        const QFontMetrics fm(font);
+        if (text.isEmpty()) {
+            return fm.lineSpacing() + 2;
+        }
+        QTextOption option;
+        option.setWrapMode(QTextOption::WrapAtWordBoundaryOrAnywhere);
+        int totalHeight = 0;
+        const int wrapWidth = std::max(1, innerWidth);
+        const auto paragraphs = text.split(QLatin1Char('\n'));
+        for (const auto& para : paragraphs) {
+            if (para.isEmpty()) {
+                totalHeight += fm.lineSpacing();
+                continue;
+            }
+            QTextLayout textLayout(para, font);
+            textLayout.setTextOption(option);
+            textLayout.beginLayout();
+            while (true) {
+                QTextLine line = textLayout.createLine();
+                if (!line.isValid()) {
+                    break;
+                }
+                line.setLineWidth(wrapWidth);
+                line.setPosition(QPointF(0, totalHeight));
+                totalHeight += static_cast<int>(std::ceil(line.height()));
+            }
+            textLayout.endLayout();
+            if (painter) {
+                textLayout.draw(painter, origin);
+            }
+        }
+        return std::max(fm.lineSpacing(), totalHeight) + 2;
+    }
+
     class WrappingLabel final : public QLabel
     {
     public:
@@ -143,7 +187,7 @@ namespace
         {
             setTextFormat(Qt::PlainText);
             setWordWrap(true);
-            QSizePolicy policy(QSizePolicy::Expanding, QSizePolicy::Preferred);
+            QSizePolicy policy(QSizePolicy::Expanding, QSizePolicy::Minimum);
             policy.setHeightForWidth(true);
             setSizePolicy(policy);
         }
@@ -156,34 +200,41 @@ namespace
         int heightForWidth(int width) const override
         {
             const auto margins = contentsMargins();
-            const int innerW = std::max(1, width - margins.left() - margins.right());
-            const QFontMetrics fm(font());
-            const auto display = text();
-            if (display.isEmpty()) {
-                return fm.lineSpacing() + margins.top() + margins.bottom() + 2;
-            }
-            const QRect bounds = fm.boundingRect(
-                QRect(0, 0, innerW, 16777215), Qt::AlignLeft | Qt::AlignTop | Qt::TextWrapAnywhere, display);
-            return std::max(fm.lineSpacing(), bounds.height()) + margins.top() + margins.bottom() + 2;
+            const QRect cr = contentsRect();
+            const int horizInset = rect().isValid() && !rect().isEmpty() ? std::max(0, rect().width() - cr.width())
+                                                                         : (margins.left() + margins.right());
+            const int vertInset = rect().isValid() && !rect().isEmpty() ? std::max(0, rect().height() - cr.height())
+                                                                        : (margins.top() + margins.bottom());
+            const int innerW = std::max(1, width - horizInset);
+            return layoutWrappedLines(text(), font(), innerW) + vertInset;
         }
 
         QSize sizeHint() const override
         {
-            const int targetW = width() > 0 ? width() : 240;
+            const int targetW = width() > 0 ? width() : 320;
             return QSize(targetW, heightForWidth(targetW));
         }
 
         QSize minimumSizeHint() const override
         {
-            const auto margins = contentsMargins();
-            return QSize(0, fontMetrics().lineSpacing() + margins.top() + margins.bottom() + 2);
+            const int targetW = width() > 0 ? width() : 320;
+            return QSize(0, heightForWidth(targetW));
         }
 
     protected:
+        void resizeEvent(QResizeEvent* event) override
+        {
+            QLabel::resizeEvent(event);
+            if (event->oldSize().width() != event->size().width()) {
+                updateGeometry();
+            }
+        }
+
         void changeEvent(QEvent* event) override
         {
             QLabel::changeEvent(event);
-            if (event->type() == QEvent::FontChange || event->type() == QEvent::StyleChange) {
+            if (event->type() == QEvent::FontChange || event->type() == QEvent::StyleChange
+                || event->type() == QEvent::Polish || event->type() == QEvent::ContentsRectChange) {
                 updateGeometry();
             }
         }
@@ -195,13 +246,10 @@ namespace
             QStyleOption opt;
             opt.initFrom(this);
             style()->drawPrimitive(QStyle::PE_Widget, &opt, &painter, this);
-            style()->drawItemText(&painter,
-                                  contentsRect(),
-                                  Qt::AlignLeft | Qt::AlignTop | Qt::TextWrapAnywhere,
-                                  opt.palette,
-                                  isEnabled(),
-                                  text(),
-                                  foregroundRole());
+            painter.setFont(font());
+            painter.setPen(opt.palette.color(isEnabled() ? QPalette::Active : QPalette::Disabled, foregroundRole()));
+            const QRect cr = contentsRect();
+            layoutWrappedLines(text(), font(), std::max(1, cr.width()), &painter, cr.topLeft());
         }
     };
 
@@ -1508,6 +1556,7 @@ QWidget* ModernWindow::createUnlockPage()
 
     auto* page = new QWidget(scroll);
     page->setObjectName(QStringLiteral("unlockViewport"));
+    page->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Minimum);
     auto* layout = new QVBoxLayout(page);
     layout->setContentsMargins(16, 12, 16, 12);
     layout->addStretch(1);
@@ -1525,24 +1574,39 @@ QWidget* ModernWindow::createUnlockPage()
     cardLayout->addWidget(
         label(tr("Enter your master password or key file to unlock this vault."), card, QStringLiteral("infoText")));
 
-    auto* form = new QFormLayout;
-    form->setRowWrapPolicy(QFormLayout::WrapAllRows);
-    form->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
+    const auto addFieldGroup = [card, cardLayout](const QString& titleText, QWidget* fieldWidget) {
+        auto* box = new QVBoxLayout;
+        box->setSpacing(4);
+        box->addWidget(label(titleText, card, QStringLiteral("fieldLabel")));
+        box->addWidget(fieldWidget);
+        cardLayout->addLayout(box);
+    };
+    const auto addFieldLayout = [card, cardLayout](const QString& titleText, QLayout* fieldLayout) {
+        auto* box = new QVBoxLayout;
+        box->setSpacing(4);
+        box->addWidget(label(titleText, card, QStringLiteral("fieldLabel")));
+        box->addLayout(fieldLayout);
+        cardLayout->addLayout(box);
+    };
+
     m_status = wrapLabel({}, card, QStringLiteral("infoText"));
     m_status->setObjectName(QStringLiteral("unlockStatusLabel"));
     m_status->setVisible(false);
+
     m_password = new QLineEdit(card);
     m_password->setEchoMode(QLineEdit::Password);
-    m_password->setMinimumHeight(32);
+    m_password->setFixedHeight(34);
     m_password->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+
     m_keyFile = new QLineEdit(card);
-    m_keyFile->setMinimumHeight(32);
+    m_keyFile->setFixedHeight(34);
     m_keyFile->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
     m_keyFileBrowseButton = new QPushButton(tr("Browse…"), card);
     m_keyFileBrowseButton->setProperty("role", QStringLiteral("subtleAction"));
-    m_keyFileBrowseButton->setMinimumHeight(32);
+    m_keyFileBrowseButton->setFixedHeight(34);
     m_keyFileBrowseButton->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
     auto* keyRow = new QHBoxLayout;
+    keyRow->setSpacing(6);
     keyRow->addWidget(m_keyFile, 1);
     keyRow->addWidget(m_keyFileBrowseButton);
 
@@ -1557,13 +1621,13 @@ QWidget* ModernWindow::createUnlockPage()
     m_hardwareKeyCombo = new QComboBox(card);
     m_hardwareKeyCombo->setObjectName(QStringLiteral("unlockHardwareKeyCombo"));
     m_hardwareKeyCombo->addItem(tr("No hardware keys detected"));
-    m_hardwareKeyCombo->setMinimumHeight(32);
+    m_hardwareKeyCombo->setFixedHeight(34);
     m_hardwareKeyCombo->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
     m_hardwareKeyCombo->setEnabled(false);
     m_refreshHardwareKeys = new QPushButton(tr("Refresh"), card);
     m_refreshHardwareKeys->setObjectName(QStringLiteral("unlockRefreshHardwareKeys"));
     m_refreshHardwareKeys->setProperty("role", QStringLiteral("subtleAction"));
-    m_refreshHardwareKeys->setMinimumHeight(32);
+    m_refreshHardwareKeys->setFixedHeight(34);
     m_refreshHardwareKeys->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
     hwRow->addWidget(m_hardwareKeyCombo, 1);
     hwRow->addWidget(m_refreshHardwareKeys);
@@ -1575,7 +1639,7 @@ QWidget* ModernWindow::createUnlockPage()
 
     m_unlockButton = new QPushButton(tr("Unlock"), card);
     m_unlockButton->setProperty("role", QStringLiteral("primaryAction"));
-    m_unlockButton->setMinimumHeight(36);
+    m_unlockButton->setFixedHeight(38);
     m_unlockButton->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
     m_unlockProgress = new QProgressBar(card);
     m_unlockProgress->setObjectName(QStringLiteral("unlockProgressBar"));
@@ -1584,10 +1648,9 @@ QWidget* ModernWindow::createUnlockPage()
     m_unlockProgress->setFixedHeight(4);
     m_unlockProgress->setVisible(false);
 
-    form->addRow(label(tr("Password"), card, QStringLiteral("fieldLabel")), m_password);
-    form->addRow(label(tr("Key file"), card, QStringLiteral("fieldLabel")), keyRow);
-    form->addRow(label(tr("Hardware key"), card, QStringLiteral("fieldLabel")), hwBox);
-    cardLayout->addLayout(form);
+    addFieldGroup(tr("Password"), m_password);
+    addFieldLayout(tr("Key file"), keyRow);
+    addFieldLayout(tr("Hardware key"), hwBox);
     cardLayout->addWidget(m_unlockButton);
     cardLayout->addWidget(m_unlockProgress);
 
@@ -1596,12 +1659,12 @@ QWidget* ModernWindow::createUnlockPage()
     m_openButton = new QPushButton(tr("Open database…"), card);
     m_openButton->setObjectName(QStringLiteral("openDatabaseButton"));
     m_openButton->setProperty("role", QStringLiteral("subtleAction"));
-    m_openButton->setMinimumHeight(32);
+    m_openButton->setFixedHeight(34);
     m_openButton->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
     m_newDatabaseButton = new QPushButton(tr("New database…"), card);
     m_newDatabaseButton->setObjectName(QStringLiteral("newDatabaseButton"));
     m_newDatabaseButton->setProperty("role", QStringLiteral("subtleAction"));
-    m_newDatabaseButton->setMinimumHeight(32);
+    m_newDatabaseButton->setFixedHeight(34);
     m_newDatabaseButton->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
     cardActions->addWidget(m_openButton, 1);
     cardActions->addWidget(m_newDatabaseButton, 1);
@@ -2121,6 +2184,11 @@ void ModernWindow::setUnlockStatus(const QString& text, bool isError)
     m_status->style()->unpolish(m_status);
     m_status->style()->polish(m_status);
     m_status->setVisible(!trimmed.isEmpty());
+    m_status->updateGeometry();
+    if (auto* parent = m_status->parentWidget(); parent && parent->layout()) {
+        parent->layout()->invalidate();
+        parent->layout()->activate();
+    }
 }
 
 void ModernWindow::setUnlockBusy(bool busy)

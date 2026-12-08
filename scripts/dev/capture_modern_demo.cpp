@@ -592,6 +592,19 @@ int main(int argc, char* argv[])
             lockBtn->click();
             pumpUi(60);
         }
+
+        window.resize(1000, 660);
+        window.openDatabase(vaultPath);
+        pumpUi(60);
+        for (auto* edit : window.findChildren<QLineEdit*>()) {
+            if (edit->echoMode() == QLineEdit::Password && edit->objectName().isEmpty()) {
+                edit->setText(QStringLiteral("wrong-password"));
+                QTest::keyClick(edit, Qt::Key_Return);
+                pumpUi(160);
+                break;
+            }
+        }
+        rec.snap(&window, outDir + QStringLiteral("/modern_01b_unlock_error_dark.png"));
     }
 
     clipboard()->clearCopiedText();
