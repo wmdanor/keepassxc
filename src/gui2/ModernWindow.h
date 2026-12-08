@@ -22,6 +22,7 @@
 #include <QMainWindow>
 #include <QPixmap>
 #include <QPointer>
+#include <QSystemTrayIcon>
 #include <QTimer>
 
 #include "config-keepassx.h"
@@ -61,6 +62,8 @@ public:
     void openDatabase(const QString& path, const QString& password = {}, const QString& keyFile = {});
     void restoreLastDatabase();
     void bringToFront();
+    void minimizeOrHide();
+    void hideWindow();
 
 protected:
     void changeEvent(QEvent* event) override;
@@ -91,8 +94,17 @@ private:
     void connectDatabaseSignals(const QSharedPointer<Database>& db);
     void scheduleExternalMutationRefresh();
     void handleExternalDatabaseMutation();
+    void handleDatabaseFileChanged(bool triggeredBySave);
+    bool isTrayIconEnabled() const;
+    void updateTrayIcon();
+    void toggleWindow();
+    void quitApplication();
+    void trayIconTriggered(QSystemTrayIcon::ActivationReason reason);
 #ifdef KPXC_FEATURE_BROWSER
     void performBrowserUnlock();
+#endif
+#ifdef KPXC_FEATURE_SSHAGENT
+    void clearSshAgent();
 #endif
     void updateActionIcons();
     void updateThemeMenu();
@@ -177,6 +189,9 @@ private:
     QUuid m_totpEntryId;
     bool m_confirming = false;
     bool m_syncing = false;
+    bool m_reloading = false;
+    bool m_pendingReload = false;
+    bool m_pendingReloadTriggeredBySave = false;
     bool m_restartRequested = false;
     bool m_pollingHardwareKeys = false;
     bool m_showingTouchPrompt = false;
@@ -186,12 +201,21 @@ private:
     QString m_pendingGlobalAutoTypeSearch;
     bool m_pendingBrowserUnlock = false;
     bool m_suppressExternalRefresh = false;
+    bool m_minimizedToSystemTray = false;
+    bool m_explicitQuit = false;
+    bool m_managedQuitOnLastWindowClosed = false;
+    int m_trayIconAttempts = 0;
     std::optional<YubiKeySlot> m_rememberedYubiKeySlot;
     QHash<QUuid, QPixmap> m_customIconCache;
 
     GuiFrontendHost* m_frontendHost = nullptr;
     QPointer<Database> m_connectedDatabase;
     InactivityTimer* m_inactivityTimer = nullptr;
+    QPointer<QSystemTrayIcon> m_trayIcon;
+    QPointer<QMenu> m_trayMenu;
+    QPointer<QAction> m_trayLockAction;
+    QPointer<QAction> m_quitAction;
+    QPointer<QAction> m_clearSshAgentAction;
     QPointer<EntryEditorWidget> m_editor;
     QPointer<QDialog> m_generatorDialog;
     QPointer<QDialog> m_appSettingsDialog;

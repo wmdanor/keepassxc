@@ -45,6 +45,9 @@
 #include "gui/osutils/ScreenLockListener.h"
 #include "keys/ChallengeResponseKey.h"
 #include "qrcode/QrCode.h"
+#ifdef KPXC_FEATURE_SSHAGENT
+#include "sshagent/SSHAgent.h"
+#endif
 
 #include <QAction>
 #include <QActionGroup>
@@ -581,17 +584,17 @@ ModernWindow::ModernWindow(bool allowScreenCapture)
     connect(kpxcApp, &Application::lockRequested, this, &ModernWindow::lock);
     connect(kpxcApp, &Application::anotherInstanceStarted, this, &ModernWindow::bringToFront);
     connect(kpxcApp, &Application::applicationActivated, this, &ModernWindow::bringToFront);
-    connect(kpxcApp, &Application::quitSignalReceived, this, &QWidget::close);
+    connect(kpxcApp, &Application::quitSignalReceived, this, &ModernWindow::quitApplication);
 
     GuiFrontendHost::Callbacks hostCallbacks;
     hostCallbacks.window = [this]() -> QWidget* { return this; };
     hostCallbacks.isMinimized = [this]() { return QMainWindow::isMinimized(); };
     hostCallbacks.isHidden = [this]() { return QMainWindow::isHidden(); };
-    hostCallbacks.isMinimizedToSystemTray = []() { return false; };
+    hostCallbacks.isMinimizedToSystemTray = [this]() { return m_minimizedToSystemTray; };
     hostCallbacks.bringToFront = [this]() { bringToFront(); };
-    hostCallbacks.minimizeOrHide = [this]() { showMinimized(); };
+    hostCallbacks.minimizeOrHide = [this]() { minimizeOrHide(); };
     hostCallbacks.showMinimized = [this]() { showMinimized(); };
-    hostCallbacks.hideWindow = [this]() { showMinimized(); };
+    hostCallbacks.hideWindow = [this]() { hideWindow(); };
     hostCallbacks.lowerWindow = [this]() { lower(); };
     hostCallbacks.closeModalWindow = []() {
         if (qApp->modalWindow()) {
@@ -622,6 +625,18 @@ ModernWindow::ModernWindow(bool allowScreenCapture)
 #ifdef KPXC_FEATURE_BROWSER
     browserService()->connectFrontendHost(m_frontendHost);
     connect(browserService(), &BrowserService::requestUnlock, this, &ModernWindow::performBrowserUnlock);
+#endif
+
+#ifdef KPXC_FEATURE_SSHAGENT
+    connect(sshAgent(), &SSHAgent::error, this, [this](const QString& message) {
+        statusBar()->showMessage(message, 6000);
+    });
+    connect(sshAgent(), &SSHAgent::enabledChanged, this, [this](bool enabled) {
+        if (m_clearSshAgentAction) {
+            m_clearSshAgentAction->setVisible(enabled);
+            m_clearSshAgentAction->setEnabled(enabled);
+        }
+    });
 #endif
 
     connect(autoType(), &AutoType::globalAutoTypeTriggered, this, &ModernWindow::performGlobalAutoType);
@@ -677,6 +692,7 @@ ModernWindow::ModernWindow(bool allowScreenCapture)
     updateThemeMenu();
     refreshRecentDatabases();
     updateSession(false);
+    updateTrayIcon();
 }
 
 void ModernWindow::buildVaultMenu()
@@ -712,9 +728,25 @@ void ModernWindow::buildVaultMenu()
     auto* exportXmlAction = m_exportMenu->addAction(tr("XML file…"), this, &ModernWindow::exportXml);
     exportXmlAction->setObjectName(QStringLiteral("actionExportXml"));
 
+#ifdef KPXC_FEATURE_SSHAGENT
+    m_vaultMenu->addSeparator();
+    m_clearSshAgentAction = m_vaultMenu->addAction(
+        icons()->icon(QStringLiteral("utilities-terminal")), tr("Clear SSH Agent"), this, &ModernWindow::clearSshAgent);
+    m_clearSshAgentAction->setObjectName(QStringLiteral("actionClearSSHAgent"));
+    m_clearSshAgentAction->setVisible(sshAgent()->isEnabled());
+    m_clearSshAgentAction->setEnabled(sshAgent()->isEnabled());
+#endif
+
     m_vaultMenu->addSeparator();
     m_aboutAction = m_vaultMenu->addAction(tr("About KeePassXC…"), this, &ModernWindow::openAboutDialog);
     m_aboutAction->setObjectName(QStringLiteral("actionAbout"));
+    m_vaultMenu->addSeparator();
+    m_quitAction = m_vaultMenu->addAction(
+        icons()->icon(QStringLiteral("application-exit")), tr("Quit"), this, &ModernWindow::quitApplication);
+    m_quitAction->setObjectName(QStringLiteral("actionQuit"));
+    m_quitAction->setShortcut(QKeySequence::Quit);
+    m_quitAction->setShortcutContext(Qt::WindowShortcut);
+    addAction(m_quitAction);
 }
 
 void ModernWindow::buildSyncMenu()
@@ -872,6 +904,9 @@ void ModernWindow::applyThemeStyles()
     if (m_totpQrDialog) {
         m_totpQrDialog->setStyleSheet(stylesheet);
     }
+    if (m_trayMenu) {
+        m_trayMenu->setStyleSheet(stylesheet);
+    }
     updateActionIcons();
 }
 
@@ -890,6 +925,7 @@ void ModernWindow::applySettingsChanges()
     applyThemeStyles();
     updateSaveAction();
     refreshRecentDatabases();
+    updateTrayIcon();
     if (m_session.isUnlocked() && !m_editor) {
         m_customIconCache.clear();
         refreshGroups();
@@ -1045,6 +1081,7 @@ void ModernWindow::connectDatabaseSignals(const QSharedPointer<Database>& db)
     m_connectedDatabase = db.data();
     if (m_connectedDatabase) {
         connect(m_connectedDatabase, &Database::modified, this, &ModernWindow::updateSaveAction);
+        connect(m_connectedDatabase, &Database::databaseFileChanged, this, &ModernWindow::handleDatabaseFileChanged);
     }
 }
 
@@ -1087,6 +1124,260 @@ void ModernWindow::performBrowserUnlock()
         }
     } else if (m_frontendHost) {
         m_frontendHost->emitDatabaseUnlockFinished(false);
+    }
+}
+#endif
+
+void ModernWindow::handleDatabaseFileChanged(bool triggeredBySave)
+{
+    if (!m_session.isUnlocked() || m_session.isBusy() || m_reloading || m_syncing || m_confirming) {
+        return;
+    }
+    if (m_editor) {
+        m_pendingReload = true;
+        m_pendingReloadTriggeredBySave = m_pendingReloadTriggeredBySave || triggeredBySave;
+        return;
+    }
+    auto db = m_session.legacyDatabase();
+    if (!db || db->filePath().isEmpty()) {
+        return;
+    }
+
+    bool shouldSaveAfter = false;
+    bool overwroteDisk = false;
+    {
+        QScopedValueRollback<bool> reloading(m_reloading, true);
+
+        if (!triggeredBySave && !config()->get(Config::AutoReloadOnChange).toBool()) {
+            QScopedValueRollback<bool> confirming(m_confirming, true);
+            const auto choice = MessageBox::question(
+                this,
+                tr("File has changed"),
+                QStringLiteral("%1.\n%2").arg(
+                    tr("The database file \"%1\" was modified externally").arg(QFileInfo(m_path).fileName()),
+                    tr("Do you want to load the changes?")),
+                MessageBox::Yes | MessageBox::No,
+                MessageBox::Yes);
+            if (choice == MessageBox::No) {
+                db->markAsModified();
+                updateSaveAction();
+                return;
+            }
+        }
+
+        bool mergeLocalChanges = false;
+        bool skipReload = false;
+        if (triggeredBySave || m_session.hasChanges() || db->hasNonDataChanges()) {
+            QScopedValueRollback<bool> confirming(m_confirming, true);
+            const auto fileName = QFileInfo(m_path).fileName();
+            auto message = tr("The database file \"%1\" was modified externally.<br>"
+                              "How would you like to proceed?<br><br>"
+                              "Merge all changes<br>"
+                              "Ignore the changes on disk until save<br>"
+                              "Discard unsaved changes")
+                               .arg(fileName);
+            auto buttons = MessageBox::Merge | MessageBox::Discard | MessageBox::Ignore | MessageBox::Cancel;
+            if (triggeredBySave) {
+                message = tr("The database file \"%1\" was modified externally.<br>"
+                             "How would you like to proceed?<br><br>"
+                             "Merge all changes then save<br>"
+                             "Overwrite the changes on disk<br>"
+                             "Discard unsaved changes")
+                              .arg(fileName);
+                buttons = MessageBox::Merge | MessageBox::Discard | MessageBox::Overwrite | MessageBox::Cancel;
+            }
+
+            const auto choice = MessageBox::question(this, tr("Reload database"), message, buttons, MessageBox::Merge);
+            if (choice == MessageBox::Cancel) {
+                db->markAsModified();
+                updateSaveAction();
+                statusBar()->showMessage(tr("Reload canceled."), 4000);
+                return;
+            }
+            if (choice == MessageBox::Ignore || choice == MessageBox::Overwrite) {
+                db->setIgnoreFileChangesUntilSaved(true);
+                skipReload = true;
+                shouldSaveAfter = triggeredBySave;
+                overwroteDisk = (choice == MessageBox::Overwrite);
+            } else {
+                mergeLocalChanges = (choice == MessageBox::Merge);
+            }
+        }
+
+        if (!skipReload) {
+            QString error;
+            const auto status = m_session.reload(mergeLocalChanges, &error);
+            if (status == VaultSession::ReloadStatus::Unchanged) {
+                return;
+            }
+            if (status == VaultSession::ReloadStatus::Error) {
+                updateSaveAction();
+                statusBar()->showMessage(tr("Could not reload database: %1").arg(error), 6000);
+                return;
+            }
+
+            const auto prevGroup = m_currentGroupId;
+            const auto prevEntry = m_currentEntryId;
+            m_customIconCache.clear();
+            connectDatabaseSignals(m_session.legacyDatabase());
+#ifdef KPXC_FEATURE_SSHAGENT
+            if (auto newDb = m_session.legacyDatabase()) {
+                sshAgent()->databaseUnlocked(newDb);
+            }
+#endif
+            if (m_frontendHost) {
+                m_frontendHost->emitActiveDatabaseChanged();
+            }
+            refreshGroups(prevGroup);
+            updateEntries(prevEntry);
+            updateSaveAction();
+            statusBar()->showMessage(tr("Database reloaded from disk."), 4000);
+            shouldSaveAfter = triggeredBySave;
+        }
+    }
+
+    if (shouldSaveAfter) {
+        if (save() && !m_session.hasChanges() && overwroteDisk) {
+            statusBar()->showMessage(tr("Database file overwritten."), 4000);
+        }
+    }
+}
+
+bool ModernWindow::isTrayIconEnabled() const
+{
+    return m_trayIcon && m_trayIcon->isVisible() && QSystemTrayIcon::isSystemTrayAvailable();
+}
+
+void ModernWindow::updateTrayIcon()
+{
+    if (config()->get(Config::GUI_ShowTrayIcon).toBool()) {
+        if (!m_trayIcon) {
+            m_trayIcon = new QSystemTrayIcon(this);
+            m_trayMenu = new QMenu(this);
+            m_trayMenu->setStyleSheet(ModernTheme::buildStylesheet(ModernTheme::colors(palette())));
+
+            auto* toggleAction = m_trayMenu->addAction(icons()->icon(QStringLiteral("keepassxc-monochrome-dark")),
+                                                       tr("Toggle window"),
+                                                       this,
+                                                       &ModernWindow::toggleWindow);
+            toggleAction->setObjectName(QStringLiteral("actionTrayToggle"));
+
+            m_trayLockAction = m_trayMenu->addAction(tr("Lock Database"), this, &ModernWindow::lock);
+            m_trayLockAction->setObjectName(QStringLiteral("actionTrayLock"));
+            m_trayMenu->addSeparator();
+#ifdef Q_OS_MACOS
+            m_trayMenu->addAction(tr("Quit KeePassXC"), this, &ModernWindow::quitApplication);
+#else
+            m_trayMenu->addAction(m_quitAction);
+#endif
+            m_trayIcon->setContextMenu(m_trayMenu);
+            connect(m_trayIcon, &QSystemTrayIcon::activated, this, &ModernWindow::trayIconTriggered);
+        }
+
+        const bool unlocked = m_session.isUnlocked();
+        m_trayIcon->setIcon(icons()->trayIcon(unlocked));
+        m_trayIcon->setToolTip(
+            windowTitle().replace(QStringLiteral("[*]"), isWindowModified() ? QStringLiteral("*") : QString()));
+        if (m_trayLockAction) {
+            m_trayLockAction->setEnabled(unlocked);
+        }
+        m_trayIcon->show();
+
+        if (isTrayIconEnabled()) {
+            m_trayIconAttempts = 0;
+        } else if (m_trayIconAttempts < 5) {
+            ++m_trayIconAttempts;
+            QTimer::singleShot(5000, this, &ModernWindow::updateTrayIcon);
+        }
+    } else {
+        m_trayIconAttempts = 0;
+        if (m_trayIcon) {
+            m_trayIcon->hide();
+            delete m_trayIcon;
+        }
+        if (m_trayMenu) {
+            delete m_trayMenu;
+            m_trayLockAction = nullptr;
+        }
+    }
+
+    if (isTrayIconEnabled()) {
+        if (QApplication::quitOnLastWindowClosed()) {
+            m_managedQuitOnLastWindowClosed = true;
+            QApplication::setQuitOnLastWindowClosed(false);
+        }
+    } else if (m_managedQuitOnLastWindowClosed) {
+        m_managedQuitOnLastWindowClosed = false;
+        QApplication::setQuitOnLastWindowClosed(true);
+    }
+}
+
+void ModernWindow::toggleWindow()
+{
+    if (isVisible() && !isMinimized()) {
+        hideWindow();
+    } else {
+        bringToFront();
+    }
+}
+
+void ModernWindow::quitApplication()
+{
+    m_explicitQuit = true;
+    close();
+}
+
+void ModernWindow::trayIconTriggered(QSystemTrayIcon::ActivationReason reason)
+{
+    switch (reason) {
+#ifndef Q_OS_MACOS
+    case QSystemTrayIcon::Trigger:
+#endif
+    case QSystemTrayIcon::MiddleClick:
+        toggleWindow();
+        break;
+    default:
+        break;
+    }
+}
+
+void ModernWindow::minimizeOrHide()
+{
+    if (config()->get(Config::GUI_MinimizeToTray).toBool()) {
+        hideWindow();
+    } else {
+        showMinimized();
+    }
+}
+
+void ModernWindow::hideWindow()
+{
+    if (isTrayIconEnabled()) {
+        if (QGuiApplication::platformName() != QLatin1String("xcb")
+            && QGuiApplication::platformName() != QLatin1String("cocoa")) {
+            setWindowState(windowState() | Qt::WindowMinimized);
+        }
+        m_minimizedToSystemTray = true;
+        hide();
+    } else {
+        showMinimized();
+    }
+
+    if (config()->get(Config::Security_LockDatabaseMinimize).toBool() && m_session.isUnlocked()) {
+        lock();
+    }
+}
+
+#ifdef KPXC_FEATURE_SSHAGENT
+void ModernWindow::clearSshAgent()
+{
+    if (!sshAgent()->isEnabled()) {
+        return;
+    }
+    if (sshAgent()->clearAllAgentIdentities()) {
+        statusBar()->showMessage(tr("Cleared all keys from SSH Agent."), 4000);
+    } else {
+        statusBar()->showMessage(sshAgent()->errorString(), 6000);
     }
 }
 #endif
@@ -1946,11 +2237,18 @@ void ModernWindow::openDatabase(const QString& path, const QString& password, co
     delete m_reportsDialog;
     delete m_totpQrDialog;
     m_externalMutationTimer.stop();
+    m_pendingReload = false;
+    m_pendingReloadTriggeredBySave = false;
     m_pendingGlobalAutoType = false;
     m_pendingGlobalAutoTypeSearch.clear();
     if (std::exchange(m_pendingBrowserUnlock, false) && m_frontendHost) {
         m_frontendHost->emitDatabaseUnlockFinished(false);
     }
+#ifdef KPXC_FEATURE_SSHAGENT
+    if (auto db = m_session.legacyDatabase()) {
+        sshAgent()->databaseLocked(db);
+    }
+#endif
     m_session.lock();
     m_path = absolutePath;
     recordRecentDatabase(m_path);
@@ -2048,10 +2346,12 @@ void ModernWindow::unlock(const QString& password)
         config()->set(Config::LastChallengeResponse, lastChallengeResponse);
     }
 
-    if (std::exchange(m_pendingBrowserUnlock, false) && m_frontendHost) {
+    const bool wasBrowserUnlock = std::exchange(m_pendingBrowserUnlock, false);
+    if (wasBrowserUnlock && m_frontendHost) {
         m_frontendHost->emitDatabaseUnlockFinished(true);
     }
 
+    const bool wasGlobalAutoType = m_pendingGlobalAutoType;
     if (m_pendingGlobalAutoType) {
         const auto search = m_pendingGlobalAutoTypeSearch;
         m_pendingGlobalAutoType = false;
@@ -2064,11 +2364,17 @@ void ModernWindow::unlock(const QString& password)
             }
         });
     }
+
+    if (!wasBrowserUnlock && !wasGlobalAutoType && config()->get(Config::MinimizeAfterUnlock).toBool()) {
+        minimizeOrHide();
+    }
 }
 
 void ModernWindow::lock()
 {
     m_externalMutationTimer.stop();
+    m_pendingReload = false;
+    m_pendingReloadTriggeredBySave = false;
     m_pendingGlobalAutoType = false;
     m_pendingGlobalAutoTypeSearch.clear();
     if (std::exchange(m_pendingBrowserUnlock, false) && m_frontendHost) {
@@ -2101,6 +2407,11 @@ void ModernWindow::lock()
         save();
     }
     const auto discarded = m_session.hasChanges() && !m_session.isBusy();
+#ifdef KPXC_FEATURE_SSHAGENT
+    if (auto db = m_session.legacyDatabase()) {
+        sshAgent()->databaseLocked(db);
+    }
+#endif
     m_session.lock();
     if (discarded) {
         setUnlockStatus(tr("The database locked with unsaved changes. Those changes were discarded."), true);
@@ -2821,6 +3132,23 @@ void ModernWindow::updateSession(bool unlocked)
     }
 
     connectDatabaseSignals(unlocked ? m_session.legacyDatabase() : QSharedPointer<Database>{});
+
+    if (m_trayIcon) {
+        m_trayIcon->setIcon(icons()->trayIcon(unlocked));
+        m_trayIcon->setToolTip(
+            windowTitle().replace(QStringLiteral("[*]"), isWindowModified() ? QStringLiteral("*") : QString()));
+    }
+    if (m_trayLockAction) {
+        m_trayLockAction->setEnabled(unlocked);
+    }
+
+#ifdef KPXC_FEATURE_SSHAGENT
+    if (unlocked && !m_wasUnlocked) {
+        if (auto db = m_session.legacyDatabase()) {
+            sshAgent()->databaseUnlocked(db);
+        }
+    }
+#endif
 
     if (m_frontendHost) {
         if (unlocked && !m_wasUnlocked) {
@@ -4018,6 +4346,12 @@ void ModernWindow::cancelEdit(bool force)
     m_editingTargetGroupId = QUuid();
     restoreListControls();
     m_detailStack->setCurrentWidget(m_detail);
+
+    const bool pendingReload = std::exchange(m_pendingReload, false);
+    const bool triggeredBySave = std::exchange(m_pendingReloadTriggeredBySave, false);
+    if (pendingReload && m_session.isUnlocked() && !m_reloading) {
+        QTimer::singleShot(0, this, [this, triggeredBySave] { handleDatabaseFileChanged(triggeredBySave); });
+    }
 }
 
 void ModernWindow::duplicateEntry(const QUuid& id)
@@ -4175,7 +4509,7 @@ void ModernWindow::openEntryUrl(const QUuid& id)
 #endif
 
     if (config()->get(Config::MinimizeOnOpenUrl).toBool()) {
-        showMinimized();
+        minimizeOrHide();
     }
 }
 
@@ -5338,6 +5672,11 @@ void ModernWindow::clearEntryHistory(const QUuid& id)
 
 void ModernWindow::bringToFront()
 {
+    m_minimizedToSystemTray = false;
+    if (isHidden()) {
+        show();
+    }
+    setWindowState(windowState() & ~Qt::WindowMinimized);
     showNormal();
     raise();
     activateWindow();
@@ -5353,19 +5692,37 @@ void ModernWindow::changeEvent(QEvent* event)
             refreshGroups();
             updateEntries(m_currentEntryId);
         }
-    } else if (event->type() == QEvent::WindowStateChange && isMinimized()
-               && config()->get(Config::Security_LockDatabaseMinimize).toBool()) {
-        lock();
+    } else if (event->type() == QEvent::WindowStateChange && isMinimized()) {
+        if (isTrayIconEnabled() && config()->get(Config::GUI_MinimizeToTray).toBool()) {
+            event->ignore();
+            m_minimizedToSystemTray = true;
+            hide();
+        }
+        if (config()->get(Config::Security_LockDatabaseMinimize).toBool() && m_session.isUnlocked()) {
+            lock();
+        }
     }
 }
 
 void ModernWindow::closeEvent(QCloseEvent* event)
 {
+    if (config()->get(Config::GUI_MinimizeOnClose).toBool() && !m_explicitQuit && !m_restartRequested && !isHidden()
+        && !qApp->isSavingSession()) {
+        event->ignore();
+        hideWindow();
+        return;
+    }
     if (m_session.isBusy() || m_confirming || !confirmDiscardDraft() || !confirmChanges()) {
+        m_explicitQuit = false;
         m_restartRequested = false;
         event->ignore();
         return;
     }
+
+    const bool wasHidden = isHidden();
+    const bool wasExplicitQuit = std::exchange(m_explicitQuit, false);
+    m_pendingReload = false;
+    m_pendingReloadTriggeredBySave = false;
     m_externalMutationTimer.stop();
     m_pendingGlobalAutoType = false;
     m_pendingGlobalAutoTypeSearch.clear();
@@ -5387,12 +5744,32 @@ void ModernWindow::closeEvent(QCloseEvent* event)
     cancelEdit(true);
     m_totpTimer.stop();
     clipboard()->clearCopiedText();
+#ifdef KPXC_FEATURE_SSHAGENT
+    if (auto db = m_session.legacyDatabase()) {
+        sshAgent()->databaseLocked(db);
+    }
+    sshAgent()->removeAllIdentities();
+#endif
     m_session.lock();
+    if (m_trayIcon) {
+        m_trayIcon->hide();
+        delete m_trayIcon;
+    }
+    if (m_trayMenu) {
+        delete m_trayMenu;
+        m_trayLockAction = nullptr;
+    }
+    if (m_managedQuitOnLastWindowClosed) {
+        m_managedQuitOnLastWindowClosed = false;
+        QApplication::setQuitOnLastWindowClosed(true);
+    }
     QMainWindow::closeEvent(event);
     if (m_restartRequested) {
         config()->sync();
         if (kpxcApp) {
             kpxcApp->restart();
         }
+    } else if (wasHidden && wasExplicitQuit && QApplication::quitOnLastWindowClosed()) {
+        QApplication::quit();
     }
 }

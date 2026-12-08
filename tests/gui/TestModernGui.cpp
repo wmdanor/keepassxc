@@ -53,9 +53,13 @@
 #include "keys/FileKey.h"
 #include "keys/PasswordKey.h"
 #include "mock/MockClock.h"
+#ifdef KPXC_FEATURE_SSHAGENT
+#include "sshagent/SSHAgent.h"
+#endif
 #include "util/TemporaryFile.h"
 
 #include <QAbstractButton>
+#include <QAction>
 #include <QCheckBox>
 #include <QClipboard>
 #include <QComboBox>
@@ -272,6 +276,7 @@ private slots:
     void testPassphraseCustomWordList();
     void testAutoTypeActionsAndGlobalTrigger();
     void testBrowserServiceIntegration();
+    void testExternalReloadAndSshAgentAndTrayBehavior();
 
 private:
     QString createDisposableVault(const QString& filename, QUuid* entryUuid = nullptr);
@@ -2244,6 +2249,103 @@ void TestModernGui::testBrowserServiceIntegration()
     copyCredBtn->click();
     QTRY_COMPARE(QApplication::clipboard()->text(), QStringLiteral("cred-id-xyz"));
 #endif
+}
+
+void TestModernGui::testExternalReloadAndSshAgentAndTrayBehavior()
+{
+    const auto oldAutoReload = config()->get(Config::AutoReloadOnChange);
+    const auto oldMinClose = config()->get(Config::GUI_MinimizeOnClose);
+    const auto oldShowTray = config()->get(Config::GUI_ShowTrayIcon);
+    const auto oldMinTray = config()->get(Config::GUI_MinimizeToTray);
+#ifdef KPXC_FEATURE_SSHAGENT
+    const auto oldSshEnabled = config()->get(Config::SSHAgent_Enabled);
+#endif
+    const auto restoreConfig = qScopeGuard([&] {
+        config()->set(Config::AutoReloadOnChange, oldAutoReload);
+        config()->set(Config::GUI_MinimizeOnClose, oldMinClose);
+        config()->set(Config::GUI_ShowTrayIcon, oldShowTray);
+        config()->set(Config::GUI_MinimizeToTray, oldMinTray);
+#ifdef KPXC_FEATURE_SSHAGENT
+        sshAgent()->setEnabled(oldSshEnabled.toBool());
+#endif
+    });
+
+    const auto path = createDisposableVault(QStringLiteral("reload-tray-ssh.kdbx"));
+    QVERIFY(!path.isEmpty());
+
+    m_window->openDatabase(path, QStringLiteral("disposable"));
+    auto* pages = m_window->findChild<QStackedWidget*>();
+    QVERIFY(pages);
+    QTRY_COMPARE(pages->currentIndex(), 1);
+
+    auto* host = GuiFrontendHost::activeHost();
+    QVERIFY(host && host->isDatabaseOpened());
+    auto initialDb = host->activeDatabase();
+    QVERIFY(initialDb);
+
+    // 1. External reload via databaseFileChanged with AutoReloadOnChange enabled
+    config()->set(Config::AutoReloadOnChange, true);
+    {
+        Database extDb;
+        QString err;
+        QVERIFY2(extDb.open(path, m_key, &err), qPrintable(err));
+        auto* extEntry = new Entry();
+        extEntry->setUuid(QUuid::createUuid());
+        extEntry->setGroup(extDb.rootGroup());
+        extEntry->setTitle(QStringLiteral("Synced From Disk"));
+        QVERIFY2(extDb.saveAs(path, Database::Atomic, {}, &err), qPrintable(err));
+    }
+
+    QVERIFY(
+        QMetaObject::invokeMethod(initialDb.data(), "databaseFileChanged", Qt::DirectConnection, Q_ARG(bool, false)));
+
+    auto* entriesList = m_window->findChild<QListWidget*>(QStringLiteral("entryList"));
+    QVERIFY(entriesList);
+    QTRY_VERIFY([&] {
+        for (int i = 0; i < entriesList->count(); ++i) {
+            if (entriesList->item(i)->text() == QStringLiteral("Synced From Disk")) {
+                return true;
+            }
+        }
+        return false;
+    }());
+
+    auto reloadedDb = host->activeDatabase();
+    QVERIFY(reloadedDb && reloadedDb != initialDb);
+
+    auto* saveBtn = m_window->findChild<QPushButton*>(QStringLiteral("saveButton"));
+    QVERIFY(saveBtn);
+    QVERIFY(!saveBtn->isEnabled());
+    reloadedDb->markAsModified();
+    QTRY_VERIFY(saveBtn->isEnabled());
+    saveBtn->click();
+    QTRY_VERIFY(!saveBtn->isEnabled());
+
+#ifdef KPXC_FEATURE_SSHAGENT
+    // 2. SSH Agent Clear action visibility tracks SSHAgent::setEnabled()
+    auto* clearSshAction = m_window->findChild<QAction*>(QStringLiteral("actionClearSSHAgent"));
+    QVERIFY(clearSshAction);
+    sshAgent()->setEnabled(true);
+    QTRY_VERIFY(clearSshAction->isVisible() && clearSshAction->isEnabled());
+    sshAgent()->setEnabled(false);
+    QTRY_VERIFY(!clearSshAction->isVisible() && !clearSshAction->isEnabled());
+#endif
+
+    // 3. Minimize-on-close ignores non-explicit close, then Quit closes & locks cleanly
+    config()->set(Config::GUI_ShowTrayIcon, false);
+    config()->set(Config::GUI_MinimizeOnClose, true);
+    QVERIFY(!m_window->close());
+    QVERIFY(m_window->isVisible());
+    QVERIFY(host->isDatabaseOpened());
+
+    m_window->bringToFront();
+    QApplication::processEvents();
+
+    auto* quitAction = m_window->findChild<QAction*>(QStringLiteral("actionQuit"));
+    QVERIFY(quitAction);
+    quitAction->trigger();
+    QTRY_VERIFY(!m_window->isVisible());
+    QTRY_VERIFY(!host->isDatabaseOpened());
 }
 
 #include "TestModernGui.moc"

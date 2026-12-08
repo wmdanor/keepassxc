@@ -28,6 +28,7 @@
 #include "core/EntryPlaceholders.h"
 #include "core/EntrySearcher.h"
 #include "core/Group.h"
+#include "core/Merger.h"
 #include "core/Metadata.h"
 #include "core/PassphraseGenerator.h"
 #include "core/PasswordGenerator.h"
@@ -2339,6 +2340,47 @@ bool VaultSession::saveAs(const QString& filePath, QString* error)
         lock();
     }
     return saved;
+}
+
+VaultSession::ReloadStatus VaultSession::reload(bool mergeLocalChanges, QString* error)
+{
+    if (!m_database || m_busy || m_database->filePath().isEmpty() || !m_database->key()) {
+        setError(error, tr("The database is unavailable for reloading."));
+        return ReloadStatus::Error;
+    }
+
+    const auto path = m_database->filePath();
+    const auto key = m_database->key();
+    auto newDb = QSharedPointer<Database>::create();
+    bool opened = false;
+    {
+        QScopedValueRollback<bool> busy(m_busy, true);
+        opened = newDb->open(path, key, error);
+    }
+    if (std::exchange(m_lockPending, false)) {
+        lock();
+        setError(error, tr("Reload canceled by a lock request."));
+        return ReloadStatus::Error;
+    }
+    if (!opened) {
+        if (m_database) {
+            m_database->markAsModified();
+        }
+        return ReloadStatus::Error;
+    }
+    if (newDb->fileBlockHash() == m_database->fileBlockHash()) {
+        return ReloadStatus::Unchanged;
+    }
+
+    if (mergeLocalChanges) {
+        Merger merger(m_database.data(), newDb.data());
+        merger.merge();
+    }
+
+    m_database = std::move(newDb);
+    m_database->updateTagList();
+    emit databaseReplaced();
+    return ReloadStatus::Reloaded;
 }
 
 namespace

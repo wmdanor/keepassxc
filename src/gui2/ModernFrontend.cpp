@@ -45,7 +45,7 @@ void registerModernFrontend()
              }
 
              if (options.startMinimized) {
-                 modernWindow->showMinimized();
+                 modernWindow->minimizeOrHide();
              } else {
                  modernWindow->bringToFront();
              }

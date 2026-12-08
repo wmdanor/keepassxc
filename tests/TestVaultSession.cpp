@@ -36,6 +36,7 @@
 #include <QDir>
 #include <QFile>
 #include <QScopeGuard>
+#include <QSignalSpy>
 #include <QTemporaryDir>
 #include <QTest>
 #include <QTextStream>
@@ -76,6 +77,7 @@ private slots:
     void testPassphraseCustomWordList();
     void testAutoTypeMetadataAndEdit();
     void testPasskeyMetadata();
+    void testReloadFromDisk();
 
 private:
     QTemporaryDir m_dir;
@@ -1691,6 +1693,82 @@ void TestVaultSession::testPasskeyMetadata()
     const auto plainDetails = session.details(plainEntryId);
     QVERIFY(!plainDetails.passkey.present);
     QVERIFY(plainDetails.passkey.relyingParty.isEmpty());
+}
+
+void TestVaultSession::testReloadFromDisk()
+{
+    const auto path = m_dir.filePath(QStringLiteral("reload-disk.kdbx"));
+    {
+        Database db;
+        QVERIFY(db.setKey(m_key));
+        auto* starter = new Entry();
+        starter->setUuid(QUuid::createUuid());
+        starter->setGroup(db.rootGroup());
+        starter->setTitle(QStringLiteral("Starter Entry"));
+        QString err;
+        QVERIFY2(db.saveAs(path, Database::Atomic, {}, &err), qPrintable(err));
+    }
+
+    VaultSession session;
+    QString error;
+    QVERIFY2(session.unlock(path, QStringLiteral("disposable"), {}, &error), qPrintable(error));
+
+    QCOMPARE(session.reload(false, &error), VaultSession::ReloadStatus::Unchanged);
+
+    // Modify disk externally and discard unsaved local entry on reload
+    QUuid extId1;
+    {
+        Database extDb;
+        QString err;
+        QVERIFY2(extDb.open(path, m_key, &err), qPrintable(err));
+        auto* extEntry = new Entry();
+        extId1 = QUuid::createUuid();
+        extEntry->setUuid(extId1);
+        extEntry->setGroup(extDb.rootGroup());
+        extEntry->setTitle(QStringLiteral("External Entry"));
+        QVERIFY2(extDb.saveAs(path, Database::Atomic, {}, &err), qPrintable(err));
+    }
+
+    VaultSession::EntryEdit unsavedEdit;
+    unsavedEdit.standardFields.insert(EntryAttributes::TitleKey, QStringLiteral("Local Unsaved"));
+    const auto localUnsavedId = session.createEntry(session.groups().first().id, unsavedEdit, &error);
+    QVERIFY2(!localUnsavedId.isNull(), qPrintable(error));
+    QVERIFY(session.hasChanges());
+
+    QSignalSpy replacedSpy(&session, &VaultSession::databaseReplaced);
+    QCOMPARE(session.reload(false, &error), VaultSession::ReloadStatus::Reloaded);
+    QCOMPARE(replacedSpy.count(), 1);
+    QVERIFY(session.legacyEntry(extId1) != nullptr);
+    QCOMPARE(session.fieldValue(extId1, EntryAttributes::TitleKey), QStringLiteral("External Entry"));
+    QVERIFY(session.legacyEntry(localUnsavedId) == nullptr);
+    QVERIFY(!session.hasChanges());
+
+    // Modify disk again and merge with unsaved local entry
+    QUuid extId2;
+    {
+        Database extDb2;
+        QString err;
+        QVERIFY2(extDb2.open(path, m_key, &err), qPrintable(err));
+        auto* extEntry2 = new Entry();
+        extId2 = QUuid::createUuid();
+        extEntry2->setUuid(extId2);
+        extEntry2->setGroup(extDb2.rootGroup());
+        extEntry2->setTitle(QStringLiteral("External Entry 2"));
+        QVERIFY2(extDb2.saveAs(path, Database::Atomic, {}, &err), qPrintable(err));
+    }
+
+    VaultSession::EntryEdit mergedEdit;
+    mergedEdit.standardFields.insert(EntryAttributes::TitleKey, QStringLiteral("Local Merged"));
+    const auto localMergedId = session.createEntry(session.groups().first().id, mergedEdit, &error);
+    QVERIFY2(!localMergedId.isNull(), qPrintable(error));
+
+    QCOMPARE(session.reload(true, &error), VaultSession::ReloadStatus::Reloaded);
+    QCOMPARE(replacedSpy.count(), 2);
+    QVERIFY(session.legacyEntry(extId2) != nullptr);
+    QCOMPARE(session.fieldValue(extId2, EntryAttributes::TitleKey), QStringLiteral("External Entry 2"));
+    QVERIFY(session.legacyEntry(localMergedId) != nullptr);
+    QCOMPARE(session.fieldValue(localMergedId, EntryAttributes::TitleKey), QStringLiteral("Local Merged"));
+    QVERIFY(session.hasChanges());
 }
 
 #include "TestVaultSession.moc"

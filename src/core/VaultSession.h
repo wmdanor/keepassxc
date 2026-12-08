@@ -418,8 +418,16 @@ public:
     bool recycleEntry(const QUuid& entry, QString* error);
     bool restoreEntry(const QUuid& entry, QString* error);
     bool deleteEntryPermanently(const QUuid& entry, ReferenceHandling references, QString* error);
+    enum class ReloadStatus
+    {
+        Reloaded,
+        Unchanged,
+        Error
+    };
+
     bool save(QString* error);
     bool saveAs(const QString& filePath, QString* error);
+    ReloadStatus reload(bool mergeLocalChanges, QString* error = nullptr);
 
     static PasswordStrength evaluatePassword(const QString& password);
     static PasswordOptions defaultPasswordOptions();
@@ -438,6 +446,7 @@ public:
 
 signals:
     void unlockedChanged(bool unlocked);
+    void databaseReplaced();
 
 private:
     QSharedPointer<Database> m_database;
