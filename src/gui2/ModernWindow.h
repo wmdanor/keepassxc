@@ -119,6 +119,7 @@ private:
     void lock();
     bool save();
     bool saveAs();
+    void scheduleAutoSave();
     bool confirmChanges();
     bool confirmDiscardDraft();
     void syncWithRemote(const QString& profileName);
@@ -136,6 +137,7 @@ private:
     void restartApp(const QString& message);
 
     void refreshGroups(const QUuid& selectGroupId = {});
+    void scheduleAsyncWeakPasswordScan();
     void selectSidebarItem(VaultSession::SmartFilter smart, const QUuid& groupId = {}, const QString& tag = {});
     void onGroupChanged(QTreeWidgetItem* current, QTreeWidgetItem* previous);
     void onEntryChanged(QListWidgetItem* current, QListWidgetItem* previous);
@@ -207,6 +209,11 @@ private:
     int m_trayIconAttempts = 0;
     std::optional<YubiKeySlot> m_rememberedYubiKeySlot;
     QHash<QUuid, QPixmap> m_customIconCache;
+    QHash<QString, QPixmap> m_resolvedIconCache;
+    QString m_lastAppliedStylesheet;
+    quint64 m_healthScanGeneration = 0;
+    QTimer m_searchDebounceTimer;
+    bool m_autoSavePending = false;
 
     GuiFrontendHost* m_frontendHost = nullptr;
     QPointer<Database> m_connectedDatabase;

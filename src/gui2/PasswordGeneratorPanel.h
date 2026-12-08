@@ -29,6 +29,7 @@ class QLineEdit;
 class QProgressBar;
 class QPushButton;
 class QRadioButton;
+class QShowEvent;
 class QSlider;
 class QSpinBox;
 class QStackedWidget;
@@ -46,6 +47,8 @@ public:
 
     explicit PasswordGeneratorPanel(Mode mode, QWidget* parent = nullptr);
 
+    bool isInitialized() const;
+    void ensureInitialized();
     void regenerate();
     void clearSecrets();
     QString currentPassword() const;
@@ -58,12 +61,20 @@ signals:
     void passwordAccepted(const QString& password);
     void closeRequested();
 
+protected:
+    void showEvent(QShowEvent* event) override;
+
 private:
     void reloadWordLists(const QString& preferredValue = {});
     VaultSession::PassphraseOptions currentPassphraseOptions() const;
     void saveGeneratorSettings() const;
     void updateWordListButtons();
     void updateStrength(const QString& password);
+
+    Mode m_mode = Mode::Inline;
+    QString m_initialWordList;
+    bool m_initialized = false;
+    QString m_lastStrengthQuality;
 
     QRadioButton* m_passwordMode;
     QRadioButton* m_passphraseMode;

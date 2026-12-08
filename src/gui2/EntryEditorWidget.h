@@ -25,6 +25,7 @@
 #include <QHash>
 #include <QList>
 #include <QMap>
+#include <QTimer>
 #include <QWidget>
 
 class CustomFieldsEditor;
@@ -208,6 +209,8 @@ private:
     QWidget* m_attachmentsListHost = nullptr;
     QVBoxLayout* m_attachmentsListLayout = nullptr;
     QPushButton* m_addAttachmentButton = nullptr;
+    QTimer m_strengthTimer;
+    QString m_lastStrengthQuality;
 };
 
 #endif // KEEPASSXC_ENTRYEDITORWIDGET_H

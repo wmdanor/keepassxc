@@ -51,6 +51,7 @@
 #include <QShortcut>
 #include <QSignalBlocker>
 #include <QSpinBox>
+#include <QStyle>
 #include <QVBoxLayout>
 
 #include <algorithm>
@@ -362,6 +363,10 @@ void EntryEditorWidget::initUi(const QString& heading,
     m_templates = templates;
     m_selectedTemplateId = initialTemplateId;
     m_existingAttachments = attachments;
+
+    m_strengthTimer.setSingleShot(true);
+    m_strengthTimer.setInterval(60);
+    connect(&m_strengthTimer, &QTimer::timeout, this, &EntryEditorWidget::updatePasswordStrengthDisplay);
 
     if (!m_isNew) {
         m_hasLoginValues = totp.configured;
@@ -1028,7 +1033,14 @@ void EntryEditorWidget::addStandardRow(QFormLayout* form, const VaultSession::Fi
             m_showPassword->setIcon(
                 icons()->icon(show ? QStringLiteral("password-show-off") : QStringLiteral("password-show-on")));
         });
-        connect(m_generateToggle, &QPushButton::toggled, m_generator, &QWidget::setVisible);
+        connect(m_generateToggle, &QPushButton::toggled, this, [this](bool visible) {
+            if (visible && m_generator) {
+                m_generator->ensureInitialized();
+            }
+            if (m_generator) {
+                m_generator->setVisible(visible);
+            }
+        });
         if (m_replacePassword) {
             connect(m_replacePassword, &QCheckBox::toggled, this, [this](bool replace) {
                 m_password->setEnabled(replace);
@@ -1042,13 +1054,14 @@ void EntryEditorWidget::addStandardRow(QFormLayout* form, const VaultSession::Fi
                     m_passwordChanged = true;
                 }
                 markDirty();
+                m_strengthTimer.stop();
                 updatePasswordStrengthDisplay();
             });
         }
         connect(m_password, &QLineEdit::textEdited, this, [this] {
             m_passwordChanged = true;
             markDirty();
-            updatePasswordStrengthDisplay();
+            m_strengthTimer.start();
         });
         connect(m_generator, &PasswordGeneratorPanel::passwordAccepted, this, [this](const QString& generated) {
             if (m_replacePassword && !m_replacePassword->isChecked()) {
@@ -1060,6 +1073,7 @@ void EntryEditorWidget::addStandardRow(QFormLayout* form, const VaultSession::Fi
             }
             m_passwordChanged = true;
             markDirty();
+            m_strengthTimer.stop();
             updatePasswordStrengthDisplay();
             m_generateToggle->setChecked(false);
         });
@@ -1596,6 +1610,7 @@ void EntryEditorWidget::setError(const QString& message)
 
 void EntryEditorWidget::clearSecrets()
 {
+    m_strengthTimer.stop();
     if (m_password) {
         const QSignalBlocker block(m_password);
         m_password->clear();
@@ -1631,8 +1646,15 @@ void EntryEditorWidget::updatePasswordStrengthDisplay()
     const bool useExisting = !m_isNew && m_replacePassword && !m_replacePassword->isChecked();
     const auto strength = useExisting ? m_initialStrength : VaultSession::evaluatePassword(m_password->text());
     m_strengthBar->setValue(PasswordGeneratorPanel::strengthPercent(strength));
-    m_strengthBar->setStyleSheet(
-        ModernTheme::strengthProgressBarStylesheet(ModernTheme::colors(palette()), strength.quality));
+    const auto qualityName = ModernTheme::strengthQualityName(strength.quality);
+    if (m_lastStrengthQuality != qualityName) {
+        m_lastStrengthQuality = qualityName;
+        m_strengthBar->setProperty("strengthQuality", qualityName);
+        if (auto* widgetStyle = m_strengthBar->style()) {
+            widgetStyle->unpolish(m_strengthBar);
+            widgetStyle->polish(m_strengthBar);
+        }
+    }
     m_strengthLabel->setText(PasswordGeneratorPanel::strengthText(strength));
 }
 

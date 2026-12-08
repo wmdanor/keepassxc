@@ -173,7 +173,9 @@ QIcon Icons::icon(const QString& name, bool recolor, const QColor& overrideColor
     //
     // See issue #4963: https://github.com/keepassxreboot/keepassxc/issues/4963
     // and qt5ct issue #80: https://sourceforge.net/p/qt5ct/tickets/80/
-    QIcon::setThemeName("application");
+    if (QIcon::themeName() != QLatin1String("application")) {
+        QIcon::setThemeName("application");
+    }
 #endif
 
     QString cacheName =

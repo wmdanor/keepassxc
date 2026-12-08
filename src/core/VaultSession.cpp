@@ -39,6 +39,7 @@
 #include "keys/ChallengeResponseKey.h"
 #include "keys/FileKey.h"
 
+#include <QCryptographicHash>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
@@ -596,16 +597,27 @@ namespace
         return item;
     }
 
-    bool isWeakEntry(const Entry& entry)
+    QString effectiveEntryPassword(const Entry& entry)
     {
         const auto rawPassword = entry.password();
         if (rawPassword.isEmpty()) {
-            return false;
+            return {};
         }
-        const auto effectivePassword = EntryPlaceholders::matchReference(rawPassword).hasMatch()
-                                           ? entry.resolveMultiplePlaceholders(rawPassword)
-                                           : rawPassword;
-        const auto quality = VaultSession::evaluatePassword(effectivePassword).quality;
+        return EntryPlaceholders::matchReference(rawPassword).hasMatch()
+                   ? entry.resolveMultiplePlaceholders(rawPassword)
+                   : rawPassword;
+    }
+
+    QByteArray passwordDigest(const QString& effectivePassword)
+    {
+        QByteArray utf8 = effectivePassword.toUtf8();
+        const QByteArray digest = QCryptographicHash::hash(utf8, QCryptographicHash::Sha256);
+        utf8.fill('\0');
+        return digest;
+    }
+
+    bool isWeakQuality(VaultSession::PasswordStrength::Quality quality)
+    {
         return quality == VaultSession::PasswordStrength::Quality::Bad
                || quality == VaultSession::PasswordStrength::Quality::Poor
                || quality == VaultSession::PasswordStrength::Quality::Weak;
@@ -1033,8 +1045,11 @@ namespace
         }
     }
 
-    VaultSession::EntryDetails
-    buildEntryDetails(const Database& database, const Entry& entry, const Group* displayGroup, bool includeHistory)
+    VaultSession::EntryDetails buildEntryDetails(const Database& database,
+                                                 const Entry& entry,
+                                                 const Group* displayGroup,
+                                                 bool includeHistory,
+                                                 bool computeStrength = true)
     {
         VaultSession::EntryDetails result;
         result.groupId = displayGroup ? displayGroup->uuid() : QUuid();
@@ -1054,11 +1069,9 @@ namespace
         result.defaultAutoTypeSequence = entry.defaultAutoTypeSequence();
         result.effectiveAutoTypeSequence = entry.effectiveAutoTypeSequence();
         result.tags = entry.tagList();
-        const auto rawPassword = entry.password();
-        const auto effectivePassword = EntryPlaceholders::matchReference(rawPassword).hasMatch()
-                                           ? entry.resolveMultiplePlaceholders(rawPassword)
-                                           : rawPassword;
-        result.passwordStrength = VaultSession::evaluatePassword(effectivePassword);
+        if (computeStrength) {
+            result.passwordStrength = VaultSession::evaluatePassword(effectiveEntryPassword(entry));
+        }
         result.creationTime = entry.timeInfo().creationTime().toLocalTime();
         result.lastModificationTime = entry.timeInfo().lastModificationTime().toLocalTime();
 
@@ -1262,6 +1275,7 @@ bool VaultSession::unlock(const QString& path,
         return false;
     }
 
+    m_strengthCache.clear();
     m_database = std::move(database);
     m_database->updateTagList();
     emit unlockedChanged(true);
@@ -1278,6 +1292,7 @@ bool VaultSession::adoptDatabase(const QSharedPointer<Database>& database, QStri
         setError(error, tr("The database is invalid or has no master key."));
         return false;
     }
+    m_strengthCache.clear();
     m_database = database;
     m_database->updateTagList();
     emit unlockedChanged(true);
@@ -1289,6 +1304,7 @@ void VaultSession::lock()
     if (m_busy) {
         m_lockPending = true;
     } else if (m_database) {
+        m_strengthCache.clear();
         m_database.reset();
         emit unlockedChanged(false);
     }
@@ -1580,6 +1596,38 @@ QStringList VaultSession::tags() const
     return m_database ? m_database->tagList() : QStringList();
 }
 
+VaultSession::PasswordStrength
+VaultSession::cachedStrengthForEntry(const Entry& entry, bool computeIfMissing, bool* cacheHit) const
+{
+    const auto effective = effectiveEntryPassword(entry);
+    if (effective.isEmpty()) {
+        if (cacheHit) {
+            *cacheHit = true;
+        }
+        return {};
+    }
+    const auto digest = passwordDigest(effective);
+    const auto it = m_strengthCache.constFind(entry.uuid());
+    if (it != m_strengthCache.cend() && it->first == digest) {
+        if (cacheHit) {
+            *cacheHit = true;
+        }
+        return it->second;
+    }
+    if (!computeIfMissing) {
+        if (cacheHit) {
+            *cacheHit = false;
+        }
+        return {};
+    }
+    const auto computed = evaluatePassword(effective);
+    m_strengthCache.insert(entry.uuid(), qMakePair(digest, computed));
+    if (cacheHit) {
+        *cacheHit = true;
+    }
+    return computed;
+}
+
 VaultSession::VaultSummary VaultSession::summary() const
 {
     VaultSummary result;
@@ -1598,7 +1646,7 @@ VaultSession::VaultSummary VaultSession::summary() const
         if (entry->hasValidTotp()) {
             ++result.totpEntries;
         }
-        if (isWeakEntry(*entry)) {
+        if (isWeakQuality(cachedStrengthForEntry(*entry, true).quality)) {
             ++result.weakEntries;
         }
         if (entry->isExpired()) {
@@ -1606,6 +1654,79 @@ VaultSession::VaultSummary VaultSession::summary() const
         }
     }
     return result;
+}
+
+VaultSession::VaultSummary VaultSession::summaryFast(bool* weakCountComplete) const
+{
+    if (weakCountComplete) {
+        *weakCountComplete = true;
+    }
+    VaultSummary result;
+    if (!m_database || m_busy) {
+        return result;
+    }
+    for (const auto* entry : m_database->rootGroup()->entriesRecursive(false)) {
+        if (entry->isRecycled()) {
+            ++result.recycledEntries;
+            continue;
+        }
+        if (!isRegularEntry(*m_database, *entry)) {
+            continue;
+        }
+        ++result.totalEntries;
+        if (entry->hasValidTotp()) {
+            ++result.totpEntries;
+        }
+        bool hit = false;
+        const auto quality = cachedStrengthForEntry(*entry, false, &hit).quality;
+        if (!hit && weakCountComplete) {
+            *weakCountComplete = false;
+        }
+        if (hit && isWeakQuality(quality)) {
+            ++result.weakEntries;
+        }
+        if (entry->isExpired()) {
+            ++result.expiredEntries;
+        }
+    }
+    return result;
+}
+
+QVector<VaultSession::PasswordHealthTask> VaultSession::uncachedPasswordTasks() const
+{
+    QVector<PasswordHealthTask> tasks;
+    if (!m_database || m_busy) {
+        return tasks;
+    }
+    for (const auto* entry : m_database->rootGroup()->entriesRecursive(false)) {
+        if (!entry || entry->isRecycled() || !isRegularEntry(*m_database, *entry)) {
+            continue;
+        }
+        auto effective = effectiveEntryPassword(*entry);
+        if (effective.isEmpty()) {
+            continue;
+        }
+        auto digest = passwordDigest(effective);
+        const auto it = m_strengthCache.constFind(entry->uuid());
+        if (it != m_strengthCache.cend() && it->first == digest) {
+            effective.fill(QChar(0));
+            continue;
+        }
+        tasks.push_back({entry->uuid(), std::move(digest), std::move(effective)});
+    }
+    return tasks;
+}
+
+void VaultSession::applyPasswordHealthResults(const QVector<PasswordHealthResult>& results)
+{
+    if (!m_database) {
+        return;
+    }
+    for (const auto& res : results) {
+        if (m_database->rootGroup()->findEntryByUuid(res.entryId)) {
+            m_strengthCache.insert(res.entryId, qMakePair(res.passwordDigest, res.strength));
+        }
+    }
 }
 
 QList<VaultSession::TagItem> VaultSession::tagItems() const
@@ -1694,7 +1815,7 @@ QList<VaultSession::EntryItem> VaultSession::entries(const EntryFilter& filter) 
             }
             break;
         case SmartFilter::Weak:
-            if (!isWeakEntry(*entry)) {
+            if (!isWeakQuality(cachedStrengthForEntry(*entry, true).quality)) {
                 continue;
             }
             break;
@@ -1767,7 +1888,9 @@ VaultSession::EntryDetails VaultSession::details(const QUuid& id) const
     if (!entry) {
         return {};
     }
-    return buildEntryDetails(*m_database, *entry, entry->group(), true);
+    auto result = buildEntryDetails(*m_database, *entry, entry->group(), true, false);
+    result.passwordStrength = cachedStrengthForEntry(*entry, true);
+    return result;
 }
 
 QByteArray VaultSession::customIconData(const QUuid& iconUuid) const
@@ -2378,6 +2501,7 @@ VaultSession::ReloadStatus VaultSession::reload(bool mergeLocalChanges, QString*
     }
 
     m_database = std::move(newDb);
+    m_strengthCache.clear();
     m_database->updateTagList();
     emit databaseReplaced();
     return ReloadStatus::Reloaded;
@@ -2445,6 +2569,18 @@ VaultSession::PasswordStrength VaultSession::evaluatePassword(const QString& pas
     }
 
     return strengthFromHealth(PasswordHealth(password));
+}
+
+QVector<VaultSession::PasswordHealthResult> VaultSession::evaluatePasswordBatch(QVector<PasswordHealthTask> tasks)
+{
+    QVector<PasswordHealthResult> results;
+    results.reserve(tasks.size());
+    for (auto& task : tasks) {
+        const auto strength = evaluatePassword(task.effectivePassword);
+        task.effectivePassword.fill(QChar(0));
+        results.push_back({task.entryId, std::move(task.passwordDigest), strength});
+    }
+    return results;
 }
 
 VaultSession::PasswordOptions VaultSession::defaultPasswordOptions()

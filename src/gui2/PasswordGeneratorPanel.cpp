@@ -37,16 +37,19 @@
 #include <QProgressBar>
 #include <QPushButton>
 #include <QRadioButton>
+#include <QShowEvent>
 #include <QSignalBlocker>
 #include <QSlider>
 #include <QSpinBox>
 #include <QStackedWidget>
+#include <QStyle>
 #include <QVBoxLayout>
 
 #include <algorithm>
 
 PasswordGeneratorPanel::PasswordGeneratorPanel(Mode mode, QWidget* parent)
     : QWidget(parent)
+    , m_mode(mode)
 {
     auto* layout = new QVBoxLayout(this);
     if (mode == Mode::Inline) {
@@ -189,7 +192,7 @@ PasswordGeneratorPanel::PasswordGeneratorPanel(Mode mode, QWidget* parent)
     wordListRow->addWidget(m_wordListCombo, 1);
     wordListRow->addWidget(m_addWordListButton);
     wordListRow->addWidget(m_removeWordListButton);
-    reloadWordLists(passphraseDefaults.wordList);
+    m_initialWordList = passphraseDefaults.wordList;
 
     passphraseForm->addRow(tr("Words"), m_wordCount);
     passphraseForm->addRow(tr("Separator"), m_separator);
@@ -331,11 +334,38 @@ PasswordGeneratorPanel::PasswordGeneratorPanel(Mode mode, QWidget* parent)
         }
     });
 
+    if (m_mode == Mode::Standalone) {
+        ensureInitialized();
+    }
+}
+
+bool PasswordGeneratorPanel::isInitialized() const
+{
+    return m_initialized;
+}
+
+void PasswordGeneratorPanel::ensureInitialized()
+{
+    if (m_initialized) {
+        return;
+    }
+    m_initialized = true;
+    reloadWordLists(m_initialWordList);
     regenerate();
+}
+
+void PasswordGeneratorPanel::showEvent(QShowEvent* event)
+{
+    QWidget::showEvent(event);
+    ensureInitialized();
 }
 
 void PasswordGeneratorPanel::regenerate()
 {
+    if (!m_initialized) {
+        m_initialized = true;
+        reloadWordLists(m_initialWordList);
+    }
     QString generated;
     QString error;
     if (m_passwordMode->isChecked()) {
@@ -390,6 +420,7 @@ bool PasswordGeneratorPanel::addCustomWordListFromFile(const QString& filePath, 
         return false;
     }
 
+    m_initialized = true;
     reloadWordLists(importedValue);
     if (m_passphraseMode && !m_passphraseMode->isChecked()) {
         const QSignalBlocker block(m_passwordMode);
@@ -480,8 +511,15 @@ void PasswordGeneratorPanel::updateStrength(const QString& password)
                               ? VaultSession::evaluatePassphrase(currentPassphraseOptions())
                               : VaultSession::evaluatePassword(password);
     m_strengthBar->setValue(strengthPercent(strength));
-    m_strengthBar->setStyleSheet(
-        ModernTheme::strengthProgressBarStylesheet(ModernTheme::colors(palette()), strength.quality));
+    const auto qualityName = ModernTheme::strengthQualityName(strength.quality);
+    if (m_lastStrengthQuality != qualityName) {
+        m_lastStrengthQuality = qualityName;
+        m_strengthBar->setProperty("strengthQuality", qualityName);
+        if (auto* widgetStyle = m_strengthBar->style()) {
+            widgetStyle->unpolish(m_strengthBar);
+            widgetStyle->polish(m_strengthBar);
+        }
+    }
     m_strengthLabel->setText(strengthText(strength));
 }
 

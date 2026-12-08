@@ -83,6 +83,7 @@ namespace ModernTheme
     inline constexpr int RadiusTrack = 3;
 
     ModernColors colors(const QPalette& palette);
+    QString strengthQualityName(VaultSession::PasswordStrength::Quality quality);
     QColor strengthColor(const ModernColors& c, VaultSession::PasswordStrength::Quality quality);
     QString strengthPillStylesheet(const ModernColors& c, VaultSession::PasswordStrength::Quality quality);
     QString strengthProgressBarStylesheet(const ModernColors& c, VaultSession::PasswordStrength::Quality quality);

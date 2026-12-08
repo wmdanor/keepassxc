@@ -20,12 +20,15 @@
 
 #include <QByteArray>
 #include <QDateTime>
+#include <QHash>
 #include <QMap>
 #include <QObject>
+#include <QPair>
 #include <QSharedPointer>
 #include <QStringList>
 #include <QUrl>
 #include <QUuid>
+#include <QVector>
 
 #include <optional>
 
@@ -145,6 +148,20 @@ public:
         Quality quality = Quality::Empty;
         double entropy = 0.0;
         int score = 0;
+    };
+
+    struct PasswordHealthTask
+    {
+        QUuid entryId;
+        QByteArray passwordDigest;
+        QString effectivePassword;
+    };
+
+    struct PasswordHealthResult
+    {
+        QUuid entryId;
+        QByteArray passwordDigest;
+        PasswordStrength strength;
     };
 
     struct TotpInfo
@@ -386,6 +403,9 @@ public:
     QString defaultUserName() const;
     QStringList tags() const;
     VaultSummary summary() const;
+    VaultSummary summaryFast(bool* weakCountComplete = nullptr) const;
+    QVector<PasswordHealthTask> uncachedPasswordTasks() const;
+    void applyPasswordHealthResults(const QVector<PasswordHealthResult>& results);
     QList<TagItem> tagItems() const;
 
     QList<EntryItem> entries(const QUuid& group, const QString& query = {}) const;
@@ -430,6 +450,7 @@ public:
     ReloadStatus reload(bool mergeLocalChanges, QString* error = nullptr);
 
     static PasswordStrength evaluatePassword(const QString& password);
+    static QVector<PasswordHealthResult> evaluatePasswordBatch(QVector<PasswordHealthTask> tasks);
     static PasswordOptions defaultPasswordOptions();
     static QString generatePassword(const PasswordOptions& options, QString* error = nullptr);
     static bool isPassphraseAvailable();
@@ -449,7 +470,11 @@ signals:
     void databaseReplaced();
 
 private:
+    PasswordStrength
+    cachedStrengthForEntry(const Entry& entry, bool computeIfMissing = true, bool* cacheHit = nullptr) const;
+
     QSharedPointer<Database> m_database;
+    mutable QHash<QUuid, QPair<QByteArray, PasswordStrength>> m_strengthCache;
     bool m_busy = false;
     bool m_lockPending = false;
 };

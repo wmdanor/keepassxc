@@ -78,6 +78,7 @@ private slots:
     void testAutoTypeMetadataAndEdit();
     void testPasskeyMetadata();
     void testReloadFromDisk();
+    void testPasswordStrengthCacheAndAsyncSnapshot();
 
 private:
     QTemporaryDir m_dir;
@@ -1769,6 +1770,92 @@ void TestVaultSession::testReloadFromDisk()
     QVERIFY(session.legacyEntry(localMergedId) != nullptr);
     QCOMPARE(session.fieldValue(localMergedId, EntryAttributes::TitleKey), QStringLiteral("Local Merged"));
     QVERIFY(session.hasChanges());
+}
+
+void TestVaultSession::testPasswordStrengthCacheAndAsyncSnapshot()
+{
+    const auto path = m_dir.filePath(QStringLiteral("strength-cache.kdbx"));
+    QUuid weakId;
+    QUuid strongId;
+    QUuid emptyId;
+    {
+        Database db;
+        QVERIFY(db.setKey(m_key));
+
+        auto* weakEntry = new Entry();
+        weakId = QUuid::createUuid();
+        weakEntry->setUuid(weakId);
+        weakEntry->setGroup(db.rootGroup());
+        weakEntry->setTitle(QStringLiteral("Weak Account"));
+        weakEntry->setPassword(QStringLiteral("123456"));
+
+        auto* strongEntry = new Entry();
+        strongId = QUuid::createUuid();
+        strongEntry->setUuid(strongId);
+        strongEntry->setGroup(db.rootGroup());
+        strongEntry->setTitle(QStringLiteral("Strong Account"));
+        strongEntry->setPassword(QStringLiteral("Correct-Horse-Battery-Staple-99!#"));
+
+        auto* emptyEntry = new Entry();
+        emptyId = QUuid::createUuid();
+        emptyEntry->setUuid(emptyId);
+        emptyEntry->setGroup(db.rootGroup());
+        emptyEntry->setTitle(QStringLiteral("Empty Account"));
+
+        QString err;
+        QVERIFY2(db.saveAs(path, Database::Atomic, {}, &err), qPrintable(err));
+    }
+
+    VaultSession session;
+    QString error;
+    QVERIFY2(session.unlock(path, QStringLiteral("disposable"), {}, &error), qPrintable(error));
+
+    bool weakComplete = true;
+    auto fastSummary = session.summaryFast(&weakComplete);
+    QVERIFY(!weakComplete);
+    QCOMPARE(fastSummary.totalEntries, 3);
+    QCOMPARE(fastSummary.weakEntries, 0);
+
+    auto tasks = session.uncachedPasswordTasks();
+    QCOMPARE(tasks.size(), 2);
+
+    const auto results = VaultSession::evaluatePasswordBatch(tasks);
+    QCOMPARE(results.size(), 2);
+    session.applyPasswordHealthResults(results);
+
+    weakComplete = false;
+    fastSummary = session.summaryFast(&weakComplete);
+    QVERIFY(weakComplete);
+    QCOMPARE(fastSummary.totalEntries, 3);
+    QCOMPARE(fastSummary.weakEntries, 1);
+    QCOMPARE(fastSummary.weakEntries, session.summary().weakEntries);
+    QVERIFY(session.uncachedPasswordTasks().isEmpty());
+
+    // Editing password invalidates cache digest automatically for that entry
+    VaultSession::EntryEdit strengthen;
+    strengthen.standardFields.insert(EntryAttributes::TitleKey, QStringLiteral("Weak Account"));
+    strengthen.standardFields.insert(EntryAttributes::PasswordKey, QStringLiteral("Ultra-Strong-Passphrase-2026!@#"));
+    QVERIFY2(session.updateEntry(weakId, strengthen, &error), qPrintable(error));
+
+    weakComplete = true;
+    fastSummary = session.summaryFast(&weakComplete);
+    QVERIFY(!weakComplete);
+    const auto updatedTasks = session.uncachedPasswordTasks();
+    QCOMPARE(updatedTasks.size(), 1);
+    QCOMPARE(updatedTasks.first().entryId, weakId);
+
+    session.applyPasswordHealthResults(VaultSession::evaluatePasswordBatch(updatedTasks));
+    weakComplete = false;
+    fastSummary = session.summaryFast(&weakComplete);
+    QVERIFY(weakComplete);
+    QCOMPARE(fastSummary.weakEntries, 0);
+
+    // Reload / lock clears cache cleanly
+    session.lock();
+    QVERIFY2(session.unlock(path, QStringLiteral("disposable"), {}, &error), qPrintable(error));
+    weakComplete = true;
+    session.summaryFast(&weakComplete);
+    QVERIFY(!weakComplete);
 }
 
 #include "TestVaultSession.moc"

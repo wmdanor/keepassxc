@@ -277,6 +277,7 @@ private slots:
     void testAutoTypeActionsAndGlobalTrigger();
     void testBrowserServiceIntegration();
     void testExternalReloadAndSshAgentAndTrayBehavior();
+    void testAsyncWeakCountAndResponsiveInteractions();
 
 private:
     QString createDisposableVault(const QString& filename, QUuid* entryUuid = nullptr);
@@ -2385,6 +2386,86 @@ void TestModernGui::testExternalReloadAndSshAgentAndTrayBehavior()
     quitAction->trigger();
     QTRY_VERIFY(!m_window->isVisible());
     QTRY_VERIFY(!host->isDatabaseOpened());
+}
+
+void TestModernGui::testAsyncWeakCountAndResponsiveInteractions()
+{
+    const auto path = m_dir.filePath(QStringLiteral("async-perf.kdbx"));
+    QUuid weakId;
+    QUuid strongId;
+    {
+        Database db;
+        QVERIFY(db.setKey(m_key));
+
+        auto* weakEntry = new Entry();
+        weakId = QUuid::createUuid();
+        weakEntry->setUuid(weakId);
+        weakEntry->setGroup(db.rootGroup());
+        weakEntry->setTitle(QStringLiteral("Weak Account"));
+        weakEntry->setPassword(QStringLiteral("123456"));
+
+        auto* strongEntry = new Entry();
+        strongId = QUuid::createUuid();
+        strongEntry->setUuid(strongId);
+        strongEntry->setGroup(db.rootGroup());
+        strongEntry->setTitle(QStringLiteral("Strong Account"));
+        strongEntry->setPassword(QStringLiteral("Correct-Horse-Battery-Staple-99!#"));
+
+        QString err;
+        QVERIFY2(db.saveAs(path, Database::Atomic, {}, &err), qPrintable(err));
+    }
+
+    m_window->openDatabase(path, QStringLiteral("disposable"));
+
+    auto* groupsTree = m_window->findChild<QTreeWidget*>(QStringLiteral("groupTree"));
+    auto* entriesList = m_window->findChild<QListWidget*>(QStringLiteral("entryList"));
+    auto* searchEdit = m_window->findChild<QLineEdit*>(QStringLiteral("searchLineEdit"));
+    QVERIFY(groupsTree && entriesList && searchEdit);
+
+    // 1. Async weak scan populates sidebar Weak count cleanly without blocking unlock
+    QTreeWidgetItem* weakItem = nullptr;
+    for (int i = 0; i < groupsTree->topLevelItemCount(); ++i) {
+        auto* item = groupsTree->topLevelItem(i);
+        if (item
+            && static_cast<ModernTheme::SidebarKind>(item->data(0, ModernTheme::KindRole).toInt())
+                   == ModernTheme::SidebarKind::SmartFilter
+            && static_cast<VaultSession::SmartFilter>(item->data(0, ModernTheme::SmartFilterRole).toInt())
+                   == VaultSession::SmartFilter::Weak) {
+            weakItem = item;
+            break;
+        }
+    }
+    QVERIFY(weakItem);
+    QTRY_COMPARE(weakItem->data(0, ModernTheme::CountRole).toInt(), 1);
+
+    // 2. Detail strength pill uses strengthQuality dynamic property with no inline stylesheet parsing
+    QTRY_VERIFY(entriesList->count() == 2);
+    auto* strengthPill = m_window->findChild<QLabel*>(QStringLiteral("viewPasswordStrength"));
+    QVERIFY(strengthPill);
+    QVERIFY(!strengthPill->property("strengthQuality").toString().isEmpty());
+    QVERIFY(strengthPill->styleSheet().isEmpty());
+
+    // 3. Debounced search filters smoothly after typing and restores immediately when cleared
+    searchEdit->setText(QStringLiteral("Strong Account"));
+    QTRY_COMPARE(entriesList->count(), 1);
+    QCOMPARE(entriesList->item(0)->text(), QStringLiteral("Strong Account"));
+    searchEdit->clear();
+    QTRY_COMPARE(entriesList->count(), 2);
+
+    // 4. Inline generator stays uninitialized until Generate toggle is clicked
+    m_window->findChild<QPushButton*>(QStringLiteral("viewEditButton"))->click();
+    QTRY_VERIFY(m_window->findChild<EntryEditorWidget*>() != nullptr);
+    auto* inlineGenerator = m_window->findChild<PasswordGeneratorPanel*>(QStringLiteral("editorPasswordGenerator"));
+    auto* generateToggle = m_window->findChild<QPushButton*>(QStringLiteral("editorGenerateToggle"));
+    QVERIFY(inlineGenerator && generateToggle);
+    QVERIFY(!inlineGenerator->isInitialized());
+
+    generateToggle->click();
+    QTRY_VERIFY(inlineGenerator->isInitialized());
+    QVERIFY(inlineGenerator->isVisible());
+
+    m_window->findChild<QPushButton*>(QStringLiteral("editorCancel"))->click();
+    QTRY_VERIFY(m_window->findChild<EntryEditorWidget*>() == nullptr);
 }
 
 #include "TestModernGui.moc"

@@ -86,6 +86,25 @@ namespace ModernTheme
         return c;
     }
 
+    QString strengthQualityName(VaultSession::PasswordStrength::Quality quality)
+    {
+        switch (quality) {
+        case VaultSession::PasswordStrength::Quality::Bad:
+            return QStringLiteral("bad");
+        case VaultSession::PasswordStrength::Quality::Poor:
+            return QStringLiteral("poor");
+        case VaultSession::PasswordStrength::Quality::Weak:
+            return QStringLiteral("weak");
+        case VaultSession::PasswordStrength::Quality::Good:
+            return QStringLiteral("good");
+        case VaultSession::PasswordStrength::Quality::Excellent:
+            return QStringLiteral("excellent");
+        case VaultSession::PasswordStrength::Quality::Empty:
+            return QStringLiteral("empty");
+        }
+        return QStringLiteral("empty");
+    }
+
     QColor strengthColor(const ModernColors& c, VaultSession::PasswordStrength::Quality quality)
     {
         switch (quality) {
@@ -674,7 +693,58 @@ namespace ModernTheme
                      c.cardBg.name(),
                      (c.dark ? blend(c.primaryText, c.cardBg, 0.28) : blend(c.primaryText, c.cardBg, 0.24)).name());
 
-        return baseCss + controlsCss;
+        const auto strengthCss = QStringLiteral(R"(
+            QLabel#viewPasswordStrength {
+                background: %1;
+                color: %3;
+                border: 1px solid %2;
+                border-radius: 6px;
+                padding: 2px 8px;
+                font-size: 8.5pt;
+                font-weight: 600;
+            }
+            QLabel#viewPasswordStrength[strengthQuality="empty"] {
+                color: %3;
+            }
+            QLabel#viewPasswordStrength[strengthQuality="bad"],
+            QLabel#viewPasswordStrength[strengthQuality="poor"] {
+                color: %4;
+            }
+            QLabel#viewPasswordStrength[strengthQuality="weak"] {
+                color: %5;
+            }
+            QLabel#viewPasswordStrength[strengthQuality="good"] {
+                color: %6;
+            }
+            QLabel#viewPasswordStrength[strengthQuality="excellent"] {
+                color: %7;
+            }
+            QProgressBar#strengthProgressBar[strengthQuality="empty"]::chunk {
+                background: %3;
+            }
+            QProgressBar#strengthProgressBar[strengthQuality="bad"]::chunk,
+            QProgressBar#strengthProgressBar[strengthQuality="poor"]::chunk {
+                background: %4;
+            }
+            QProgressBar#strengthProgressBar[strengthQuality="weak"]::chunk {
+                background: %5;
+            }
+            QProgressBar#strengthProgressBar[strengthQuality="good"]::chunk {
+                background: %6;
+            }
+            QProgressBar#strengthProgressBar[strengthQuality="excellent"]::chunk {
+                background: %7;
+            }
+        )")
+                                     .arg(c.pillBg.name(),
+                                          c.cardBorder.name(),
+                                          c.infoText.name(),
+                                          c.strengthBad.name(),
+                                          c.strengthWeak.name(),
+                                          c.strengthGood.name(),
+                                          c.strengthExcellent.name());
+
+        return baseCss + controlsCss + strengthCss;
     }
 } // namespace ModernTheme
 
