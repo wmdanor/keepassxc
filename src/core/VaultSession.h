@@ -207,6 +207,14 @@ public:
         QStringList changedFields;
     };
 
+    struct PasskeyInfo
+    {
+        bool present = false;
+        QString relyingParty;
+        QString username;
+        QString credentialId;
+    };
+
     struct EntryDetails
     {
         QString templateName;
@@ -220,6 +228,7 @@ public:
         QStringList tags;
         PasswordStrength passwordStrength;
         TotpInfo totp;
+        PasskeyInfo passkey;
         QDateTime creationTime;
         QDateTime lastModificationTime;
         QList<Field> fields;

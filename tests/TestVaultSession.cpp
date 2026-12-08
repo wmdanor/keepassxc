@@ -75,6 +75,7 @@ private slots:
     void testChallengeResponseUnlock();
     void testPassphraseCustomWordList();
     void testAutoTypeMetadataAndEdit();
+    void testPasskeyMetadata();
 
 private:
     QTemporaryDir m_dir;
@@ -1640,6 +1641,56 @@ void TestVaultSession::testAutoTypeMetadataAndEdit()
     QVERIFY2(!subEntryId.isNull(), qPrintable(error));
     const auto subDetails = session.details(subEntryId);
     QVERIFY(!subDetails.groupAutoTypeEnabled);
+}
+
+void TestVaultSession::testPasskeyMetadata()
+{
+    const auto path = m_dir.filePath(QStringLiteral("passkey-meta.kdbx"));
+    QUuid passkeyEntryId;
+    QUuid plainEntryId;
+    {
+        Database db;
+        QVERIFY(db.setKey(m_key));
+
+        auto* pkEntry = new Entry();
+        pkEntry->setUuid(QUuid::createUuid());
+        pkEntry->setGroup(db.rootGroup());
+        pkEntry->setTitle(QStringLiteral("Passkey Login"));
+        pkEntry->attributes()->set(EntryAttributes::KPEX_PASSKEY_RELYING_PARTY, QStringLiteral("example.org"));
+        pkEntry->attributes()->set(EntryAttributes::KPEX_PASSKEY_USERNAME, QStringLiteral("alice@example.org"));
+        pkEntry->attributes()->set(EntryAttributes::KPEX_PASSKEY_CREDENTIAL_ID, QStringLiteral("cred-123"), true);
+        pkEntry->attributes()->set(
+            EntryAttributes::KPEX_PASSKEY_PRIVATE_KEY_PEM, QStringLiteral("PRIVATE-KEY-SECRET"), true);
+        pkEntry->attributes()->set(EntryAttributes::KPEX_PASSKEY_USER_HANDLE, QStringLiteral("handle-xyz"), true);
+        passkeyEntryId = pkEntry->uuid();
+
+        auto* plainEntry = new Entry();
+        plainEntry->setUuid(QUuid::createUuid());
+        plainEntry->setGroup(db.rootGroup());
+        plainEntry->setTitle(QStringLiteral("Standard Login"));
+        plainEntryId = plainEntry->uuid();
+
+        QString err;
+        QVERIFY2(db.saveAs(path, Database::Atomic, {}, &err), qPrintable(err));
+    }
+
+    VaultSession session;
+    QString error;
+    QVERIFY2(session.unlock(path, QStringLiteral("disposable"), {}, &error), qPrintable(error));
+
+    const auto pkDetails = session.details(passkeyEntryId);
+    QVERIFY(pkDetails.passkey.present);
+    QCOMPARE(pkDetails.passkey.relyingParty, QStringLiteral("example.org"));
+    QCOMPARE(pkDetails.passkey.username, QStringLiteral("alice@example.org"));
+    QCOMPARE(pkDetails.passkey.credentialId, QStringLiteral("cred-123"));
+
+    for (const auto& field : pkDetails.fields) {
+        QVERIFY2(!EntryAttributes::isPasskeyAttribute(field.key), qPrintable(field.key));
+    }
+
+    const auto plainDetails = session.details(plainEntryId);
+    QVERIFY(!plainDetails.passkey.present);
+    QVERIFY(plainDetails.passkey.relyingParty.isEmpty());
 }
 
 #include "TestVaultSession.moc"

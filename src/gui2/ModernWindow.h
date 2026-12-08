@@ -24,12 +24,14 @@
 #include <QPointer>
 #include <QTimer>
 
+#include "config-keepassx.h"
 #include "core/VaultSession.h"
 #include "gui/DatabaseIcons.h"
 #include "keys/drivers/YubiKey.h"
 
 #include <optional>
 
+class Database;
 class EntryEditorWidget;
 class GuiFrontendHost;
 class InactivityTimer;
@@ -86,6 +88,12 @@ private:
     void performGlobalAutoType(const QString& search);
     void performEntryAutoType(const QUuid& id, const QString& sequence = {});
     void populateAutoTypeMenu(QMenu* menu, const QUuid& id, const VaultSession::EntryDetails& details);
+    void connectDatabaseSignals(const QSharedPointer<Database>& db);
+    void scheduleExternalMutationRefresh();
+    void handleExternalDatabaseMutation();
+#ifdef KPXC_FEATURE_BROWSER
+    void performBrowserUnlock();
+#endif
     void updateActionIcons();
     void updateThemeMenu();
     QPixmap resolveIcon(int iconNumber, const QUuid& iconUuid, bool expired, IconSize size = IconSize::Default);
@@ -176,10 +184,13 @@ private:
     bool m_wasUnlocked = false;
     bool m_pendingGlobalAutoType = false;
     QString m_pendingGlobalAutoTypeSearch;
+    bool m_pendingBrowserUnlock = false;
+    bool m_suppressExternalRefresh = false;
     std::optional<YubiKeySlot> m_rememberedYubiKeySlot;
     QHash<QUuid, QPixmap> m_customIconCache;
 
     GuiFrontendHost* m_frontendHost = nullptr;
+    QPointer<Database> m_connectedDatabase;
     InactivityTimer* m_inactivityTimer = nullptr;
     QPointer<EntryEditorWidget> m_editor;
     QPointer<QDialog> m_generatorDialog;
@@ -189,6 +200,7 @@ private:
     QPointer<QDialog> m_aboutDialog;
     QPointer<QDialog> m_totpQrDialog;
     QTimer m_totpTimer;
+    QTimer m_externalMutationTimer;
 
     QWidget* m_body = nullptr;
     QStackedWidget* m_pages = nullptr;

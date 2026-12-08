@@ -23,6 +23,7 @@
 #include "BrowserAccessControlDialog.h"
 #include "config-keepassx.h"
 #include "core/Entry.h"
+#include "gui/GuiFrontend.h"
 #include "gui/PasswordGeneratorWidget.h"
 
 class QLocalSocket;
@@ -59,6 +60,7 @@ struct EntryParameters
 class DatabaseWidget;
 class BrowserHost;
 class BrowserAction;
+class GuiFrontendHost;
 
 class BrowserService : public QObject
 {
@@ -68,6 +70,7 @@ public:
     explicit BrowserService();
     static BrowserService* instance();
 
+    void connectFrontendHost(GuiFrontendHost* host);
     void setEnabled(bool enabled);
 
     QString getKey(const QString& id);
@@ -150,6 +153,10 @@ public slots:
 private slots:
     void processClientMessage(QLocalSocket* socket, const QJsonObject& message);
     void handleDatabaseUnlockDialogFinished(bool accepted, DatabaseWidget* dbWidget);
+    void frontendDatabaseLocked();
+    void frontendDatabaseUnlocked();
+    void frontendActiveDatabaseChanged();
+    void frontendUnlockDialogFinished(bool accepted);
 
 private:
     enum Access
@@ -167,6 +174,7 @@ private:
         HiddenInSystemTray
     };
 
+    QWidget* dialogParentWidget() const;
     void connectCloseSignals(const QDialog& dialog);
     QList<Entry*> searchEntries(const QSharedPointer<Database>& db,
                                 const QString& siteUrl,
@@ -223,6 +231,7 @@ private:
     QUuid m_keepassBrowserUUID;
 
     QPointer<DatabaseWidget> m_currentDatabaseWidget;
+    QPointer<GuiFrontendHost> m_frontendHost;
     QPointer<PasswordGeneratorWidget> m_passwordGenerator;
 
     Q_DISABLE_COPY(BrowserService);

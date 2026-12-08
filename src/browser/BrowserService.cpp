@@ -98,6 +98,37 @@ BrowserService* BrowserService::instance()
     return s_browserService;
 }
 
+void BrowserService::connectFrontendHost(GuiFrontendHost* host)
+{
+    if (m_frontendHost == host) {
+        return;
+    }
+    if (m_frontendHost) {
+        disconnect(m_frontendHost, nullptr, this, nullptr);
+    }
+    m_frontendHost = host;
+    if (m_frontendHost) {
+        connect(m_frontendHost, &GuiFrontendHost::databaseLocked, this, &BrowserService::frontendDatabaseLocked);
+        connect(m_frontendHost, &GuiFrontendHost::databaseUnlocked, this, &BrowserService::frontendDatabaseUnlocked);
+        connect(m_frontendHost,
+                &GuiFrontendHost::activeDatabaseChanged,
+                this,
+                &BrowserService::frontendActiveDatabaseChanged);
+        connect(m_frontendHost,
+                &GuiFrontendHost::databaseUnlockFinished,
+                this,
+                &BrowserService::frontendUnlockDialogFinished);
+    }
+}
+
+QWidget* BrowserService::dialogParentWidget() const
+{
+    if (m_currentDatabaseWidget) {
+        return m_currentDatabaseWidget;
+    }
+    return m_frontendHost ? m_frontendHost->window() : nullptr;
+}
+
 void BrowserService::setEnabled(bool enabled)
 {
     if (enabled) {
@@ -117,6 +148,9 @@ bool BrowserService::isDatabaseOpened() const
     if (m_currentDatabaseWidget) {
         return !m_currentDatabaseWidget->isLocked();
     }
+    if (m_frontendHost) {
+        return m_frontendHost->isDatabaseOpened();
+    }
     return false;
 }
 
@@ -126,7 +160,7 @@ bool BrowserService::openDatabase(bool triggerUnlock)
         return false;
     }
 
-    if (m_currentDatabaseWidget && !m_currentDatabaseWidget->isLocked()) {
+    if (isDatabaseOpened()) {
         return true;
     }
 
@@ -143,18 +177,24 @@ void BrowserService::lockDatabase()
 {
     if (m_currentDatabaseWidget) {
         m_currentDatabaseWidget->lock();
+    } else if (m_frontendHost) {
+        m_frontendHost->lockDatabase();
     }
 }
 
 void BrowserService::connectCloseSignals(const QDialog& dialog)
 {
     connect(this, SIGNAL(databaseChanged()), &dialog, SLOT(reject()));
-    connect(m_currentDatabaseWidget, SIGNAL(databaseLockRequested()), &dialog, SLOT(reject()));
-    connect(m_currentDatabaseWidget, SIGNAL(reloadBegin()), &dialog, SLOT(reject()));
-    connect(m_currentDatabaseWidget,
-            SIGNAL(databaseReplaced(const QSharedPointer<Database>&, const QSharedPointer<Database>&)),
-            &dialog,
-            SLOT(reject()));
+    if (m_currentDatabaseWidget) {
+        connect(m_currentDatabaseWidget, SIGNAL(databaseLockRequested()), &dialog, SLOT(reject()));
+        connect(m_currentDatabaseWidget, SIGNAL(reloadBegin()), &dialog, SLOT(reject()));
+        connect(m_currentDatabaseWidget,
+                SIGNAL(databaseReplaced(const QSharedPointer<Database>&, const QSharedPointer<Database>&)),
+                &dialog,
+                SLOT(reject()));
+    } else if (m_frontendHost) {
+        connect(m_frontendHost, &GuiFrontendHost::databaseLocked, &dialog, &QDialog::reject);
+    }
 }
 
 QString BrowserService::getDatabaseHash(bool legacy)
@@ -303,7 +343,7 @@ QJsonObject BrowserService::createNewGroup(const QString& groupName,
     }
 
     m_dialogActive = true;
-    auto dialogResult = MessageBox::warning(m_currentDatabaseWidget,
+    auto dialogResult = MessageBox::warning(dialogParentWidget(),
                                             tr("KeePassXC - Create a new group"),
                                             tr("A request for creating a new group \"%1\" has been received.\n"
                                                "Do you want to create this group?\n")
@@ -351,6 +391,10 @@ QJsonObject BrowserService::createNewGroup(const QString& groupName,
         previousGroup = tempGroup;
     }
 
+    if (m_frontendHost) {
+        m_frontendHost->notifyDatabaseMutated();
+    }
+
     QJsonObject result;
     result["name"] = name;
     result["uuid"] = uuid;
@@ -361,18 +405,16 @@ QString BrowserService::getCurrentTotp(const QString& uuid)
 {
     QList<QSharedPointer<Database>> databases;
     if (browserSettings()->searchInAllDatabases()) {
-        for (auto dbWidget : getMainWindow()->getOpenDatabases()) {
-            auto db = dbWidget->database();
-            if (db) {
-                databases << db;
-            }
-        }
-    } else {
-        databases << getDatabase();
+        databases = getOpenDatabases();
+    } else if (auto db = getDatabase()) {
+        databases << db;
     }
 
     auto entryUuid = Tools::hexToUuid(uuid);
     for (const auto& db : databases) {
+        if (!db || !db->rootGroup()) {
+            continue;
+        }
         auto entry = db->rootGroup()->findEntryByUuid(entryUuid, true);
         if (entry) {
             return entry->totp();
@@ -497,7 +539,7 @@ QList<Entry*> BrowserService::confirmEntries(QList<EntryItem>& entriesToConfirm,
 
     m_dialogActive = true;
     updateWindowState();
-    BrowserAccessControlDialog accessControlDialog(m_currentDatabaseWidget);
+    BrowserAccessControlDialog accessControlDialog(dialogParentWidget());
 
     connectCloseSignals(accessControlDialog);
     connect(&accessControlDialog, &BrowserAccessControlDialog::disableAccess, [&](QTableWidgetItem* item) {
@@ -613,7 +655,7 @@ QString BrowserService::storeKey(const QString& key)
 
     do {
         m_dialogActive = true;
-        QInputDialog keyDialog(m_currentDatabaseWidget);
+        QInputDialog keyDialog(dialogParentWidget());
         connectCloseSignals(keyDialog);
         keyDialog.setWindowTitle(tr("KeePassXC - New key association request"));
         keyDialog.setLabelText(tr("You have received an association request for the following database:\n%1\n\n"
@@ -638,7 +680,7 @@ QString BrowserService::storeKey(const QString& key)
         contains =
             db->metadata()->customData()->contains(CustomData::getKeyWithPrefix(CustomData::BrowserKeyPrefix, id));
         if (contains) {
-            dialogResult = MessageBox::warning(m_currentDatabaseWidget,
+            dialogResult = MessageBox::warning(dialogParentWidget(),
                                                tr("KeePassXC - Overwrite existing key?"),
                                                tr("A shared encryption key with the name \"%1\" "
                                                   "already exists.\nDo you want to overwrite it?")
@@ -652,6 +694,9 @@ QString BrowserService::storeKey(const QString& key)
     db->metadata()->customData()->set(CustomData::getKeyWithPrefix(CustomData::BrowserKeyPrefix, id), key);
     db->metadata()->customData()->set(CustomData::getKeyWithPrefix(CustomData::Created, id),
                                       QLocale::system().toString(Clock::currentDateTime(), QLocale::ShortFormat));
+    if (m_frontendHost) {
+        m_frontendHost->notifyDatabaseMutated();
+    }
     return id;
 }
 
@@ -698,7 +743,7 @@ QJsonObject BrowserService::showPasskeysRegisterPrompt(const QJsonObject& public
     const auto existingEntries = getPasskeyEntriesWithUserHandle(rpId, userId, keyList);
 
     raiseWindow();
-    BrowserPasskeysConfirmationDialog confirmDialog(m_currentDatabaseWidget);
+    BrowserPasskeysConfirmationDialog confirmDialog(dialogParentWidget());
     connectCloseSignals(confirmDialog);
     confirmDialog.registerCredential(username, rpId, existingEntries, timeout);
 
@@ -717,7 +762,7 @@ QJsonObject BrowserService::showPasskeysRegisterPrompt(const QJsonObject& public
             // If no entry is selected, show the import dialog for manual entry selection
             auto selectedEntry = confirmDialog.getSelectedEntry();
             if (!selectedEntry) {
-                PasskeyImporter passkeyImporter(m_currentDatabaseWidget);
+                PasskeyImporter passkeyImporter(dialogParentWidget());
                 const auto result = passkeyImporter.showImportDialog(db,
                                                                      nullptr,
                                                                      origin,
@@ -794,7 +839,7 @@ QJsonObject BrowserService::showPasskeysAuthenticationPrompt(const QJsonObject& 
     const auto timeout = publicKeyOptions["timeout"].toInt();
 
     raiseWindow();
-    BrowserPasskeysConfirmationDialog confirmDialog(m_currentDatabaseWidget);
+    BrowserPasskeysConfirmationDialog confirmDialog(dialogParentWidget());
     connectCloseSignals(confirmDialog);
     confirmDialog.authenticateCredential(entries, rpId, timeout);
 
@@ -865,6 +910,9 @@ void BrowserService::addPasskeyToGroup(const QSharedPointer<Database>& db,
 
     // Remove blank entry history
     entry->removeHistoryItems(entry->historyItems());
+    if (m_frontendHost) {
+        m_frontendHost->notifyDatabaseMutated();
+    }
 }
 
 void BrowserService::addPasskeyToEntry(Entry* entry,
@@ -886,7 +934,7 @@ void BrowserService::addPasskeyToEntry(Entry* entry,
     // Ask confirmation if entry already contains a Passkey
     if (entry->hasPasskey()) {
         m_dialogActive = true;
-        if (MessageBox::question(m_currentDatabaseWidget,
+        if (MessageBox::question(dialogParentWidget(),
                                  tr("KeePassXC - Update passkey"),
                                  tr("Entry already has a passkey.\nDo you want to overwrite the passkey in %1 - %2?")
                                      .arg(entry->title(), passkeyUtils()->getUsernameFromEntry(entry)),
@@ -911,6 +959,9 @@ void BrowserService::addPasskeyToEntry(Entry* entry,
 
     entry->endUpdate();
     m_dialogActive = false;
+    if (m_frontendHost) {
+        m_frontendHost->notifyDatabaseMutated();
+    }
 }
 
 void BrowserService::addEntry(const EntryParameters& entryParameters,
@@ -960,6 +1011,9 @@ void BrowserService::addEntry(const EntryParameters& entryParameters,
     if (downloadFavicon && m_currentDatabaseWidget) {
         m_currentDatabaseWidget->downloadFaviconInBackground(entry);
     }
+    if (m_frontendHost) {
+        m_frontendHost->notifyDatabaseMutated();
+    }
 }
 
 bool BrowserService::updateEntry(const EntryParameters& entryParameters, const QString& uuid)
@@ -1000,7 +1054,7 @@ bool BrowserService::updateEntry(const EntryParameters& entryParameters, const Q
         if (!browserSettings()->alwaysAllowUpdate()) {
             raiseWindow();
             m_dialogActive = true;
-            dialogResult = MessageBox::question(m_currentDatabaseWidget,
+            dialogResult = MessageBox::question(dialogParentWidget(),
                                                 tr("KeePassXC - Update Entry"),
                                                 tr("Do you want to update the information in %1 - %2?")
                                                     .arg(QUrl(entryParameters.siteUrl).host(), username),
@@ -1022,6 +1076,9 @@ bool BrowserService::updateEntry(const EntryParameters& entryParameters, const Q
     }
 
     m_dialogActive = false;
+    if (result && m_frontendHost) {
+        m_frontendHost->notifyDatabaseMutated();
+    }
     return result;
 }
 
@@ -1042,7 +1099,7 @@ bool BrowserService::deleteEntry(const QString& uuid)
     }
 
     m_dialogActive = true;
-    auto dialogResult = MessageBox::warning(m_currentDatabaseWidget,
+    auto dialogResult = MessageBox::warning(dialogParentWidget(),
                                             tr("KeePassXC - Delete entry"),
                                             tr("A request for deleting entry \"%1\" has been received.\n"
                                                "Do you want to delete the entry?\n")
@@ -1054,6 +1111,9 @@ bool BrowserService::deleteEntry(const QString& uuid)
     }
 
     db->recycleEntry(entry);
+    if (m_frontendHost) {
+        m_frontendHost->notifyDatabaseMutated();
+    }
     return true;
 }
 
@@ -1141,17 +1201,15 @@ QList<Entry*> BrowserService::searchEntries(const QString& siteUrl,
     QList<QSharedPointer<Database>> databases;
     QStringList keys;
     if (browserSettings()->searchInAllDatabases()) {
-        for (auto dbWidget : getMainWindow()->getOpenDatabases()) {
-            auto db = dbWidget->database();
-            auto key = databaseConnected(dbWidget->database());
+        for (const auto& db : getOpenDatabases()) {
+            const auto key = db ? databaseConnected(db) : QString();
             if (db && !key.isEmpty()) {
                 databases << db;
                 keys << key;
             }
         }
-    } else {
-        const auto& db = getDatabase();
-        auto key = databaseConnected(db);
+    } else if (const auto& db = getDatabase()) {
+        const auto key = databaseConnected(db);
         if (!key.isEmpty()) {
             databases << db;
             keys << key;
@@ -1223,6 +1281,9 @@ void BrowserService::allowEntry(Entry* entry, const QString& siteHost, const QSt
     }
 
     config.save(entry);
+    if (m_frontendHost) {
+        m_frontendHost->notifyDatabaseMutated();
+    }
 }
 
 void BrowserService::denyEntry(Entry* entry, const QString& siteHost, const QString& formUrl, const QString& realm)
@@ -1244,6 +1305,9 @@ void BrowserService::denyEntry(Entry* entry, const QString& siteHost, const QStr
     }
 
     config.save(entry);
+    if (m_frontendHost) {
+        m_frontendHost->notifyDatabaseMutated();
+    }
 }
 
 QJsonObject BrowserService::prepareEntry(const Entry* entry)
@@ -1689,42 +1753,51 @@ QSharedPointer<Database> BrowserService::getDatabase(const QUuid& rootGroupUuid)
     if (m_currentDatabaseWidget) {
         return m_currentDatabaseWidget->database();
     }
+    if (m_frontendHost) {
+        return m_frontendHost->activeDatabase();
+    }
     return {};
 }
 
 QList<QSharedPointer<Database>> BrowserService::getOpenDatabases()
 {
     QList<QSharedPointer<Database>> databaseList;
-    for (auto dbWidget : getMainWindow()->getOpenDatabases()) {
-        if (!dbWidget->isLocked()) {
-            databaseList << dbWidget->database();
+    if (auto* mw = getMainWindow()) {
+        for (auto dbWidget : mw->getOpenDatabases()) {
+            if (dbWidget && !dbWidget->isLocked()) {
+                databaseList << dbWidget->database();
+            }
         }
+    } else if (m_frontendHost) {
+        return m_frontendHost->openDatabases();
     }
     return databaseList;
 }
 
 QSharedPointer<Database> BrowserService::selectedDatabase()
 {
-    QList<DatabaseWidget*> databaseWidgets;
-    for (auto dbWidget : getMainWindow()->getOpenDatabases()) {
-        // Add only open databases
-        if (!dbWidget->isLocked()) {
-            databaseWidgets << dbWidget;
-        }
-    }
-
-    BrowserEntrySaveDialog browserEntrySaveDialog(m_currentDatabaseWidget);
-    int openDatabaseCount = browserEntrySaveDialog.setItems(databaseWidgets, m_currentDatabaseWidget);
-    if (openDatabaseCount > 1) {
-        int res = browserEntrySaveDialog.exec();
-        if (res == QDialog::Accepted) {
-            const auto selectedDatabase = browserEntrySaveDialog.getSelected();
-            if (selectedDatabase.length() > 0) {
-                int index = selectedDatabase[0]->data(Qt::UserRole).toInt();
-                return databaseWidgets[index]->database();
+    if (auto* mw = getMainWindow()) {
+        QList<DatabaseWidget*> databaseWidgets;
+        for (auto dbWidget : mw->getOpenDatabases()) {
+            // Add only open databases
+            if (dbWidget && !dbWidget->isLocked()) {
+                databaseWidgets << dbWidget;
             }
-        } else {
-            return {};
+        }
+
+        BrowserEntrySaveDialog browserEntrySaveDialog(m_currentDatabaseWidget);
+        int openDatabaseCount = browserEntrySaveDialog.setItems(databaseWidgets, m_currentDatabaseWidget);
+        if (openDatabaseCount > 1) {
+            int res = browserEntrySaveDialog.exec();
+            if (res == QDialog::Accepted) {
+                const auto selectedDatabase = browserEntrySaveDialog.getSelected();
+                if (selectedDatabase.length() > 0) {
+                    int index = selectedDatabase[0]->data(Qt::UserRole).toInt();
+                    return databaseWidgets[index]->database();
+                }
+            } else {
+                return {};
+            }
         }
     }
 
@@ -1734,24 +1807,46 @@ QSharedPointer<Database> BrowserService::selectedDatabase()
 
 void BrowserService::hideWindow() const
 {
+    auto* mw = getMainWindow();
+    auto* host = mw ? nullptr : m_frontendHost.data();
+    if (!mw && !host) {
+        return;
+    }
+
     if (m_prevWindowState == WindowState::Minimized) {
-        getMainWindow()->showMinimized();
+        if (mw) {
+            mw->showMinimized();
+        } else {
+            host->showMinimized();
+        }
     } else {
 #ifdef Q_OS_MACOS
         if (m_prevWindowState == WindowState::Hidden) {
             macUtils()->hideOwnWindow();
         } else {
             if (m_prevWindowState == WindowState::HiddenInSystemTray) {
-                getMainWindow()->hideWindow();
+                if (mw) {
+                    mw->hideWindow();
+                } else {
+                    host->hideWindow();
+                }
             } else {
                 macUtils()->raiseLastActiveWindow();
             }
         }
 #else
         if (m_prevWindowState == WindowState::Hidden) {
-            getMainWindow()->hideWindow();
+            if (mw) {
+                mw->hideWindow();
+            } else {
+                host->hideWindow();
+            }
         } else {
-            getMainWindow()->lower();
+            if (mw) {
+                mw->lower();
+            } else {
+                host->lowerWindow();
+            }
         }
 #endif
     }
@@ -1760,7 +1855,13 @@ void BrowserService::hideWindow() const
 void BrowserService::raiseWindow(const bool force)
 {
     m_prevWindowState = WindowState::Normal;
-    if (getMainWindow()->isMinimized()) {
+    auto* mw = getMainWindow();
+    auto* host = mw ? nullptr : m_frontendHost.data();
+    if (!mw && !host) {
+        return;
+    }
+
+    if (mw ? mw->isMinimized() : host->isMinimized()) {
         m_prevWindowState = WindowState::Minimized;
     }
 #ifdef Q_OS_MACOS
@@ -1768,18 +1869,22 @@ void BrowserService::raiseWindow(const bool force)
 
     if (macUtils()->isHidden()) {
         m_prevWindowState = WindowState::Hidden;
-    } else if (getMainWindow()->isMinimizedToSystemTray()) {
+    } else if (mw ? mw->isMinimizedToSystemTray() : host->isMinimizedToSystemTray()) {
         m_prevWindowState = WindowState::HiddenInSystemTray;
     }
     macUtils()->raiseOwnWindow();
     Tools::wait(500);
 #else
-    if (getMainWindow()->isHidden()) {
+    if (mw ? mw->isHidden() : host->isHidden()) {
         m_prevWindowState = WindowState::Hidden;
     }
 
     if (force) {
-        getMainWindow()->bringToFront();
+        if (mw) {
+            mw->bringToFront();
+        } else {
+            host->bringToFront();
+        }
     }
 #endif
 }
@@ -1787,17 +1892,23 @@ void BrowserService::raiseWindow(const bool force)
 void BrowserService::updateWindowState()
 {
     m_prevWindowState = WindowState::Normal;
-    if (getMainWindow()->isMinimized()) {
+    auto* mw = getMainWindow();
+    auto* host = mw ? nullptr : m_frontendHost.data();
+    if (!mw && !host) {
+        return;
+    }
+
+    if (mw ? mw->isMinimized() : host->isMinimized()) {
         m_prevWindowState = WindowState::Minimized;
     }
 #ifdef Q_OS_MACOS
     if (macUtils()->isHidden()) {
         m_prevWindowState = WindowState::Hidden;
-    } else if (getMainWindow()->isMinimizedToSystemTray()) {
+    } else if (mw ? mw->isMinimizedToSystemTray() : host->isMinimizedToSystemTray()) {
         m_prevWindowState = WindowState::HiddenInSystemTray;
     }
 #else
-    if (getMainWindow()->isHidden()) {
+    if (mw ? mw->isHidden() : host->isHidden()) {
         m_prevWindowState = WindowState::Hidden;
     }
 #endif
@@ -1844,6 +1955,46 @@ void BrowserService::handleDatabaseUnlockDialogFinished(bool accepted, DatabaseW
 {
     // User canceled the database open dialog
     if (dbWidget && !accepted && m_bringToFrontRequested) {
+        m_bringToFrontRequested = false;
+        hideWindow();
+    }
+}
+
+void BrowserService::frontendDatabaseLocked()
+{
+    QJsonObject msg;
+    msg["action"] = QString("database-locked");
+    m_browserHost->broadcastClientMessage(msg);
+}
+
+void BrowserService::frontendDatabaseUnlocked()
+{
+    if (m_bringToFrontRequested) {
+        m_bringToFrontRequested = false;
+        hideWindow();
+    }
+
+    QJsonObject msg;
+    msg["action"] = QString("database-unlocked");
+    m_browserHost->broadcastClientMessage(msg);
+}
+
+void BrowserService::frontendActiveDatabaseChanged()
+{
+    emit databaseChanged();
+    if (!m_frontendHost) {
+        return;
+    }
+    if (m_frontendHost->isDatabaseOpened()) {
+        frontendDatabaseUnlocked();
+    } else {
+        frontendDatabaseLocked();
+    }
+}
+
+void BrowserService::frontendUnlockDialogFinished(bool accepted)
+{
+    if (!accepted && m_bringToFrontRequested) {
         m_bringToFrontRequested = false;
         hideWindow();
     }

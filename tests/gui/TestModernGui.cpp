@@ -18,11 +18,17 @@
 #include "autotype/AutoType.h"
 #include "autotype/AutoTypeSelectDialog.h"
 #include "config-keepassx-tests.h"
+#ifdef KPXC_FEATURE_BROWSER
+#include "browser/BrowserService.h"
+#include "browser/BrowserSettings.h"
+#include "gui/passkeys/PasskeyImportDialog.h"
+#endif
 #include "core/Config.h"
 #include "core/Database.h"
 #include "core/EntryAttributes.h"
 #include "core/Group.h"
 #include "core/Metadata.h"
+#include "core/Tools.h"
 #include "core/Totp.h"
 #include "crypto/Crypto.h"
 #include "gui/Application.h"
@@ -265,6 +271,7 @@ private slots:
     void testUnlockErrorLayoutAndBusyState();
     void testPassphraseCustomWordList();
     void testAutoTypeActionsAndGlobalTrigger();
+    void testBrowserServiceIntegration();
 
 private:
     QString createDisposableVault(const QString& filename, QUuid* entryUuid = nullptr);
@@ -2130,6 +2137,113 @@ void TestModernGui::testAutoTypeActionsAndGlobalTrigger()
         QTRY_VERIFY(m_window->findChild<EntryEditorWidget*>() == nullptr);
         QTRY_VERIFY(!m_window->findChild<QPushButton*>(QStringLiteral("detailAutoTypeButton"))->isEnabled());
     }
+}
+
+void TestModernGui::testBrowserServiceIntegration()
+{
+#ifndef KPXC_FEATURE_BROWSER
+    QSKIP("Browser support is disabled.");
+#else
+    const bool origUnlock = browserSettings()->unlockDatabase();
+    auto restoreBrowserSettings = qScopeGuard([&] { browserSettings()->setUnlockDatabase(origUnlock); });
+
+    QVERIFY(!browserService()->isDatabaseOpened());
+    QVERIFY(browserService()->getDatabase().isNull());
+    QVERIFY(browserService()->getOpenDatabases().isEmpty());
+
+    QUuid entryId;
+    const auto path = createDisposableVault(QStringLiteral("browser-gui.kdbx"), &entryId);
+    QVERIFY(!entryId.isNull());
+    m_window->openDatabase(path);
+
+    auto* pages = m_window->findChild<QStackedWidget*>();
+    auto* statusLabel = m_window->findChild<QLabel*>(QStringLiteral("unlockStatusLabel"));
+    QVERIFY(pages && statusLabel);
+    QCOMPARE(pages->currentIndex(), 0);
+
+    // Locked requestUnlock flow prompts user on ModernWindow
+    browserSettings()->setUnlockDatabase(true);
+    QVERIFY(!browserService()->openDatabase(true));
+    QTRY_VERIFY(statusLabel->isVisible());
+    QVERIFY(statusLabel->text().contains(QStringLiteral("browser"), Qt::CaseInsensitive));
+
+    QLineEdit* pwEdit = nullptr;
+    for (auto* edit : m_window->findChildren<QLineEdit*>()) {
+        if (edit->echoMode() == QLineEdit::Password && edit->objectName().isEmpty()) {
+            pwEdit = edit;
+            break;
+        }
+    }
+    QVERIFY(pwEdit);
+    pwEdit->setText(QStringLiteral("disposable"));
+    QTest::keyClick(pwEdit, Qt::Key_Return);
+    QTRY_COMPARE(pages->currentIndex(), 1);
+
+    QVERIFY(browserService()->isDatabaseOpened());
+    auto db = browserService()->getDatabase();
+    QVERIFY(db);
+    QCOMPARE(browserService()->getOpenDatabases().size(), 1);
+    QVERIFY(!browserService()->getCurrentTotp(Tools::uuidToHex(entryId)).isEmpty());
+
+    // PasskeyImportDialog works without Classic MainWindow
+    {
+        PasskeyImportDialog importDlg(m_window.get());
+        importDlg.setInfo(QStringLiteral("example.org"), QStringLiteral("passkey-user"), db, false);
+        auto* dbCombo = importDlg.findChild<QComboBox*>(QStringLiteral("selectDatabaseCombobBox"));
+        QVERIFY(dbCombo);
+        QCOMPARE(dbCombo->count(), 1);
+    }
+
+    // BrowserService entry mutation refreshes ModernWindow entry list
+    EntryParameters params;
+    params.title = QStringLiteral("Browser Added");
+    params.login = QStringLiteral("browser-user");
+    params.password = QStringLiteral("browser-pass");
+    params.siteUrl = QStringLiteral("https://browser.example");
+    browserService()->addEntry(params, {}, {}, false);
+
+    auto* entriesList = m_window->findChild<QListWidget*>(QStringLiteral("entryList"));
+    QVERIFY(entriesList);
+    QTRY_VERIFY([&] {
+        for (int i = 0; i < entriesList->count(); ++i) {
+            if (entriesList->item(i)->text() == QStringLiteral("Browser Added")) {
+                return true;
+            }
+        }
+        return false;
+    }());
+
+    // Passkey attached to Starter Entry renders detailPasskeyCard cleanly
+    Entry* starterEntry = db->rootGroup()->findEntryByUuid(entryId, true);
+    QVERIFY(starterEntry);
+    browserService()->addPasskeyToEntry(starterEntry,
+                                        QStringLiteral("example.org"),
+                                        QStringLiteral("Example"),
+                                        QStringLiteral("passkey-user"),
+                                        QStringLiteral("cred-id-xyz"),
+                                        QStringLiteral("handle-123"),
+                                        QStringLiteral("-----BEGIN PRIVATE KEY-----\nTEST\n-----END PRIVATE KEY-----"));
+
+    for (int i = 0; i < entriesList->count(); ++i) {
+        if (entriesList->item(i)->data(Qt::UserRole).toUuid() == entryId) {
+            entriesList->setCurrentRow(i);
+            break;
+        }
+    }
+
+    QTRY_VERIFY(m_window->findChild<QWidget*>(QStringLiteral("detailPasskeyCard")) != nullptr);
+    auto* rpLabel = m_window->findChild<QLabel*>(QStringLiteral("viewPasskeyRelyingParty"));
+    auto* userLabel = m_window->findChild<QLabel*>(QStringLiteral("viewPasskeyUsername"));
+    auto* credLabel = m_window->findChild<QLabel*>(QStringLiteral("viewPasskeyCredentialId"));
+    auto* copyCredBtn = m_window->findChild<QPushButton*>(QStringLiteral("copy_viewPasskeyCredentialId"));
+    QVERIFY(rpLabel && userLabel && credLabel && copyCredBtn);
+    QCOMPARE(rpLabel->text(), QStringLiteral("example.org"));
+    QCOMPARE(userLabel->text(), QStringLiteral("passkey-user"));
+    QCOMPARE(credLabel->text(), QStringLiteral("cred-id-xyz"));
+
+    copyCredBtn->click();
+    QTRY_COMPARE(QApplication::clipboard()->text(), QStringLiteral("cred-id-xyz"));
+#endif
 }
 
 #include "TestModernGui.moc"

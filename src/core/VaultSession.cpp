@@ -1072,6 +1072,12 @@ namespace
         }
 
         const auto* attributes = entry.attributes();
+        if (entry.hasPasskey()) {
+            result.passkey.present = true;
+            result.passkey.relyingParty = attributes->value(EntryAttributes::KPEX_PASSKEY_RELYING_PARTY);
+            result.passkey.username = attributes->value(EntryAttributes::KPEX_PASSKEY_USERNAME);
+            result.passkey.credentialId = attributes->value(EntryAttributes::KPEX_PASSKEY_CREDENTIAL_ID);
+        }
         result.isTemplateDefinition = isTemplateEntry(database, entry);
         if (result.isTemplateDefinition) {
             result.templateSchemaFields = parseTemplateSchema(entry);

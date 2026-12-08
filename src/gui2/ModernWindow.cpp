@@ -24,6 +24,9 @@
 #include "ModernTheme.h"
 #include "PasswordGeneratorPanel.h"
 #include "autotype/AutoType.h"
+#ifdef KPXC_FEATURE_BROWSER
+#include "browser/BrowserService.h"
+#endif
 #include "core/Config.h"
 #include "core/Database.h"
 #include "core/Entry.h"
@@ -607,10 +610,19 @@ ModernWindow::ModernWindow(bool allowScreenCapture)
         return list;
     };
     hostCallbacks.lockDatabase = [this]() { lock(); };
-    hostCallbacks.notifyDatabaseMutated = []() {};
+    hostCallbacks.notifyDatabaseMutated = [this]() { scheduleExternalMutationRefresh(); };
 
     m_frontendHost = new GuiFrontendHost(std::move(hostCallbacks), this);
     GuiFrontendHost::setActiveHost(m_frontendHost);
+
+    m_externalMutationTimer.setSingleShot(true);
+    m_externalMutationTimer.setInterval(100);
+    connect(&m_externalMutationTimer, &QTimer::timeout, this, &ModernWindow::handleExternalDatabaseMutation);
+
+#ifdef KPXC_FEATURE_BROWSER
+    browserService()->connectFrontendHost(m_frontendHost);
+    connect(browserService(), &BrowserService::requestUnlock, this, &ModernWindow::performBrowserUnlock);
+#endif
 
     connect(autoType(), &AutoType::globalAutoTypeTriggered, this, &ModernWindow::performGlobalAutoType);
     registerGlobalAutoTypeShortcut();
@@ -1021,6 +1033,63 @@ void ModernWindow::populateAutoTypeMenu(QMenu* menu, const QUuid& id, const Vaul
         performEntryAutoType(id, QStringLiteral("{URL}{ENTER}"));
     });
 }
+
+void ModernWindow::connectDatabaseSignals(const QSharedPointer<Database>& db)
+{
+    if (m_connectedDatabase == db.data()) {
+        return;
+    }
+    if (m_connectedDatabase) {
+        disconnect(m_connectedDatabase, nullptr, this, nullptr);
+    }
+    m_connectedDatabase = db.data();
+    if (m_connectedDatabase) {
+        connect(m_connectedDatabase, &Database::modified, this, &ModernWindow::updateSaveAction);
+    }
+}
+
+void ModernWindow::scheduleExternalMutationRefresh()
+{
+    if (!m_suppressExternalRefresh && m_session.isUnlocked()) {
+        m_externalMutationTimer.start();
+    }
+}
+
+void ModernWindow::handleExternalDatabaseMutation()
+{
+    if (!m_session.isUnlocked() || m_session.isBusy() || m_editor || m_confirming || m_syncing) {
+        return;
+    }
+    m_customIconCache.clear();
+    refreshGroups(m_currentGroupId);
+    updateEntries(m_currentEntryId);
+    updateSaveAction();
+    if (config()->get(Config::AutoSaveAfterEveryChange).toBool() && m_session.hasChanges()
+        && !m_session.filePath().isEmpty()) {
+        QScopedValueRollback<bool> suppress(m_suppressExternalRefresh, true);
+        save();
+    }
+}
+
+#ifdef KPXC_FEATURE_BROWSER
+void ModernWindow::performBrowserUnlock()
+{
+    if (m_session.isUnlocked() || m_session.isBusy() || m_unlocking) {
+        return;
+    }
+    if (!m_path.isEmpty()) {
+        m_pendingBrowserUnlock = true;
+        bringToFront();
+        setUnlockStatus(tr("Unlock database for browser extension…"), false);
+        if (m_password) {
+            m_password->setFocus();
+            m_password->selectAll();
+        }
+    } else if (m_frontendHost) {
+        m_frontendHost->emitDatabaseUnlockFinished(false);
+    }
+}
+#endif
 
 void ModernWindow::updateThemeMenu()
 {
@@ -1876,8 +1945,12 @@ void ModernWindow::openDatabase(const QString& path, const QString& password, co
     delete m_dbSettingsDialog;
     delete m_reportsDialog;
     delete m_totpQrDialog;
+    m_externalMutationTimer.stop();
     m_pendingGlobalAutoType = false;
     m_pendingGlobalAutoTypeSearch.clear();
+    if (std::exchange(m_pendingBrowserUnlock, false) && m_frontendHost) {
+        m_frontendHost->emitDatabaseUnlockFinished(false);
+    }
     m_session.lock();
     m_path = absolutePath;
     recordRecentDatabase(m_path);
@@ -1975,6 +2048,10 @@ void ModernWindow::unlock(const QString& password)
         config()->set(Config::LastChallengeResponse, lastChallengeResponse);
     }
 
+    if (std::exchange(m_pendingBrowserUnlock, false) && m_frontendHost) {
+        m_frontendHost->emitDatabaseUnlockFinished(true);
+    }
+
     if (m_pendingGlobalAutoType) {
         const auto search = m_pendingGlobalAutoTypeSearch;
         m_pendingGlobalAutoType = false;
@@ -1991,8 +2068,12 @@ void ModernWindow::unlock(const QString& password)
 
 void ModernWindow::lock()
 {
+    m_externalMutationTimer.stop();
     m_pendingGlobalAutoType = false;
     m_pendingGlobalAutoTypeSearch.clear();
+    if (std::exchange(m_pendingBrowserUnlock, false) && m_frontendHost) {
+        m_frontendHost->emitDatabaseUnlockFinished(false);
+    }
     if (m_generatorDialog) {
         if (auto* panel = m_generatorDialog->findChild<PasswordGeneratorPanel*>()) {
             panel->clearSecrets();
@@ -2739,6 +2820,8 @@ void ModernWindow::updateSession(bool unlocked)
         m_password->setFocus();
     }
 
+    connectDatabaseSignals(unlocked ? m_session.legacyDatabase() : QSharedPointer<Database>{});
+
     if (m_frontendHost) {
         if (unlocked && !m_wasUnlocked) {
             m_frontendHost->emitDatabaseUnlocked();
@@ -2933,12 +3016,18 @@ void ModernWindow::updateDetail()
         header->addWidget(moreButton, 0, Qt::AlignTop);
         layout->addLayout(header);
 
-        if (details.isTemplateDefinition || details.expired || (details.expires && details.expiryTime.isValid())
-            || details.recycled || !details.tags.isEmpty()) {
+        if (details.isTemplateDefinition || details.passkey.present || details.expired
+            || (details.expires && details.expiryTime.isValid()) || details.recycled || !details.tags.isEmpty()) {
             auto* badges = new QHBoxLayout;
             badges->setSpacing(6);
             if (details.isTemplateDefinition) {
                 auto* pill = label(tr("Template"), panel);
+                pill->setObjectName(QStringLiteral("badgePill"));
+                pill->setWordWrap(false);
+                badges->addWidget(pill);
+            }
+            if (details.passkey.present) {
+                auto* pill = label(tr("Passkey"), panel);
                 pill->setObjectName(QStringLiteral("badgePill"));
                 pill->setWordWrap(false);
                 badges->addWidget(pill);
@@ -3430,6 +3519,69 @@ void ModernWindow::updateDetail()
                 customLayout->addLayout(emptyCustom);
             }
             layout->addWidget(customCard);
+        }
+
+        // Passkey card (read-only metadata; never displays private key material)
+        if (details.passkey.present) {
+            auto* passkeyFrame = new QFrame(panel);
+            passkeyFrame->setObjectName(QStringLiteral("fieldCard"));
+            auto* passkeyFrameLayout = new QVBoxLayout(passkeyFrame);
+            passkeyFrameLayout->setContentsMargins(0, 0, 0, 0);
+            passkeyFrameLayout->setSpacing(0);
+
+            auto* passkeyCard = new QWidget(passkeyFrame);
+            passkeyCard->setObjectName(QStringLiteral("detailPasskeyCard"));
+            auto* pkLayout = new QVBoxLayout(passkeyCard);
+            pkLayout->setContentsMargins(0, 0, 0, 0);
+            pkLayout->setSpacing(0);
+
+            auto* pkHeader = new QHBoxLayout;
+            pkHeader->setContentsMargins(14, 10, 14, 10);
+            pkHeader->addWidget(label(tr("PASSKEY"), passkeyCard, QStringLiteral("sectionHeader")), 1);
+            pkLayout->addLayout(pkHeader);
+
+            const auto addPasskeyRow =
+                [&](const QString& titleText, const QString& val, const QString& objName, bool mono) {
+                    if (val.isEmpty()) {
+                        return;
+                    }
+                    pkLayout->addWidget(makeDivider(passkeyCard));
+                    auto* rowBox = new QVBoxLayout;
+                    rowBox->setContentsMargins(14, 10, 14, 10);
+                    rowBox->setSpacing(4);
+                    rowBox->addWidget(label(titleText, passkeyCard, QStringLiteral("fieldLabel")));
+
+                    auto* row = new QHBoxLayout;
+                    row->setSpacing(6);
+                    auto* valueLabel = wrapLabel(val, passkeyCard, QStringLiteral("fieldValue"));
+                    valueLabel->setObjectName(objName);
+                    valueLabel->setTextInteractionFlags(Qt::TextSelectableByMouse);
+                    if (mono) {
+                        valueLabel->setFont(QFontDatabase::systemFont(QFontDatabase::FixedFont));
+                    }
+                    row->addWidget(valueLabel, 1);
+
+                    auto* copyBtn = new QPushButton(tr("Copy"), passkeyCard);
+                    copyBtn->setObjectName(QStringLiteral("copy_%1").arg(objName));
+                    copyBtn->setProperty("role", QStringLiteral("subtleAction"));
+                    copyBtn->setIcon(icons()->icon(QStringLiteral("clipboard-text")));
+                    copyBtn->setAccessibleName(tr("Copy %1").arg(titleText));
+                    row->addWidget(copyBtn, 0, Qt::AlignTop);
+                    connect(copyBtn, &QPushButton::clicked, this, [val] { clipboard()->setText(val); });
+
+                    rowBox->addLayout(row);
+                    pkLayout->addLayout(rowBox);
+                };
+
+            addPasskeyRow(
+                tr("Relying Party"), details.passkey.relyingParty, QStringLiteral("viewPasskeyRelyingParty"), false);
+            addPasskeyRow(
+                tr("Passkey Username"), details.passkey.username, QStringLiteral("viewPasskeyUsername"), false);
+            addPasskeyRow(
+                tr("Credential ID"), details.passkey.credentialId, QStringLiteral("viewPasskeyCredentialId"), true);
+
+            passkeyFrameLayout->addWidget(passkeyCard);
+            layout->addWidget(passkeyFrame);
         }
 
         // Attachments card
@@ -5214,8 +5366,12 @@ void ModernWindow::closeEvent(QCloseEvent* event)
         event->ignore();
         return;
     }
+    m_externalMutationTimer.stop();
     m_pendingGlobalAutoType = false;
     m_pendingGlobalAutoTypeSearch.clear();
+    if (std::exchange(m_pendingBrowserUnlock, false) && m_frontendHost) {
+        m_frontendHost->emitDatabaseUnlockFinished(false);
+    }
     saveLastDatabase();
     if (m_generatorDialog) {
         if (auto* panel = m_generatorDialog->findChild<PasswordGeneratorPanel*>()) {
