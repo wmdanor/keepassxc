@@ -34,6 +34,11 @@
 #include <optional>
 
 class Database;
+#ifdef KPXC_FEATURE_FDOSECRETS
+class DatabaseTabWidget;
+class DatabaseWidget;
+class FdoSecretsPlugin;
+#endif
 class EntryEditorWidget;
 class GuiFrontendHost;
 class InactivityTimer;
@@ -63,6 +68,7 @@ class ModernWindow : public QMainWindow
 
 public:
     explicit ModernWindow(bool allowScreenCapture);
+    ~ModernWindow() override;
     void openDatabase(const QString& path, const QString& password = {}, const QString& keyFile = {});
     void restoreLastDatabase();
     void bringToFront();
@@ -204,6 +210,11 @@ private:
     void deleteOrRecycleGroup(const QUuid& groupId);
     void emptyRecycleBin();
     void showGroupContextMenu(const QPoint& pos);
+#ifdef KPXC_FEATURE_FDOSECRETS
+    void initFdoSecretsBridge();
+    void syncFdoSecretsBridge();
+    void handleFdoBridgeUnlockRequested(DatabaseWidget* dbWidget, const QString& filePath);
+#endif
 
     VaultSession m_session;
     QString m_path;
@@ -245,6 +256,13 @@ private:
     GuiFrontendHost* m_frontendHost = nullptr;
     QPointer<Database> m_connectedDatabase;
     QSharedPointer<Database> m_keeShareDatabase;
+#ifdef KPXC_FEATURE_FDOSECRETS
+    QPointer<DatabaseTabWidget> m_fdoBridgeTabs;
+    QPointer<DatabaseWidget> m_fdoBridgeWidget;
+    QPointer<DatabaseWidget> m_pendingFdoUnlockWidget;
+    QPointer<FdoSecretsPlugin> m_fdoSecretsPlugin;
+    QString m_fdoBridgePath;
+#endif
     InactivityTimer* m_inactivityTimer = nullptr;
     QPointer<QSystemTrayIcon> m_trayIcon;
     QPointer<QMenu> m_trayMenu;

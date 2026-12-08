@@ -28,6 +28,9 @@
 
 class Database;
 class Entry;
+#ifdef KPXC_FEATURE_FDOSECRETS
+class FdoSecretsPlugin;
+#endif
 class QDialog;
 class QWidget;
 
@@ -43,7 +46,12 @@ namespace ClassicBridge
 
     QDialog* createApplicationSettingsDialog(QWidget* parent,
                                              std::function<void()> onSettingsApplied,
-                                             std::function<void(const QString&)> onRestartRequested = {});
+                                             std::function<void(const QString&)> onRestartRequested = {}
+#ifdef KPXC_FEATURE_FDOSECRETS
+                                             ,
+                                             FdoSecretsPlugin* fdoSecretsPlugin = nullptr
+#endif
+    );
 
     QDialog* createDatabaseSettingsDialog(QWidget* parent,
                                           const QSharedPointer<Database>& db,

@@ -27,6 +27,8 @@
 #include <QTabWidget>
 #include <QTimer>
 
+#include <functional>
+
 class Database;
 class DatabaseWidget;
 class DatabaseWidgetStateSync;
@@ -37,8 +39,16 @@ class DatabaseTabWidget : public QTabWidget
     Q_OBJECT
 
 public:
+    struct BridgeHandlers
+    {
+        std::function<void(DatabaseWidget*, const QString&)> onUnlockRequested;
+    };
+
     explicit DatabaseTabWidget(QWidget* parent = nullptr);
     ~DatabaseTabWidget() override;
+    static DatabaseTabWidget* createHeadlessBridge(BridgeHandlers handlers, QWidget* parent = nullptr);
+    bool isHeadlessBridge() const;
+    void notifyBridgeUnlockFinished(bool accepted, DatabaseWidget* dbWidget);
     void mergeDatabase(const QString& filePath);
 
     QString tabName(int index);
@@ -117,11 +127,19 @@ private slots:
     void updateLastDatabases();
 
 private:
+    enum class HeadlessBridgeTag
+    {
+        Tag
+    };
+    explicit DatabaseTabWidget(HeadlessBridgeTag, BridgeHandlers handlers, QWidget* parent = nullptr);
+
     QSharedPointer<Database> execNewDatabaseWizard();
     void updateLastDatabases(const QSharedPointer<Database>& database);
     bool warnOnExport();
     void displayUnlockDialog();
 
+    bool m_headlessBridge = false;
+    BridgeHandlers m_bridgeHandlers;
     QPointer<DatabaseWidgetStateSync> m_dbWidgetStateSync;
     QPointer<DatabaseWidget> m_dbWidgetPendingLock;
     QPointer<DatabaseOpenDialog> m_databaseOpenDialog;

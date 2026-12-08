@@ -56,6 +56,12 @@
 #include "keys/FileKey.h"
 #include "keys/PasswordKey.h"
 #include "mock/MockClock.h"
+#ifdef KPXC_FEATURE_FDOSECRETS
+#include "fdosecrets/FdoSecretsPlugin.h"
+#include "gui/ApplicationSettingsWidget.h"
+#include "gui/DatabaseTabWidget.h"
+#include "gui/DatabaseWidget.h"
+#endif
 #ifdef KPXC_FEATURE_SSHAGENT
 #include "sshagent/KeeAgentSettings.h"
 #include "sshagent/SSHAgent.h"
@@ -87,6 +93,7 @@
 #include <QScopeGuard>
 #include <QScrollArea>
 #include <QScrollBar>
+#include <QSignalSpy>
 #include <QSpinBox>
 #include <QSplitter>
 #include <QStackedWidget>
@@ -291,6 +298,7 @@ private slots:
     void testModernAutoTypeQuickDialog();
     void testEntryAdvancedEditorsAndPasskeyActions();
     void testGroupAdvancedDialogAndActions();
+    void testFdoSecretsBridgeAndSettingsPage();
 
 private:
     QString createDisposableVault(const QString& filename, QUuid* entryUuid = nullptr);
@@ -3304,6 +3312,72 @@ void TestModernGui::testGroupAdvancedDialogAndActions()
     menu->close();
     cloneAction->trigger();
     QTRY_VERIFY(findSidebarItem(groups, QStringLiteral("Work - Clone")) != nullptr);
+}
+
+void TestModernGui::testFdoSecretsBridgeAndSettingsPage()
+{
+#ifndef KPXC_FEATURE_FDOSECRETS
+    QSKIP("FdoSecrets feature is disabled in this build.");
+#else
+    auto* plugin = FdoSecretsPlugin::getPlugin();
+    QVERIFY(plugin != nullptr);
+    auto* dbTabs = plugin->dbTabs();
+    QVERIFY(dbTabs != nullptr);
+    QVERIFY(dbTabs->isHeadlessBridge());
+
+    const auto path = createDisposableVault(QStringLiteral("fdo-bridge-gui.kdbx"));
+    m_window->openDatabase(path, QStringLiteral("disposable"));
+    auto* pages = m_window->findChild<QStackedWidget*>();
+    QVERIFY(pages);
+    QTRY_COMPARE(pages->currentIndex(), 1);
+
+    QTRY_COMPARE(dbTabs->count(), 1);
+    auto* dbWidget = dbTabs->databaseWidgetFromIndex(0);
+    QVERIFY(dbWidget != nullptr);
+    QVERIFY(dbWidget->isHeadlessBridge());
+    QVERIFY(!dbWidget->isLocked());
+    QCOMPARE(dbWidget->database(), GuiFrontendHost::activeHost()->activeDatabase());
+
+    // Open Application Settings twice to verify Secret Service page is registered and never double-freed
+    auto* settingsButton = m_window->findChild<QPushButton*>(QStringLiteral("settingsButton"));
+    QVERIFY(settingsButton);
+    for (int cycle = 0; cycle < 2; ++cycle) {
+        settingsButton->click();
+        ApplicationSettingsWidget* settingsWidget = nullptr;
+        QTRY_VERIFY((settingsWidget = m_window->findChild<ApplicationSettingsWidget*>()) != nullptr);
+
+        bool foundSecretServicePage = false;
+        for (auto* listWidget : settingsWidget->findChildren<QListWidget*>()) {
+            for (int r = 0; r < listWidget->count(); ++r) {
+                if (listWidget->item(r)->text() == QObject::tr("Secret Service Integration")) {
+                    foundSecretServicePage = true;
+                    break;
+                }
+            }
+        }
+        QVERIFY(foundSecretServicePage);
+
+        QPointer<QDialog> dlg = qobject_cast<QDialog*>(settingsWidget->window());
+        QVERIFY(dlg && dlg->isVisible());
+        dlg->reject();
+        QTRY_VERIFY(dlg.isNull());
+    }
+
+    // Locking via bridge widget locks ModernWindow and notifies locked state
+    QVERIFY(dbWidget->lock());
+    QTRY_COMPARE(pages->currentIndex(), 0);
+    QTRY_VERIFY(dbWidget->isLocked());
+
+    // Unlocking via bridge unlock request emits databaseUnlockDialogFinished and updates unlocked DB
+    QSignalSpy finishedSpy(dbTabs, &DatabaseTabWidget::databaseUnlockDialogFinished);
+    dbTabs->unlockDatabaseInDialog(dbWidget, DatabaseOpenDialog::Intent::None);
+    m_window->openDatabase(path, QStringLiteral("disposable"));
+    QTRY_COMPARE(pages->currentIndex(), 1);
+    QTRY_VERIFY(!dbWidget->isLocked());
+    QTRY_COMPARE(finishedSpy.count(), 1);
+    QCOMPARE(finishedSpy.at(0).at(0).toBool(), true);
+    QCOMPARE(qvariant_cast<DatabaseWidget*>(finishedSpy.at(0).at(1)), dbWidget);
+#endif
 }
 
 #include "TestModernGui.moc"

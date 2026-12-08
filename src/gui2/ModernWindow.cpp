@@ -51,6 +51,11 @@
 #include "keeshare/group/EditGroupWidgetKeeShare.h"
 #include "keys/ChallengeResponseKey.h"
 #include "qrcode/QrCode.h"
+#ifdef KPXC_FEATURE_FDOSECRETS
+#include "fdosecrets/FdoSecretsPlugin.h"
+#include "gui/DatabaseTabWidget.h"
+#include "gui/DatabaseWidget.h"
+#endif
 #ifdef KPXC_FEATURE_SSHAGENT
 #include "sshagent/KeeAgentSettings.h"
 #include "sshagent/OpenSSHKey.h"
@@ -783,6 +788,9 @@ ModernWindow::ModernWindow(bool allowScreenCapture)
         },
         Qt::QueuedConnection);
 
+#ifdef KPXC_FEATURE_FDOSECRETS
+    initFdoSecretsBridge();
+#endif
     applyThemeStyles();
     updateThemeMenu();
     refreshRecentDatabases();
@@ -792,6 +800,16 @@ ModernWindow::ModernWindow(bool allowScreenCapture)
     if (!savedGeometry.isEmpty()) {
         restoreGeometry(savedGeometry);
     }
+}
+
+ModernWindow::~ModernWindow()
+{
+#ifdef KPXC_FEATURE_FDOSECRETS
+    if (m_fdoSecretsPlugin) {
+        delete m_fdoSecretsPlugin.data();
+        m_fdoSecretsPlugin.clear();
+    }
+#endif
 }
 
 void ModernWindow::buildVaultMenu()
@@ -1187,6 +1205,9 @@ void ModernWindow::populateAutoTypeMenu(QMenu* menu, const QUuid& id, const Vaul
 void ModernWindow::connectDatabaseSignals(const QSharedPointer<Database>& db)
 {
     syncKeeShareDatabase(db);
+#ifdef KPXC_FEATURE_FDOSECRETS
+    syncFdoSecretsBridge();
+#endif
     if (m_connectedDatabase == db.data()) {
         return;
     }
@@ -2617,6 +2638,9 @@ void ModernWindow::openDatabase(const QString& path, const QString& password, co
     m_session.lock();
     m_path = absolutePath;
     recordRecentDatabase(m_path);
+#ifdef KPXC_FEATURE_FDOSECRETS
+    syncFdoSecretsBridge();
+#endif
 
     QString effectiveKeyFile = keyFile;
     m_rememberedYubiKeySlot.reset();
@@ -2834,6 +2858,9 @@ bool ModernWindow::saveAs()
     if (saved) {
         m_path = QFileInfo(path).absoluteFilePath();
         recordRecentDatabase(m_path);
+#ifdef KPXC_FEATURE_FDOSECRETS
+        syncFdoSecretsBridge();
+#endif
         const auto labelText = QFileInfo(m_path).fileName();
         setWindowTitle(tr("%1[*] — KeePassXC Modern").arg(labelText));
         m_fileLabel->setText(labelText);
@@ -3058,7 +3085,14 @@ void ModernWindow::openApplicationSettings()
     }
 
     m_appSettingsDialog = ClassicBridge::createApplicationSettingsDialog(
-        this, [this] { applySettingsChanges(); }, [this](const QString& message) { restartApp(message); });
+        this,
+        [this] { applySettingsChanges(); },
+        [this](const QString& message) { restartApp(message); }
+#ifdef KPXC_FEATURE_FDOSECRETS
+        ,
+        m_fdoSecretsPlugin.data()
+#endif
+    );
     if (m_appSettingsDialog) {
         m_appSettingsDialog->show();
     }
@@ -7289,6 +7323,13 @@ void ModernWindow::closeEvent(QCloseEvent* event)
     if (std::exchange(m_pendingBrowserUnlock, false) && m_frontendHost) {
         m_frontendHost->emitDatabaseUnlockFinished(false);
     }
+#ifdef KPXC_FEATURE_FDOSECRETS
+    if (!m_pendingFdoUnlockWidget.isNull() && m_fdoBridgeTabs) {
+        auto pending = m_pendingFdoUnlockWidget;
+        m_pendingFdoUnlockWidget.clear();
+        m_fdoBridgeTabs->notifyBridgeUnlockFinished(false, pending);
+    }
+#endif
     if (m_searchHelpPopup) {
         m_searchHelpPopup->hide();
     }
@@ -7319,6 +7360,9 @@ void ModernWindow::closeEvent(QCloseEvent* event)
 #endif
     syncKeeShareDatabase({});
     m_session.lock();
+#ifdef KPXC_FEATURE_FDOSECRETS
+    syncFdoSecretsBridge();
+#endif
     if (m_trayIcon) {
         m_trayIcon->hide();
         delete m_trayIcon;
@@ -7341,3 +7385,132 @@ void ModernWindow::closeEvent(QCloseEvent* event)
         QApplication::quit();
     }
 }
+
+#ifdef KPXC_FEATURE_FDOSECRETS
+void ModernWindow::initFdoSecretsBridge()
+{
+    DatabaseTabWidget::BridgeHandlers tabHandlers;
+    tabHandlers.onUnlockRequested = [this](DatabaseWidget* dbWidget, const QString& filePath) {
+        handleFdoBridgeUnlockRequested(dbWidget, filePath);
+    };
+    m_fdoBridgeTabs = DatabaseTabWidget::createHeadlessBridge(std::move(tabHandlers), this);
+    m_fdoBridgeTabs->hide();
+
+    m_fdoSecretsPlugin = new FdoSecretsPlugin(m_fdoBridgeTabs);
+    connect(m_fdoSecretsPlugin, &FdoSecretsPlugin::error, this, [this](const QString& message) {
+        statusBar()->showMessage(message, 6000);
+    });
+    connect(m_fdoSecretsPlugin, &FdoSecretsPlugin::requestSwitchToDatabases, this, &ModernWindow::bringToFront);
+    connect(m_fdoSecretsPlugin,
+            &FdoSecretsPlugin::requestShowNotification,
+            this,
+            [this](const QString& msg, const QString& title, int msTimeoutHint) {
+                if (m_trayIcon && m_trayIcon->isVisible()) {
+                    m_trayIcon->showMessage(title.isEmpty() ? QStringLiteral("KeePassXC") : title,
+                                            msg,
+                                            QSystemTrayIcon::Information,
+                                            msTimeoutHint > 0 ? msTimeoutHint : 5000);
+                } else {
+                    statusBar()->showMessage(title.isEmpty() ? msg : QStringLiteral("%1: %2").arg(title, msg),
+                                             msTimeoutHint > 0 ? msTimeoutHint : 5000);
+                }
+            });
+    m_fdoSecretsPlugin->updateServiceState();
+}
+
+void ModernWindow::syncFdoSecretsBridge()
+{
+    if (!m_fdoBridgeTabs) {
+        return;
+    }
+
+    const bool unlocked = m_session.isUnlocked();
+    const auto db = unlocked ? m_session.legacyDatabase() : QSharedPointer<Database>{};
+    const QString effectivePath = unlocked && db && !db->filePath().isEmpty() ? db->filePath() : m_path;
+
+    if (effectivePath.isEmpty() && !unlocked) {
+        if (m_fdoBridgeWidget) {
+            if (m_pendingFdoUnlockWidget == m_fdoBridgeWidget) {
+                m_fdoBridgeTabs->notifyBridgeUnlockFinished(false, m_pendingFdoUnlockWidget);
+                m_pendingFdoUnlockWidget.clear();
+            }
+            m_fdoBridgeTabs->closeDatabaseTab(m_fdoBridgeWidget);
+            m_fdoBridgeWidget.clear();
+        }
+        m_fdoBridgePath.clear();
+        return;
+    }
+
+    const bool pathChanged =
+        m_fdoBridgeWidget && !m_fdoBridgePath.isEmpty() && !effectivePath.isEmpty() && m_fdoBridgePath != effectivePath;
+    if (pathChanged) {
+        if (m_pendingFdoUnlockWidget == m_fdoBridgeWidget) {
+            m_fdoBridgeTabs->notifyBridgeUnlockFinished(false, m_pendingFdoUnlockWidget);
+            m_pendingFdoUnlockWidget.clear();
+        }
+        m_fdoBridgeTabs->closeDatabaseTab(m_fdoBridgeWidget);
+        m_fdoBridgeWidget.clear();
+    }
+
+    if (!m_fdoBridgeWidget) {
+        DatabaseWidget::BridgeHandlers handlers;
+        handlers.onLock = [this]() -> bool {
+            if (!m_session.isUnlocked()) {
+                return true;
+            }
+            lock();
+            return !m_session.isUnlocked();
+        };
+        handlers.onOpenSettings = [this]() {
+            bringToFront();
+            openDatabaseSettings(0, 0);
+        };
+        handlers.onSave = [this]() -> bool {
+            if (!m_session.isUnlocked()) {
+                return true;
+            }
+            QString error;
+            if (!m_session.save(&error)) {
+                statusBar()->showMessage(error, 5000);
+                return false;
+            }
+            updateSaveAction();
+            return true;
+        };
+        m_fdoBridgeWidget = DatabaseWidget::createHeadlessBridge(effectivePath, std::move(handlers), m_fdoBridgeTabs);
+        m_fdoBridgeTabs->addDatabaseTab(m_fdoBridgeWidget, false);
+    }
+    m_fdoBridgePath = effectivePath;
+
+    if (unlocked && db) {
+        if (!m_pendingFdoUnlockWidget.isNull()) {
+            auto pending = m_pendingFdoUnlockWidget;
+            m_pendingFdoUnlockWidget.clear();
+            m_fdoBridgeTabs->notifyBridgeUnlockFinished(true, pending);
+        }
+        m_fdoBridgeWidget->syncBridgeState(db, true, effectivePath);
+    } else {
+        m_fdoBridgeWidget->syncBridgeState({}, false, effectivePath);
+    }
+}
+
+void ModernWindow::handleFdoBridgeUnlockRequested(DatabaseWidget* dbWidget, const QString& filePath)
+{
+    if (!m_fdoBridgeTabs) {
+        return;
+    }
+    if (m_session.isUnlocked()) {
+        syncFdoSecretsBridge();
+        m_fdoBridgeTabs->notifyBridgeUnlockFinished(true, dbWidget);
+        return;
+    }
+    m_pendingFdoUnlockWidget = dbWidget;
+    if (!filePath.isEmpty() && m_path != filePath) {
+        openDatabase(filePath);
+    }
+    bringToFront();
+    if (m_password) {
+        m_password->setFocus();
+    }
+}
+#endif

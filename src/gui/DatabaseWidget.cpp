@@ -252,6 +252,22 @@ DatabaseWidget::DatabaseWidget(const QString& filePath, QWidget* parent)
 {
 }
 
+DatabaseWidget::DatabaseWidget(HeadlessBridgeTag, const QString& filePath, BridgeHandlers handlers, QWidget* parent)
+    : QStackedWidget(parent)
+    , m_db(QSharedPointer<Database>::create(filePath))
+    , m_headlessBridge(true)
+    , m_bridgeUnlocked(false)
+    , m_bridgeHandlers(std::move(handlers))
+    , m_saveAttempts(0)
+    , m_searchLimitGroup(false)
+    , m_blockAutoSave(false)
+    , m_reloading(false)
+{
+    if (!filePath.isEmpty() && !m_db->isInitialized()) {
+        m_db->open(nullptr);
+    }
+}
+
 DatabaseWidget::~DatabaseWidget()
 {
     // Trigger any Database deletion related signals manually by
@@ -263,6 +279,47 @@ DatabaseWidget::~DatabaseWidget()
     m_db.clear();
 }
 
+DatabaseWidget* DatabaseWidget::createHeadlessBridge(const QString& filePath, BridgeHandlers handlers, QWidget* parent)
+{
+    return new DatabaseWidget(HeadlessBridgeTag::Tag, filePath, std::move(handlers), parent);
+}
+
+bool DatabaseWidget::isHeadlessBridge() const
+{
+    return m_headlessBridge;
+}
+
+void DatabaseWidget::syncBridgeState(const QSharedPointer<Database>& db, bool unlocked, const QString& filePath)
+{
+    if (!m_headlessBridge) {
+        return;
+    }
+
+    const bool wasUnlocked = m_bridgeUnlocked;
+    auto oldDb = m_db;
+
+    if (unlocked && db) {
+        m_db = db;
+        m_bridgeUnlocked = true;
+        if (!wasUnlocked) {
+            emit databaseUnlocked();
+        } else if (oldDb != m_db) {
+            emit databaseReplaced(oldDb, m_db);
+        }
+        return;
+    }
+
+    auto lockedDb = QSharedPointer<Database>::create(filePath);
+    if (!filePath.isEmpty() && !lockedDb->isInitialized()) {
+        lockedDb->open(nullptr);
+    }
+    m_db = std::move(lockedDb);
+    m_bridgeUnlocked = false;
+    if (wasUnlocked) {
+        emit databaseLocked();
+    }
+}
+
 QSharedPointer<Database> DatabaseWidget::database() const
 {
     return m_db;
@@ -270,6 +327,9 @@ QSharedPointer<Database> DatabaseWidget::database() const
 
 DatabaseWidget::Mode DatabaseWidget::currentMode() const
 {
+    if (m_headlessBridge) {
+        return m_bridgeUnlocked ? Mode::ViewMode : Mode::LockedMode;
+    }
     auto mode = Mode::None;
     auto widget = currentWidget();
     if (widget == m_mainWidget) {
@@ -819,7 +879,9 @@ void DatabaseWidget::setClipboardTextAndMinimize(const QString& text)
     clipboard()->setText(text);
     if (config()->get(Config::HideWindowOnCopy).toBool()) {
         if (config()->get(Config::MinimizeOnCopy).toBool()) {
-            getMainWindow()->minimizeOrHide();
+            if (auto* mw = getMainWindow()) {
+                mw->minimizeOrHide();
+            }
         } else if (config()->get(Config::DropToBackgroundOnCopy).toBool()) {
             window()->lower();
         }
@@ -1045,7 +1107,9 @@ void DatabaseWidget::openUrlForEntry(Entry* entry)
             }
 
             if (config()->get(Config::MinimizeOnOpenUrl).toBool()) {
-                getMainWindow()->minimizeOrHide();
+                if (auto* mw = getMainWindow()) {
+                    mw->minimizeOrHide();
+                }
             }
         }
     } else if (cmdString.startsWith("kdbx://")) {
@@ -1060,7 +1124,9 @@ void DatabaseWidget::openUrlForEntry(Entry* entry)
 #endif
 
             if (config()->get(Config::MinimizeOnOpenUrl).toBool()) {
-                getMainWindow()->minimizeOrHide();
+                if (auto* mw = getMainWindow()) {
+                    mw->minimizeOrHide();
+                }
             }
         }
     }
@@ -1362,7 +1428,9 @@ void DatabaseWidget::loadDatabase(bool accepted)
         sshAgent()->databaseUnlocked(m_db);
 #endif
         if (config()->get(Config::MinimizeAfterUnlock).toBool()) {
-            getMainWindow()->minimizeOrHide();
+            if (auto* mw = getMainWindow()) {
+                mw->minimizeOrHide();
+            }
         }
     } else {
         if (m_databaseOpenWidget->database()) {
@@ -1526,7 +1594,9 @@ void DatabaseWidget::unlockDatabase(bool accepted)
 #endif
 
     if (config()->get(Config::MinimizeAfterUnlock).toBool()) {
-        getMainWindow()->minimizeOrHide();
+        if (auto* mw = getMainWindow()) {
+            mw->minimizeOrHide();
+        }
     }
 
     if (senderDialog && senderDialog->intent() == DatabaseOpenDialog::Intent::AutoType) {
@@ -1611,6 +1681,12 @@ void DatabaseWidget::switchToDatabaseReports()
 
 void DatabaseWidget::switchToDatabaseSettings()
 {
+    if (m_headlessBridge) {
+        if (m_bridgeHandlers.onOpenSettings) {
+            m_bridgeHandlers.onOpenSettings();
+        }
+        return;
+    }
     if (currentMode() != Mode::DatabaseSettingsMode) {
         m_databaseSettingDialog->load(m_db);
         setCurrentWidget(m_databaseSettingDialog);
@@ -1968,6 +2044,10 @@ Group* DatabaseWidget::currentGroup() const
 
 void DatabaseWidget::closeEvent(QCloseEvent* event)
 {
+    if (m_headlessBridge) {
+        event->accept();
+        return;
+    }
     if (!lock() || m_databaseOpenWidget->unlockingDatabase()) {
         event->ignore();
         return;
@@ -1979,6 +2059,10 @@ void DatabaseWidget::closeEvent(QCloseEvent* event)
 
 void DatabaseWidget::showEvent(QShowEvent* event)
 {
+    if (m_headlessBridge) {
+        event->accept();
+        return;
+    }
     if (!m_db->isInitialized() || isLocked()) {
         switchToOpenDatabase();
     }
@@ -2025,6 +2109,9 @@ bool DatabaseWidget::focusNextPrevChild(bool next)
 
 bool DatabaseWidget::lock()
 {
+    if (m_headlessBridge) {
+        return m_bridgeHandlers.onLock ? m_bridgeHandlers.onLock() : true;
+    }
     if (isLocked() || m_attemptingLock) {
         return isLocked();
     }
@@ -2332,7 +2419,9 @@ void DatabaseWidget::reloadDatabaseFile(bool triggeredBySave)
                             MessageWidget::DisableAutoHide);
 
     // ensure the main window is visible for this
-    getMainWindow()->bringToFront();
+    if (auto* mw = getMainWindow()) {
+        mw->bringToFront();
+    }
     // show the unlock dialog
     openDialog->show();
     openDialog->raise();
@@ -2491,6 +2580,9 @@ EntryView* DatabaseWidget::entryView()
  */
 bool DatabaseWidget::save()
 {
+    if (m_headlessBridge) {
+        return m_bridgeHandlers.onSave ? m_bridgeHandlers.onSave() : true;
+    }
     // Never allow saving a locked database; it causes corruption
     Q_ASSERT(!isLocked());
     // Release build interlock

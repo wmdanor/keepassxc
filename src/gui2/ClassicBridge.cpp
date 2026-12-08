@@ -44,6 +44,9 @@
 #include "gui/wizard/ImportWizard.h"
 #include "gui/wizard/NewDatabaseWizard.h"
 #include "keeshare/SettingsWidgetKeeShare.h"
+#ifdef KPXC_FEATURE_FDOSECRETS
+#include "fdosecrets/FdoSecretsPlugin.h"
+#endif
 #ifdef KPXC_FEATURE_SSHAGENT
 #include "sshagent/AgentSettingsPage.h"
 #endif
@@ -51,6 +54,7 @@
 #include <QDialog>
 #include <QFile>
 #include <QFileInfo>
+#include <QPointer>
 #include <QScopeGuard>
 #include <QTimer>
 #include <QVBoxLayout>
@@ -59,6 +63,49 @@
 
 namespace
 {
+#ifdef KPXC_FEATURE_FDOSECRETS
+    class BridgeFdoSecretsSettingsPage final : public ISettingsPage
+    {
+    public:
+        explicit BridgeFdoSecretsSettingsPage(FdoSecretsPlugin* plugin)
+            : m_plugin(plugin)
+        {
+        }
+
+        QString name() override
+        {
+            return m_plugin ? m_plugin->name() : QObject::tr("Secret Service Integration");
+        }
+
+        QIcon icon() override
+        {
+            return m_plugin ? m_plugin->icon() : icons()->icon(QStringLiteral("freedesktop"));
+        }
+
+        QWidget* createWidget() override
+        {
+            return m_plugin ? m_plugin->createWidget() : new QWidget();
+        }
+
+        void loadSettings(QWidget* widget) override
+        {
+            if (m_plugin && widget) {
+                m_plugin->loadSettings(widget);
+            }
+        }
+
+        void saveSettings(QWidget* widget) override
+        {
+            if (m_plugin && widget) {
+                m_plugin->saveSettings(widget);
+            }
+        }
+
+    private:
+        QPointer<FdoSecretsPlugin> m_plugin;
+    };
+#endif
+
     class BridgeKeeShareSettingsPage final : public ISettingsPage
     {
     public:
@@ -109,7 +156,12 @@ namespace ClassicBridge
 {
     QDialog* createApplicationSettingsDialog(QWidget* parent,
                                              std::function<void()> onSettingsApplied,
-                                             std::function<void(const QString&)> onRestartRequested)
+                                             std::function<void(const QString&)> onRestartRequested
+#ifdef KPXC_FEATURE_FDOSECRETS
+                                             ,
+                                             FdoSecretsPlugin* fdoSecretsPlugin
+#endif
+    )
     {
         auto* dialog = new QDialog(parent);
         dialog->setObjectName(QStringLiteral("classicAppSettingsDialog"));
@@ -126,6 +178,11 @@ namespace ClassicBridge
         widget->addSettingsPage(new AgentSettingsPage());
 #endif
         widget->addSettingsPage(new BridgeKeeShareSettingsPage());
+#ifdef KPXC_FEATURE_FDOSECRETS
+        if (fdoSecretsPlugin) {
+            widget->addSettingsPage(new BridgeFdoSecretsSettingsPage(fdoSecretsPlugin));
+        }
+#endif
         widget->loadSettings();
         layout->addWidget(widget);
 

@@ -21,6 +21,8 @@
 
 #include <QStackedWidget>
 
+#include <functional>
+
 #include "core/Database.h"
 #include "core/Group.h"
 #include "core/Metadata.h"
@@ -71,9 +73,21 @@ public:
         DatabaseSettingsMode
     };
 
+    struct BridgeHandlers
+    {
+        std::function<bool()> onLock;
+        std::function<void()> onOpenSettings;
+        std::function<bool()> onSave;
+    };
+
     explicit DatabaseWidget(QSharedPointer<Database> db, QWidget* parent = nullptr);
     explicit DatabaseWidget(const QString& filePath, QWidget* parent = nullptr);
     ~DatabaseWidget() override;
+
+    static DatabaseWidget*
+    createHeadlessBridge(const QString& filePath, BridgeHandlers handlers, QWidget* parent = nullptr);
+    bool isHeadlessBridge() const;
+    void syncBridgeState(const QSharedPointer<Database>& db, bool unlocked, const QString& filePath);
 
     void setFocus(Qt::FocusReason reason);
 
@@ -297,6 +311,15 @@ private slots:
     void onConfigChanged(Config::ConfigKey key);
 
 private:
+    enum class HeadlessBridgeTag
+    {
+        Tag
+    };
+    explicit DatabaseWidget(HeadlessBridgeTag,
+                            const QString& filePath,
+                            BridgeHandlers handlers,
+                            QWidget* parent = nullptr);
+
     int addChildWidget(QWidget* w);
     void processAutoOpen();
     void openDatabaseFromEntry(const Entry* entry, bool inBackground = true);
@@ -304,6 +327,10 @@ private:
     bool performSave(QString& errorMessage, const QString& fileName = {});
 
     QSharedPointer<Database> m_db;
+
+    bool m_headlessBridge = false;
+    bool m_bridgeUnlocked = false;
+    BridgeHandlers m_bridgeHandlers;
 
     QPointer<QWidget> m_mainWidget;
     QPointer<QSplitter> m_mainSplitter;

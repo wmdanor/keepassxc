@@ -71,7 +71,36 @@ DatabaseTabWidget::DatabaseTabWidget(QWidget* parent)
     connect(&m_lockDelayTimer, &QTimer::timeout, this, [this] { lockDatabases(); });
 }
 
+DatabaseTabWidget::DatabaseTabWidget(HeadlessBridgeTag, BridgeHandlers handlers, QWidget* parent)
+    : QTabWidget(parent)
+    , m_headlessBridge(true)
+    , m_bridgeHandlers(std::move(handlers))
+    , m_dbWidgetPendingLock(nullptr)
+    , m_importWizard(nullptr)
+    , m_databaseOpenInProgress(false)
+{
+    auto* tabBar = new QTabBar(this);
+    setTabBar(tabBar);
+    tabBar->hide();
+    connect(this, SIGNAL(currentChanged(int)), SLOT(emitActiveDatabaseChanged()));
+}
+
 DatabaseTabWidget::~DatabaseTabWidget() = default;
+
+DatabaseTabWidget* DatabaseTabWidget::createHeadlessBridge(BridgeHandlers handlers, QWidget* parent)
+{
+    return new DatabaseTabWidget(HeadlessBridgeTag::Tag, std::move(handlers), parent);
+}
+
+bool DatabaseTabWidget::isHeadlessBridge() const
+{
+    return m_headlessBridge;
+}
+
+void DatabaseTabWidget::notifyBridgeUnlockFinished(bool accepted, DatabaseWidget* dbWidget)
+{
+    emit databaseUnlockDialogFinished(accepted, dbWidget);
+}
 
 void DatabaseTabWidget::toggleTabbar()
 {
@@ -778,6 +807,15 @@ void DatabaseTabWidget::unlockDatabaseInDialog(DatabaseWidget* dbWidget,
                                                DatabaseOpenDialog::Intent intent,
                                                const QString& filePath)
 {
+    if (m_headlessBridge) {
+        Q_UNUSED(intent);
+        if (m_bridgeHandlers.onUnlockRequested) {
+            m_bridgeHandlers.onUnlockRequested(dbWidget, filePath);
+        } else {
+            emit databaseUnlockDialogFinished(false, dbWidget);
+        }
+        return;
+    }
     m_databaseOpenDialog->clearForms();
     m_databaseOpenDialog->setIntent(intent);
     m_databaseOpenDialog->setTarget(dbWidget, filePath);
@@ -792,6 +830,17 @@ void DatabaseTabWidget::unlockDatabaseInDialog(DatabaseWidget* dbWidget,
  */
 void DatabaseTabWidget::unlockAnyDatabaseInDialog(DatabaseOpenDialog::Intent intent)
 {
+    if (m_headlessBridge) {
+        Q_UNUSED(intent);
+        auto* target = currentDatabaseWidget();
+        const QString filePath = (target && target->database()) ? target->database()->filePath() : QString();
+        if (m_bridgeHandlers.onUnlockRequested) {
+            m_bridgeHandlers.onUnlockRequested(target, filePath);
+        } else {
+            emit databaseUnlockDialogFinished(false, target);
+        }
+        return;
+    }
     m_databaseOpenDialog->clearForms();
     m_databaseOpenDialog->setIntent(intent);
 
@@ -818,6 +867,9 @@ void DatabaseTabWidget::unlockDatabaseInDialogForSync(const QString& filePath)
  */
 void DatabaseTabWidget::displayUnlockDialog()
 {
+    if (!m_databaseOpenDialog) {
+        return;
+    }
 #ifdef Q_OS_MACOS
     auto intent = m_databaseOpenDialog->intent();
     if (intent == DatabaseOpenDialog::Intent::AutoType || intent == DatabaseOpenDialog::Intent::Browser) {
