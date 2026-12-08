@@ -82,6 +82,7 @@ private slots:
     void testBatchEntryOperations();
     void testEntryAdvancedSettings();
     void testGroupAdvancedOperations();
+    void testBackupCloneOrderAndBatchTags();
 
 private:
     QTemporaryDir m_dir;
@@ -2097,6 +2098,117 @@ void TestVaultSession::testGroupAdvancedOperations()
     QCOMPARE(clonedRaw->name(), QStringLiteral("Alpha - Clone"));
     QCOMPARE(clonedRaw->entries().size(), 1);
     QCOMPARE(clonedRaw->children().size(), 2);
+}
+
+void TestVaultSession::testBackupCloneOrderAndBatchTags()
+{
+    const auto path = m_dir.filePath(QStringLiteral("slice5-session.kdbx"));
+    const auto backupPath = m_dir.filePath(QStringLiteral("slice5-backup.kdbx"));
+    {
+        Database db;
+        QVERIFY(db.setKey(m_key));
+        QString err;
+        QVERIFY2(db.saveAs(path, Database::Atomic, {}, &err), qPrintable(err));
+    }
+
+    VaultSession session;
+    QString error;
+    QVERIFY2(session.unlock(path, QStringLiteral("disposable"), {}, &error), qPrintable(error));
+
+    const auto rootId = session.defaultCreateGroup();
+    const auto grpId = session.createGroup(rootId, {QStringLiteral("Orders"), {}}, &error);
+    QVERIFY2(!grpId.isNull(), qPrintable(error));
+
+    VaultSession::EntryEdit edit1;
+    edit1.standardFields.insert(EntryAttributes::TitleKey, QStringLiteral("Base"));
+    edit1.standardFields.insert(EntryAttributes::UserNameKey, QStringLiteral("alice"));
+    edit1.standardFields.insert(EntryAttributes::PasswordKey, QStringLiteral("pw-v1"));
+    const auto baseId = session.createEntry(grpId, edit1, &error);
+    QVERIFY2(!baseId.isNull(), qPrintable(error));
+
+    // Create a history item before cloning
+    edit1.standardFields.insert(EntryAttributes::PasswordKey, QStringLiteral("pw-v2"));
+    QVERIFY2(session.updateEntry(baseId, edit1, &error), qPrintable(error));
+    QVERIFY(session.hasChanges());
+    const auto origPath = session.filePath();
+
+    // 1. Save backup preserves filePath() and dirty state while producing a valid readable copy
+    QVERIFY2(session.saveBackup(backupPath, &error), qPrintable(error));
+    QCOMPARE(session.filePath(), origPath);
+    QVERIFY(session.hasChanges());
+    {
+        Database backupDb;
+        QString backupErr;
+        QVERIFY2(backupDb.open(backupPath, m_key, &backupErr), qPrintable(backupErr));
+        const auto* backedEntry = backupDb.rootGroup()->findEntryByUuid(baseId);
+        QVERIFY(backedEntry);
+        QCOMPARE(backedEntry->password(), QStringLiteral("pw-v2"));
+    }
+
+    // 2. Clone with options (custom title preservation, credential refs, history)
+    VaultSession::CloneOptions cloneOpts;
+    cloneOpts.renameTitle = false;
+    cloneOpts.referenceCredentials = true;
+    cloneOpts.includeHistory = true;
+    const auto clonedId = session.cloneEntry(baseId, cloneOpts, &error);
+    QVERIFY2(!clonedId.isNull(), qPrintable(error));
+    const auto* clonedRaw = session.legacyEntry(clonedId);
+    QVERIFY(clonedRaw);
+    QCOMPARE(clonedRaw->title(), QStringLiteral("Base"));
+    QVERIFY(clonedRaw->username().startsWith(QStringLiteral("{REF:U@I:")));
+    QVERIFY(clonedRaw->password().startsWith(QStringLiteral("{REF:P@I:")));
+    QCOMPARE(clonedRaw->resolveMultiplePlaceholders(clonedRaw->username()), QStringLiteral("alice"));
+    QCOMPARE(clonedRaw->resolveMultiplePlaceholders(clonedRaw->password()), QStringLiteral("pw-v2"));
+    QVERIFY(!clonedRaw->historyItems().isEmpty());
+
+    // 3. Explicit entry order & SortOrder::GroupOrder
+    const auto orderGrpId = session.createGroup(rootId, {QStringLiteral("Sequence"), {}}, &error);
+    QVERIFY2(!orderGrpId.isNull(), qPrintable(error));
+    VaultSession::EntryEdit seqA;
+    seqA.standardFields.insert(EntryAttributes::TitleKey, QStringLiteral("ZebraFirst"));
+    const auto firstId = session.createEntry(orderGrpId, seqA, &error);
+    VaultSession::EntryEdit seqB;
+    seqB.standardFields.insert(EntryAttributes::TitleKey, QStringLiteral("AlphaSecond"));
+    const auto secondId = session.createEntry(orderGrpId, seqB, &error);
+    QVERIFY(!firstId.isNull() && !secondId.isNull());
+
+    auto ordered = session.entries(
+        {VaultSession::SmartFilter::None, orderGrpId, {}, {}, false, false, VaultSession::SortOrder::GroupOrder});
+    QCOMPARE(ordered.size(), 2);
+    QCOMPARE(ordered.at(0).id, firstId);
+    QCOMPARE(ordered.at(1).id, secondId);
+
+    // Boundary move fails without error
+    error.clear();
+    QVERIFY(!session.moveEntryOrder(firstId, true, &error));
+    QVERIFY(error.isEmpty());
+    QVERIFY(!session.moveEntryOrder(secondId, false, &error));
+    QVERIFY(error.isEmpty());
+
+    // Move second up -> [secondId, firstId], then move down -> [firstId, secondId]
+    QVERIFY2(session.moveEntryOrder(secondId, true, &error), qPrintable(error));
+    ordered = session.entries(
+        {VaultSession::SmartFilter::None, orderGrpId, {}, {}, false, false, VaultSession::SortOrder::GroupOrder});
+    QCOMPARE(ordered.at(0).id, secondId);
+    QCOMPARE(ordered.at(1).id, firstId);
+
+    QVERIFY2(session.moveEntryOrder(secondId, false, &error), qPrintable(error));
+    ordered = session.entries(
+        {VaultSession::SmartFilter::None, orderGrpId, {}, {}, false, false, VaultSession::SortOrder::GroupOrder});
+    QCOMPARE(ordered.at(0).id, firstId);
+    QCOMPARE(ordered.at(1).id, secondId);
+
+    // 4. Batch tags add & remove
+    QVERIFY(!session.setTagForEntries({firstId}, QStringLiteral("   "), true, &error));
+    QVERIFY2(session.setTagForEntries({firstId, secondId}, QStringLiteral("Finance"), true, &error), qPrintable(error));
+    QVERIFY(session.tags().contains(QStringLiteral("Finance")));
+    QVERIFY(session.details(firstId).tags.contains(QStringLiteral("Finance")));
+    QVERIFY(session.details(secondId).tags.contains(QStringLiteral("Finance")));
+
+    QVERIFY2(session.setTagForEntries({firstId, secondId}, QStringLiteral("Finance"), false, &error),
+             qPrintable(error));
+    QVERIFY(!session.details(firstId).tags.contains(QStringLiteral("Finance")));
+    QVERIFY(!session.details(secondId).tags.contains(QStringLiteral("Finance")));
 }
 
 #include "TestVaultSession.moc"

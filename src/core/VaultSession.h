@@ -358,10 +358,18 @@ public:
     enum class SortOrder
     {
         Default,
+        GroupOrder,
         TitleAsc,
         TitleDesc,
         ModifiedDesc,
         CreatedDesc
+    };
+
+    struct CloneOptions
+    {
+        bool renameTitle = true;
+        bool referenceCredentials = false;
+        bool includeHistory = false;
     };
 
     struct EntryFilter
@@ -512,6 +520,9 @@ public:
     bool updateEntry(const QUuid& entry, const EntryEdit& edit, QString* error);
     bool moveEntry(const QUuid& entryId, const QUuid& targetGroupId, QString* error);
     QUuid duplicateEntry(const QUuid& entry, QString* error);
+    QUuid cloneEntry(const QUuid& entry, const CloneOptions& options, QString* error);
+    bool moveEntryOrder(const QUuid& entryId, bool moveUp, QString* error);
+    bool setTagForEntries(const QList<QUuid>& entryIds, const QString& tag, bool enabled, QString* error);
     int referenceCount(const QUuid& entry) const;
     bool recycleEntry(const QUuid& entry, QString* error);
     bool restoreEntry(const QUuid& entry, QString* error);
@@ -533,6 +544,7 @@ public:
 
     bool save(QString* error);
     bool saveAs(const QString& filePath, QString* error);
+    bool saveBackup(const QString& filePath, QString* error);
     ReloadStatus reload(bool mergeLocalChanges, QString* error = nullptr);
 
     static PasswordStrength evaluatePassword(const QString& password);

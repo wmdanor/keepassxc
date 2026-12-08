@@ -901,7 +901,49 @@ namespace ModernTheme
                                      c.primaryText.name(),
                                      c.hoverBg.name());
 
-        return baseCss + controlsCss + strengthCss + phase3Css + autoTypeCss + tabCss;
+        const auto clipboardCss = QStringLiteral(R"(
+            QWidget#clipboardCountdownWidget {
+                background: %1;
+                border: 1px solid %2;
+                border-radius: 6px;
+            }
+            QLabel#clipboardCountdownLabel {
+                color: %3;
+                font-size: 8.5pt;
+                padding-right: 4px;
+            }
+            QProgressBar#clipboardCountdownBar {
+                background: %2;
+                border: none;
+                border-radius: 4px;
+            }
+            QProgressBar#clipboardCountdownBar::chunk {
+                background: %4;
+                border-radius: 4px;
+            }
+            QPushButton#clipboardClearNowButton {
+                background: transparent;
+                color: %5;
+                border: 1px solid %2;
+                border-radius: 5px;
+                padding: 2px 8px;
+                font-size: 8pt;
+                font-weight: 600;
+            }
+            QPushButton#clipboardClearNowButton:hover {
+                background: %6;
+                color: %7;
+            }
+        )")
+                                      .arg(c.pillBg.name(),
+                                           c.cardBorder.name(),
+                                           c.infoText.name(),
+                                           c.accent.name(),
+                                           c.labelText.name(),
+                                           c.hoverBg.name(),
+                                           c.primaryText.name());
+
+        return baseCss + controlsCss + strengthCss + phase3Css + autoTypeCss + tabCss + clipboardCss;
     }
 } // namespace ModernTheme
 
@@ -998,6 +1040,16 @@ EntryListDelegate::EntryListDelegate(QObject* parent)
 {
 }
 
+void EntryListDelegate::setCompactMode(bool compact)
+{
+    m_compact = compact;
+}
+
+bool EntryListDelegate::compactMode() const
+{
+    return m_compact;
+}
+
 void EntryListDelegate::paint(QPainter* painter, const QStyleOptionViewItem& option, const QModelIndex& index) const
 {
     painter->save();
@@ -1006,7 +1058,7 @@ void EntryListDelegate::paint(QPainter* painter, const QStyleOptionViewItem& opt
     const auto c = ModernTheme::colors(option.palette);
     const bool selected = option.state.testFlag(QStyle::State_Selected);
     const bool hovered = option.state.testFlag(QStyle::State_MouseOver);
-    const auto itemRect = option.rect.adjusted(2, 2, -2, -2);
+    const auto itemRect = option.rect.adjusted(2, m_compact ? 1 : 2, -2, m_compact ? -1 : -2);
 
     if (selected) {
         const auto fill = option.state.testFlag(QStyle::State_Active) ? c.accent : blend(c.accent, c.paneBg, 0.72);
@@ -1019,10 +1071,9 @@ void EntryListDelegate::paint(QPainter* painter, const QStyleOptionViewItem& opt
         painter->drawRoundedRect(itemRect, ModernTheme::RadiusControl, ModernTheme::RadiusControl);
     }
 
-    const auto contentRect = itemRect.adjusted(8, 6, -8, -6);
+    const auto contentRect = m_compact ? itemRect.adjusted(6, 2, -6, -2) : itemRect.adjusted(8, 6, -8, -6);
 
-    // 32x32 entry icon tile on the left
-    const int tileSize = 32;
+    const int tileSize = m_compact ? 26 : 32;
     const QRect tileRect(contentRect.left(), contentRect.center().y() - tileSize / 2, tileSize, tileSize);
     painter->setPen(selected ? blend(c.accentText, c.accent, 0.25) : c.cardBorder);
     painter->setBrush(selected ? blend(c.accentText, c.accent, 0.16) : c.pillBg);
@@ -1030,7 +1081,8 @@ void EntryListDelegate::paint(QPainter* painter, const QStyleOptionViewItem& opt
 
     const auto pixmap = index.data(ModernTheme::IconPixmapRole).value<QPixmap>();
     if (!pixmap.isNull()) {
-        const auto scaled = pixmap.scaled(20, 20, Qt::KeepAspectRatio, Qt::SmoothTransformation);
+        const int pixmapSize = m_compact ? 16 : 20;
+        const auto scaled = pixmap.scaled(pixmapSize, pixmapSize, Qt::KeepAspectRatio, Qt::SmoothTransformation);
         const QPoint topLeft(tileRect.center().x() - scaled.width() / 2, tileRect.center().y() - scaled.height() / 2);
         painter->drawPixmap(topLeft, scaled);
     }
@@ -1068,13 +1120,16 @@ void EntryListDelegate::paint(QPainter* painter, const QStyleOptionViewItem& opt
                   selected ? blend(c.accentText, c.accent, 0.35) : c.dangerText);
     }
 
-    const int textLeft = tileRect.right() + 10;
+    const int textLeft = tileRect.right() + (m_compact ? 8 : 10);
     const int textWidth = std::max(0, rightEdge - textLeft);
 
     auto titleFont = option.font;
     titleFont.setWeight(QFont::DemiBold);
+    if (m_compact) {
+        titleFont.setPointSizeF(std::max(8.5, titleFont.pointSizeF() - 0.5));
+    }
     auto subFont = option.font;
-    subFont.setPointSizeF(std::max(8.0, subFont.pointSizeF() - 0.8));
+    subFont.setPointSizeF(std::max(7.5, subFont.pointSizeF() - (m_compact ? 1.2 : 0.8)));
 
     const int halfH = contentRect.height() / 2;
     const QRect titleRect(textLeft, contentRect.top(), textWidth, halfH);
@@ -1101,5 +1156,5 @@ void EntryListDelegate::paint(QPainter* painter, const QStyleOptionViewItem& opt
 
 QSize EntryListDelegate::sizeHint(const QStyleOptionViewItem& option, const QModelIndex& /*index*/) const
 {
-    return QSize(option.rect.width(), 54);
+    return QSize(option.rect.width(), m_compact ? 40 : 54);
 }

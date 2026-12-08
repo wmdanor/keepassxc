@@ -2068,6 +2068,7 @@ QList<VaultSession::EntryItem> VaultSession::entries(const EntryFilter& filter) 
 
     switch (filter.sort) {
     case SortOrder::Default:
+    case SortOrder::GroupOrder:
         break;
     case SortOrder::TitleAsc:
         std::stable_sort(result.begin(), result.end(), [](const EntryItem& a, const EntryItem& b) {
@@ -2577,6 +2578,96 @@ QUuid VaultSession::duplicateEntry(const QUuid& id, QString* error)
     return clone->uuid();
 }
 
+QUuid VaultSession::cloneEntry(const QUuid& id, const CloneOptions& options, QString* error)
+{
+    auto* entry = canEdit() && !m_busy ? m_database->rootGroup()->findEntryByUuid(id) : nullptr;
+    if (!entry || entry->isRecycled() || !entry->group()) {
+        setError(error, tr("The entry cannot be cloned."));
+        return {};
+    }
+
+    Entry::CloneFlags flags = Entry::CloneNewUuid | Entry::CloneResetTimeInfo;
+    if (options.renameTitle) {
+        flags |= Entry::CloneRenameTitle;
+    }
+    if (options.referenceCredentials) {
+        flags |= Entry::CloneUserAsRef | Entry::ClonePassAsRef;
+    }
+    if (options.includeHistory) {
+        flags |= Entry::CloneIncludeHistory;
+    }
+
+    auto* clone = entry->clone(flags);
+    clone->setGroup(entry->group());
+    m_database->updateTagList();
+    m_database->markAsModified();
+    return clone->uuid();
+}
+
+bool VaultSession::moveEntryOrder(const QUuid& entryId, bool moveUp, QString* error)
+{
+    auto* entry = canEdit() && !m_busy ? m_database->rootGroup()->findEntryByUuid(entryId) : nullptr;
+    if (!entry || entry->isRecycled() || !entry->group()) {
+        setError(error, tr("The entry cannot be reordered."));
+        return false;
+    }
+
+    auto* group = entry->group();
+    const int before = group->entries().indexOf(entry);
+    if (before < 0) {
+        return false;
+    }
+    if (moveUp) {
+        entry->moveUp();
+    } else {
+        entry->moveDown();
+    }
+    const int after = group->entries().indexOf(entry);
+    if (after == before) {
+        return false;
+    }
+    m_database->markAsModified();
+    return true;
+}
+
+bool VaultSession::setTagForEntries(const QList<QUuid>& entryIds, const QString& tag, bool enabled, QString* error)
+{
+    const auto trimmed = tag.trimmed();
+    if (!canEdit() || m_busy || !m_database || trimmed.isEmpty()) {
+        setError(error, tr("Tags cannot be updated right now."));
+        return false;
+    }
+
+    int eligibleCount = 0;
+    int changedCount = 0;
+    for (const auto& entryId : entryIds) {
+        auto* entry = m_database->rootGroup()->findEntryByUuid(entryId);
+        if (!entry || entry->isRecycled()) {
+            continue;
+        }
+        ++eligibleCount;
+        const bool hasTag = entry->tagList().contains(trimmed);
+        if (enabled && !hasTag) {
+            entry->addTag(trimmed);
+            ++changedCount;
+        } else if (!enabled && hasTag) {
+            entry->removeTag(trimmed);
+            ++changedCount;
+        }
+    }
+
+    if (eligibleCount == 0) {
+        setError(error, tr("No eligible entries were selected."));
+        return false;
+    }
+
+    if (changedCount > 0) {
+        m_database->updateTagList();
+        m_database->markAsModified();
+    }
+    return true;
+}
+
 int VaultSession::referenceCount(const QUuid& id) const
 {
     const auto* entry = m_database && !m_busy ? m_database->rootGroup()->findEntryByUuid(id) : nullptr;
@@ -2851,6 +2942,30 @@ bool VaultSession::saveAs(const QString& filePath, QString* error)
     {
         QScopedValueRollback<bool> busy(m_busy, true);
         saved = saveDatabaseWithSettings(*m_database, filePath, error);
+    }
+    if (std::exchange(m_lockPending, false)) {
+        lock();
+    }
+    return saved;
+}
+
+bool VaultSession::saveBackup(const QString& filePath, QString* error)
+{
+    if (!m_database || m_busy || filePath.trimmed().isEmpty()) {
+        setError(error, tr("The database is unavailable for backup."));
+        return false;
+    }
+
+    const bool wasModified = m_database->isModified();
+    const QString origPath = m_database->filePath();
+    bool saved = false;
+    {
+        QScopedValueRollback<bool> busy(m_busy, true);
+        saved = m_database->saveAs(filePath, Database::DirectWrite, {}, error);
+        m_database->setFilePath(origPath);
+        if (wasModified) {
+            m_database->markAsModified();
+        }
     }
     if (std::exchange(m_lockPending, false)) {
         lock();

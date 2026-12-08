@@ -94,6 +94,9 @@ namespace ClassicBridge
                                     std::function<void()> onFinished = {},
                                     bool force = false);
 #endif
+#ifdef KPXC_FEATURE_UPDATES
+    QDialog* showUpdateCheckDialog(QWidget* parent);
+#endif
 } // namespace ClassicBridge
 
 #endif // KEEPASSXC_CLASSICBRIDGE_H

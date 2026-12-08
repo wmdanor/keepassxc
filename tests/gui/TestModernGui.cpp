@@ -39,6 +39,7 @@
 #include "gui/MergeDialog.h"
 #include "gui/SquareSvgWidget.h"
 #include "gui/dbsettings/DatabaseSettingsDialog.h"
+#include "gui/osutils/OSUtils.h"
 #include "gui/remote/DatabaseSettingsWidgetRemote.h"
 #include "gui/remote/RemoteHandler.h"
 #include "gui/remote/RemoteProcess.h"
@@ -299,6 +300,7 @@ private slots:
     void testEntryAdvancedEditorsAndPasskeyActions();
     void testGroupAdvancedDialogAndActions();
     void testFdoSecretsBridgeAndSettingsPage();
+    void testConvenienceParityActions();
 
 private:
     QString createDisposableVault(const QString& filename, QUuid* entryUuid = nullptr);
@@ -3378,6 +3380,313 @@ void TestModernGui::testFdoSecretsBridgeAndSettingsPage()
     QCOMPARE(finishedSpy.at(0).at(0).toBool(), true);
     QCOMPARE(qvariant_cast<DatabaseWidget*>(finishedSpy.at(0).at(1)), dbWidget);
 #endif
+}
+
+void TestModernGui::testConvenienceParityActions()
+{
+    lockWindow();
+
+    const bool origAlwaysOnTop = config()->get(Config::GUI_AlwaysOnTop).toBool();
+    const bool origCompactMode = config()->get(Config::GUI_CompactMode).toBool();
+    const auto restoreConfig = qScopeGuard([&] {
+        config()->set(Config::GUI_AlwaysOnTop, origAlwaysOnTop);
+        config()->set(Config::GUI_CompactMode, origCompactMode);
+        config()->sync();
+        clipboard()->clearCopiedText();
+        m_window = std::make_unique<ModernWindow>(false);
+    });
+
+    config()->set(Config::GUI_AlwaysOnTop, false);
+    config()->set(Config::GUI_CompactMode, false);
+    config()->sync();
+
+    const auto path = m_dir.filePath(QStringLiteral("slice5-parity.kdbx"));
+    QUuid orderedGroupId;
+    QUuid firstId;
+    QUuid secondId;
+    {
+        Database db;
+        QVERIFY(db.setKey(m_key));
+
+        auto* orderedGroup = new Group();
+        orderedGroup->setUuid(QUuid::createUuid());
+        orderedGroup->setName(QStringLiteral("Ordered"));
+        orderedGroup->setParent(db.rootGroup());
+        orderedGroupId = orderedGroup->uuid();
+
+        auto* first = new Entry();
+        first->setUuid(QUuid::createUuid());
+        first->setTitle(QStringLiteral("ZebraFirst"));
+        first->setUsername(QStringLiteral("alice"));
+        first->setPassword(QStringLiteral("ZebraPass!1"));
+        first->setTotp(Totp::createSettings(QStringLiteral("GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ")));
+        first->setTags(QStringLiteral("Work"));
+        first->setGroup(orderedGroup);
+        firstId = first->uuid();
+
+        auto* second = new Entry();
+        second->setUuid(QUuid::createUuid());
+        second->setTitle(QStringLiteral("AlphaSecond"));
+        second->setUsername(QStringLiteral("bob"));
+        second->setPassword(QStringLiteral("AlphaPass!2"));
+        second->setGroup(orderedGroup);
+        secondId = second->uuid();
+
+        QString err;
+        QVERIFY2(db.saveAs(path, Database::Atomic, {}, &err), qPrintable(err));
+    }
+
+    m_window = std::make_unique<ModernWindow>(false);
+    m_window->show();
+    QVERIFY(QTest::qWaitForWindowExposed(m_window.get()));
+
+    auto* vaultMenu = m_window->findChild<QMenu*>(QStringLiteral("vaultMenu"));
+    auto* themeMenu = m_window->findChild<QMenu*>(QStringLiteral("themeMenu"));
+    QVERIFY(vaultMenu && themeMenu);
+
+    auto* saveBackupAction = vaultMenu->findChild<QAction*>(QStringLiteral("actionSaveBackup"));
+    QVERIFY(saveBackupAction);
+    QVERIFY(!saveBackupAction->isEnabled());
+#ifdef KPXC_FEATURE_UPDATES
+    auto* checkUpdatesAction = vaultMenu->findChild<QAction*>(QStringLiteral("actionCheckForUpdates"));
+    QVERIFY(checkUpdatesAction);
+#endif
+
+    auto* alwaysOnTopAction = themeMenu->findChild<QAction*>(QStringLiteral("actionAlwaysOnTop"));
+    auto* allowCaptureAction = themeMenu->findChild<QAction*>(QStringLiteral("actionAllowScreenCapture"));
+    auto* compactAction = themeMenu->findChild<QAction*>(QStringLiteral("actionCompactMode"));
+    QVERIFY(alwaysOnTopAction && allowCaptureAction && compactAction);
+    QCOMPARE(allowCaptureAction->isVisible(), osUtils->canPreventScreenCapture());
+
+    // Always on Top toggle persists and updates window flag
+    QVERIFY(!alwaysOnTopAction->isChecked());
+    alwaysOnTopAction->trigger();
+    QTRY_VERIFY(config()->get(Config::GUI_AlwaysOnTop).toBool());
+    QVERIFY(m_window->windowFlags().testFlag(Qt::WindowStaysOnTopHint));
+    alwaysOnTopAction->trigger();
+    QTRY_VERIFY(!config()->get(Config::GUI_AlwaysOnTop).toBool());
+    QVERIFY(!m_window->windowFlags().testFlag(Qt::WindowStaysOnTopHint));
+
+    // Unlock vault
+    m_window->openDatabase(path, QStringLiteral("disposable"));
+    auto* pages = m_window->findChild<QStackedWidget*>();
+    QVERIFY(pages);
+    QTRY_COMPARE(pages->currentIndex(), 1);
+    QVERIFY(saveBackupAction->isEnabled());
+
+    // Compact mode updates delegate height live (54 -> 40 -> 54) and persists config
+    auto* entries = m_window->findChild<QListWidget*>(QStringLiteral("entryList"));
+    auto* groups = m_window->findChild<QTreeWidget*>(QStringLiteral("groupTree"));
+    auto* sortCombo = m_window->findChild<QComboBox*>(QStringLiteral("entrySortCombo"));
+    QVERIFY(entries && groups && sortCombo);
+    auto* delegate = qobject_cast<EntryListDelegate*>(entries->itemDelegate());
+    QVERIFY(delegate);
+    QVERIFY(!delegate->compactMode());
+    QCOMPARE(delegate->sizeHint(QStyleOptionViewItem{}, QModelIndex{}).height(), 54);
+    compactAction->trigger();
+    QTRY_VERIFY(delegate->compactMode());
+    QCOMPARE(delegate->sizeHint(QStyleOptionViewItem{}, QModelIndex{}).height(), 40);
+    QVERIFY(config()->get(Config::GUI_CompactMode).toBool());
+    compactAction->trigger();
+    QTRY_VERIFY(!delegate->compactMode());
+    QCOMPARE(delegate->sizeHint(QStyleOptionViewItem{}, QModelIndex{}).height(), 54);
+    QVERIFY(!config()->get(Config::GUI_CompactMode).toBool());
+
+    // Select "Ordered" subgroup
+    groups->expandAll();
+    std::function<QTreeWidgetItem*(QTreeWidgetItem*)> findOrderedGroup =
+        [&](QTreeWidgetItem* parent) -> QTreeWidgetItem* {
+        const int count = parent ? parent->childCount() : groups->topLevelItemCount();
+        for (int i = 0; i < count; ++i) {
+            auto* item = parent ? parent->child(i) : groups->topLevelItem(i);
+            const auto kind = static_cast<ModernTheme::SidebarKind>(item->data(0, ModernTheme::KindRole).toInt());
+            if (kind == ModernTheme::SidebarKind::Group && item->data(0, Qt::UserRole).toUuid() == orderedGroupId) {
+                return item;
+            }
+            if (auto* nested = findOrderedGroup(item)) {
+                return nested;
+            }
+        }
+        return nullptr;
+    };
+    QTreeWidgetItem* orderedItem = findOrderedGroup(nullptr);
+    QVERIFY(orderedItem);
+    groups->setCurrentItem(orderedItem);
+    QTRY_COMPARE(entries->count(), 2);
+
+    const auto findEntryRow = [&](const QUuid& targetId) -> int {
+        for (int i = 0; i < entries->count(); ++i) {
+            if (entries->item(i)->data(Qt::UserRole).toUuid() == targetId) {
+                return i;
+            }
+        }
+        return -1;
+    };
+
+    const auto openEntryContextMenuForItem = [&](int row) -> QPointer<QMenu> {
+        for (auto* stale : entries->findChildren<QMenu*>(QStringLiteral("entryContextMenu"))) {
+            stale->close();
+            stale->deleteLater();
+        }
+        QApplication::processEvents();
+        auto* item = entries->item(row);
+        if (!item) {
+            return nullptr;
+        }
+        entries->scrollToItem(item);
+        const auto rect = entries->visualItemRect(item);
+        if (rect.isEmpty()) {
+            return nullptr;
+        }
+        emit entries->customContextMenuRequested(rect.center());
+        return entries->findChild<QMenu*>(QStringLiteral("entryContextMenu"));
+    };
+
+    // Select ZebraFirst and verify Copy Password + TOTP (More menu action and Ctrl+Shift+T)
+    const int firstRow = findEntryRow(firstId);
+    QVERIFY(firstRow >= 0);
+    entries->setCurrentItem(entries->item(firstRow), QItemSelectionModel::ClearAndSelect);
+    auto* titleLabel = m_window->findChild<QLabel*>(QStringLiteral("viewEntryTitle"));
+    QVERIFY2(titleLabel,
+             m_window->findChild<QFrame*>(QStringLiteral("batchSelectionCard"))
+                 ? "Showing batchSelectionCard instead of single entry"
+                 : "No entry detail title rendered");
+    QCOMPARE(titleLabel->text(), QStringLiteral("ZebraFirst"));
+    QTRY_VERIFY(m_window->findChild<QLabel*>(QStringLiteral("viewTotpCode")) != nullptr);
+    const auto liveTotp = m_window->findChild<QLabel*>(QStringLiteral("viewTotpCode"))->text().remove(QLatin1Char(' '));
+    QCOMPARE(liveTotp.size(), 6);
+    const auto expectedCombined = QStringLiteral("ZebraPass!1") + liveTotp;
+
+    auto* moreButton = m_window->findChild<QPushButton*>(QStringLiteral("viewMoreButton"));
+    QVERIFY(moreButton && moreButton->menu());
+    auto* moreCopyPwTotp = moreButton->menu()->findChild<QAction*>(QStringLiteral("actionCopyPasswordTotp"));
+    QVERIFY(moreCopyPwTotp && moreCopyPwTotp->isEnabled());
+    clipboard()->clearCopiedText();
+    moreCopyPwTotp->trigger();
+    QTRY_COMPARE(QApplication::clipboard()->text(), expectedCombined);
+
+    clipboard()->clearCopiedText();
+    m_window->activateWindow();
+    QVERIFY(QTest::qWaitForWindowActive(m_window.get()));
+    entries->setFocus();
+    QTRY_VERIFY(entries->hasFocus());
+    QTest::keyClick(entries, Qt::Key_T, Qt::ControlModifier | Qt::ShiftModifier);
+    QTRY_COMPARE(QApplication::clipboard()->text(), expectedCombined);
+
+    // Move Up / Move Down via single-entry context menu switches SortOrder to GroupOrder
+    const int secondRow = findEntryRow(secondId);
+    QVERIFY(secondRow >= 0);
+    QPointer<QMenu> ctxMenu = openEntryContextMenuForItem(secondRow);
+    QVERIFY(ctxMenu);
+    auto* moveUpAction = ctxMenu->findChild<QAction*>(QStringLiteral("actionMoveEntryUp"));
+    auto* moveDownAction = ctxMenu->findChild<QAction*>(QStringLiteral("actionMoveEntryDown"));
+    QVERIFY(moveUpAction && moveUpAction->isEnabled());
+    QVERIFY(moveDownAction && !moveDownAction->isEnabled());
+    moveUpAction->trigger();
+    ctxMenu->close();
+
+    QTRY_COMPARE(sortCombo->currentData().toInt(), static_cast<int>(VaultSession::SortOrder::GroupOrder));
+    QTRY_COMPARE(entries->item(0)->data(Qt::UserRole).toUuid(), secondId);
+    QCOMPARE(entries->item(1)->data(Qt::UserRole).toUuid(), firstId);
+
+    ctxMenu = openEntryContextMenuForItem(0);
+    QVERIFY(ctxMenu);
+    moveUpAction = ctxMenu->findChild<QAction*>(QStringLiteral("actionMoveEntryUp"));
+    moveDownAction = ctxMenu->findChild<QAction*>(QStringLiteral("actionMoveEntryDown"));
+    QVERIFY(moveUpAction && !moveUpAction->isEnabled());
+    QVERIFY(moveDownAction && moveDownAction->isEnabled());
+    moveDownAction->trigger();
+    ctxMenu->close();
+
+    QTRY_COMPARE(entries->item(0)->data(Qt::UserRole).toUuid(), firstId);
+    QCOMPARE(entries->item(1)->data(Qt::UserRole).toUuid(), secondId);
+
+    // Clone with options dialog (enable credential referencing)
+    bool cloneHandled = false;
+    handleNextModalDialog([&cloneHandled](QDialog* dlg) {
+        cloneHandled = true;
+        QCOMPARE(dlg->objectName(), QStringLiteral("cloneEntryDialog"));
+        auto* refCheck = dlg->findChild<QCheckBox*>(QStringLiteral("cloneRefCredentialsCheck"));
+        QVERIFY(refCheck);
+        refCheck->setChecked(true);
+        dlg->accept();
+    });
+
+    ctxMenu = openEntryContextMenuForItem(findEntryRow(firstId));
+    QVERIFY(ctxMenu);
+    auto* cloneOptionsAction = ctxMenu->findChild<QAction*>(QStringLiteral("actionCloneWithOptions"));
+    QVERIFY(cloneOptionsAction && cloneOptionsAction->isEnabled());
+    cloneOptionsAction->trigger();
+    ctxMenu->close();
+    QTRY_VERIFY(cloneHandled);
+    QTRY_COMPARE(entries->count(), 3);
+
+    // Selected entry is the newly cloned entry; verify its raw username uses {REF:U@I:...}
+    m_window->findChild<QPushButton*>(QStringLiteral("viewEditButton"))->click();
+    QTRY_VERIFY(m_window->findChild<EntryEditorWidget*>() != nullptr);
+    auto* editorUser = m_window->findChild<QLineEdit*>(QStringLiteral("editorUsername"));
+    QVERIFY(editorUser);
+    QVERIFY(editorUser->text().startsWith(QStringLiteral("{REF:U@I:")));
+    m_window->findChild<QPushButton*>(QStringLiteral("editorCancel"))->click();
+    QTRY_VERIFY(m_window->findChild<EntryEditorWidget*>() == nullptr);
+
+    // Tags submenu: single-entry toggle off, then multi-select batch toggle on
+    ctxMenu = openEntryContextMenuForItem(findEntryRow(firstId));
+    QVERIFY(ctxMenu);
+    auto* tagsMenu = ctxMenu->findChild<QMenu*>(QStringLiteral("menuEntryTags"));
+    QVERIFY(tagsMenu && tagsMenu->isEnabled());
+    auto* workTag = tagsMenu->findChild<QAction*>(QStringLiteral("actionTag_Work"));
+    QVERIFY(workTag && workTag->isCheckable() && workTag->isChecked());
+    workTag->toggle();
+    ctxMenu->close();
+
+    ctxMenu = openEntryContextMenuForItem(findEntryRow(firstId));
+    QVERIFY(ctxMenu);
+    tagsMenu = ctxMenu->findChild<QMenu*>(QStringLiteral("menuEntryTags"));
+    QVERIFY(tagsMenu);
+    workTag = tagsMenu->findChild<QAction*>(QStringLiteral("actionTag_Work"));
+    QVERIFY(workTag && !workTag->isChecked());
+    ctxMenu->close();
+
+    // Multi-select batch tag enable on firstId + secondId
+    entries->clearSelection();
+    entries->item(findEntryRow(firstId))->setSelected(true);
+    entries->item(findEntryRow(secondId))->setSelected(true);
+    ctxMenu = openEntryContextMenuForItem(findEntryRow(firstId));
+    QVERIFY(ctxMenu);
+    tagsMenu = ctxMenu->findChild<QMenu*>(QStringLiteral("menuEntryTags"));
+    QVERIFY(tagsMenu);
+    workTag = tagsMenu->findChild<QAction*>(QStringLiteral("actionTag_Work"));
+    QVERIFY(workTag && !workTag->isChecked());
+    workTag->toggle();
+    ctxMenu->close();
+
+    entries->clearSelection();
+    ctxMenu = openEntryContextMenuForItem(findEntryRow(secondId));
+    QVERIFY(ctxMenu);
+    tagsMenu = ctxMenu->findChild<QMenu*>(QStringLiteral("menuEntryTags"));
+    QVERIFY(tagsMenu);
+    workTag = tagsMenu->findChild<QAction*>(QStringLiteral("actionTag_Work"));
+    QVERIFY(workTag && workTag->isChecked());
+    ctxMenu->close();
+
+    // Visible clipboard countdown bar in statusBar()
+    auto* clipWidget = m_window->findChild<QWidget*>(QStringLiteral("clipboardCountdownWidget"));
+    auto* clipLabel = m_window->findChild<QLabel*>(QStringLiteral("clipboardCountdownLabel"));
+    auto* clipBar = m_window->findChild<QProgressBar*>(QStringLiteral("clipboardCountdownBar"));
+    auto* clipClearBtn = m_window->findChild<QPushButton*>(QStringLiteral("clipboardClearNowButton"));
+    QVERIFY(clipWidget && clipLabel && clipBar && clipClearBtn);
+    QTRY_VERIFY(clipWidget->isVisible());
+    clipboard()->clearCopiedText();
+    QTRY_VERIFY(!clipWidget->isVisible());
+
+    emit clipboard() -> updateCountdown(60, QStringLiteral("Clipboard clears in 6s"));
+    QTRY_VERIFY(clipWidget->isVisible());
+    QCOMPARE(clipBar->value(), 60);
+    QCOMPARE(clipLabel->text(), QStringLiteral("Clipboard clears in 6s"));
+
+    clipClearBtn->click();
+    QTRY_VERIFY(!clipWidget->isVisible());
 }
 
 #include "TestModernGui.moc"

@@ -106,8 +106,13 @@ class EntryListDelegate : public QStyledItemDelegate
 
 public:
     explicit EntryListDelegate(QObject* parent = nullptr);
+    void setCompactMode(bool compact);
+    bool compactMode() const;
     void paint(QPainter* painter, const QStyleOptionViewItem& option, const QModelIndex& index) const override;
     QSize sizeHint(const QStyleOptionViewItem& option, const QModelIndex& index) const override;
+
+private:
+    bool m_compact = false;
 };
 
 #endif // KEEPASSXC_MODERNTHEME_H

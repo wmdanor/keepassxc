@@ -40,6 +40,7 @@ class DatabaseWidget;
 class FdoSecretsPlugin;
 #endif
 class EntryEditorWidget;
+class EntryListDelegate;
 class GuiFrontendHost;
 class InactivityTimer;
 class QAction;
@@ -132,6 +133,7 @@ private:
     void lock();
     bool save();
     bool saveAs();
+    bool saveBackup();
     void scheduleAutoSave();
     bool confirmChanges();
     bool confirmDiscardDraft();
@@ -145,6 +147,13 @@ private:
     void exportHtml();
     void exportXml();
     void openAboutDialog();
+#ifdef KPXC_FEATURE_UPDATES
+    void checkForUpdates();
+#endif
+    void setAlwaysOnTop(bool alwaysOnTop);
+    void setAllowScreenCapture(bool allow);
+    void setCompactMode(bool compact);
+    void updateClipboardCountdown(int percentage, const QString& message);
     void switchTheme(const QString& theme);
     void switchInterface(const QString& interfaceName);
     void restartApp(const QString& message);
@@ -159,6 +168,7 @@ private:
     void updateSearchPlaceholder();
     void toggleSearchHelp();
     void copySecretToClipboard(const QString& text, const QString& statusMessage = {});
+    void copyEntryPasswordTotp(const QUuid& id);
     bool isTextInputFocused() const;
     bool canTriggerEntryShortcut() const;
     void updateEntries(const QUuid& selectEntryId = {});
@@ -174,6 +184,11 @@ private:
     bool commitEdit();
     void cancelEdit(bool force = false);
     void duplicateEntry(const QUuid& id);
+    void cloneEntryInteractive(const QUuid& id);
+    bool canReorderInCurrentView() const;
+    void moveEntryOrder(const QUuid& id, bool moveUp);
+    void populateTagsMenu(QMenu* menu, const QList<QUuid>& entryIds);
+    void applyTagToEntries(const QList<QUuid>& entryIds, const QString& tag, bool enabled);
 #ifdef KPXC_FEATURE_BROWSER
     void importPasskeyInteractive(const QUuid& entryId = {});
     void removePasskeyInteractive(const QUuid& entryId);
@@ -243,6 +258,7 @@ private:
     bool m_minimizedToSystemTray = false;
     bool m_explicitQuit = false;
     bool m_managedQuitOnLastWindowClosed = false;
+    bool m_allowScreenCapture = false;
     int m_trayIconAttempts = 0;
     std::optional<YubiKeySlot> m_rememberedYubiKeySlot;
     QHash<QUuid, QPixmap> m_customIconCache;
@@ -252,7 +268,6 @@ private:
     QTimer m_searchDebounceTimer;
     bool m_autoSavePending = false;
     bool m_detailShowingMulti = false;
-
     GuiFrontendHost* m_frontendHost = nullptr;
     QPointer<Database> m_connectedDatabase;
     QSharedPointer<Database> m_keeShareDatabase;
@@ -278,6 +293,7 @@ private:
     QPointer<QDialog> m_dbSettingsDialog;
     QPointer<QDialog> m_reportsDialog;
     QPointer<QDialog> m_aboutDialog;
+    QPointer<QDialog> m_updateCheckDialog;
     QPointer<QDialog> m_totpQrDialog;
     QTimer m_totpTimer;
     QTimer m_externalMutationTimer;
@@ -306,14 +322,19 @@ private:
     QMenu* m_themeMenu = nullptr;
     QActionGroup* m_interfaceActions = nullptr;
     QActionGroup* m_themeActions = nullptr;
+    QAction* m_alwaysOnTopAction = nullptr;
+    QAction* m_allowScreenCaptureAction = nullptr;
+    QAction* m_compactModeAction = nullptr;
     QAction* m_openAction = nullptr;
     QAction* m_newDatabaseAction = nullptr;
     QAction* m_importAction = nullptr;
     QAction* m_saveAsAction = nullptr;
+    QAction* m_saveBackupAction = nullptr;
     QAction* m_dbSettingsAction = nullptr;
     QAction* m_changeKeyAction = nullptr;
     QAction* m_reportsAction = nullptr;
     QAction* m_quickAutoTypeAction = nullptr;
+    QAction* m_checkUpdatesAction = nullptr;
     QAction* m_aboutAction = nullptr;
     QPushButton* m_generatorButton = nullptr;
     QPushButton* m_settingsButton = nullptr;
@@ -338,9 +359,14 @@ private:
     QComboBox* m_sortCombo = nullptr;
     QLabel* m_entriesCountLabel = nullptr;
     QListWidget* m_entries = nullptr;
+    EntryListDelegate* m_entryListDelegate = nullptr;
     QStackedWidget* m_detailStack = nullptr;
     QScrollArea* m_detail = nullptr;
     QWidget* m_editorContainer = nullptr;
+    QWidget* m_clipboardCountdownWidget = nullptr;
+    QLabel* m_clipboardCountdownLabel = nullptr;
+    QProgressBar* m_clipboardCountdownBar = nullptr;
+    QPushButton* m_clipboardClearNowButton = nullptr;
 
     QLabel* m_totpCodeLabel = nullptr;
     QLabel* m_totpTimerLabel = nullptr;

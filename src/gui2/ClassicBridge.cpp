@@ -50,6 +50,10 @@
 #ifdef KPXC_FEATURE_SSHAGENT
 #include "sshagent/AgentSettingsPage.h"
 #endif
+#ifdef KPXC_FEATURE_UPDATES
+#include "gui/UpdateCheckDialog.h"
+#include "networking/UpdateChecker.h"
+#endif
 
 #include <QDialog>
 #include <QFile>
@@ -676,6 +680,17 @@ namespace ClassicBridge
             return false;
         }
         return true;
+    }
+#endif
+
+#ifdef KPXC_FEATURE_UPDATES
+    QDialog* showUpdateCheckDialog(QWidget* parent)
+    {
+        updateCheck()->checkForUpdates(true);
+        auto* dialog = new UpdateCheckDialog(parent);
+        dialog->setObjectName(QStringLiteral("updateCheckDialog"));
+        dialog->show();
+        return dialog;
     }
 #endif
 } // namespace ClassicBridge

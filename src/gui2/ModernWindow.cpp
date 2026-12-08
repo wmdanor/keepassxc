@@ -40,6 +40,7 @@
 #include "core/Tools.h"
 #include "gui/Application.h"
 #include "gui/Clipboard.h"
+#include "gui/FileDialog.h"
 #include "gui/GuiFrontend.h"
 #include "gui/Icons.h"
 #include "gui/MessageBox.h"
@@ -73,6 +74,7 @@
 #include <QDateTimeEdit>
 #include <QDesktopServices>
 #include <QDialog>
+#include <QDialogButtonBox>
 #include <QDir>
 #include <QDragEnterEvent>
 #include <QDragMoveEvent>
@@ -87,6 +89,7 @@
 #include <QGuiApplication>
 #include <QHBoxLayout>
 #include <QImage>
+#include <QInputDialog>
 #include <QLabel>
 #include <QLineEdit>
 #include <QListWidget>
@@ -557,6 +560,7 @@ namespace
 } // namespace
 
 ModernWindow::ModernWindow(bool allowScreenCapture)
+    : m_allowScreenCapture(allowScreenCapture)
 {
     registerModernFrontend();
     if (kpxcApp) {
@@ -742,8 +746,8 @@ ModernWindow::ModernWindow(bool allowScreenCapture)
     connect(autoType(), &AutoType::globalAutoTypeTriggered, this, &ModernWindow::performGlobalAutoType);
     registerGlobalAutoTypeShortcut();
 
-    connect(qApp, &QGuiApplication::focusWindowChanged, this, [this, allowScreenCapture](QWindow* window) {
-        if (!osUtils->setPreventScreenCapture(window, !allowScreenCapture) && !allowScreenCapture) {
+    connect(qApp, &QGuiApplication::focusWindowChanged, this, [this](QWindow* window) {
+        if (!osUtils->setPreventScreenCapture(window, !m_allowScreenCapture) && !m_allowScreenCapture) {
             statusBar()->showMessage(tr("Failed to block screen capture."));
         }
     });
@@ -791,6 +795,34 @@ ModernWindow::ModernWindow(bool allowScreenCapture)
 #ifdef KPXC_FEATURE_FDOSECRETS
     initFdoSecretsBridge();
 #endif
+
+    m_clipboardCountdownWidget = new QWidget(statusBar());
+    m_clipboardCountdownWidget->setObjectName(QStringLiteral("clipboardCountdownWidget"));
+    auto* clipLayout = new QHBoxLayout(m_clipboardCountdownWidget);
+    clipLayout->setContentsMargins(8, 2, 6, 2);
+    clipLayout->setSpacing(6);
+    m_clipboardCountdownLabel = new QLabel(m_clipboardCountdownWidget);
+    m_clipboardCountdownLabel->setObjectName(QStringLiteral("clipboardCountdownLabel"));
+    m_clipboardCountdownBar = new QProgressBar(m_clipboardCountdownWidget);
+    m_clipboardCountdownBar->setObjectName(QStringLiteral("clipboardCountdownBar"));
+    m_clipboardCountdownBar->setRange(0, 100);
+    m_clipboardCountdownBar->setTextVisible(false);
+    m_clipboardCountdownBar->setFixedSize(110, 8);
+    m_clipboardClearNowButton = new QPushButton(tr("Clear"), m_clipboardCountdownWidget);
+    m_clipboardClearNowButton->setObjectName(QStringLiteral("clipboardClearNowButton"));
+    clipLayout->addWidget(m_clipboardCountdownLabel);
+    clipLayout->addWidget(m_clipboardCountdownBar);
+    clipLayout->addWidget(m_clipboardClearNowButton);
+    m_clipboardCountdownWidget->setVisible(false);
+    statusBar()->addPermanentWidget(m_clipboardCountdownWidget);
+    connect(m_clipboardClearNowButton, &QPushButton::clicked, this, [] { clipboard()->clearCopiedText(); });
+    connect(clipboard(), &Clipboard::updateCountdown, this, &ModernWindow::updateClipboardCountdown);
+
+    if (config()->get(Config::GUI_AlwaysOnTop).toBool()) {
+        setWindowFlags(windowFlags() | Qt::WindowStaysOnTopHint);
+    }
+    setCompactMode(config()->get(Config::GUI_CompactMode).toBool());
+
     applyThemeStyles();
     updateThemeMenu();
     refreshRecentDatabases();
@@ -834,6 +866,8 @@ void ModernWindow::buildVaultMenu()
     m_vaultMenu->addSeparator();
     m_saveAsAction = m_vaultMenu->addAction(tr("Save database as…"), this, &ModernWindow::saveAs);
     m_saveAsAction->setObjectName(QStringLiteral("actionSaveDatabaseAs"));
+    m_saveBackupAction = m_vaultMenu->addAction(tr("Save Database Backup…"), this, &ModernWindow::saveBackup);
+    m_saveBackupAction->setObjectName(QStringLiteral("actionSaveBackup"));
     m_dbSettingsAction = m_vaultMenu->addAction(tr("Database Settings…"), this, [this] { openDatabaseSettings(0, 0); });
     m_dbSettingsAction->setObjectName(QStringLiteral("actionDatabaseSettings"));
     m_changeKeyAction = m_vaultMenu->addAction(tr("Change Master Key…"), this, [this] { openDatabaseSettings(1, 0); });
@@ -862,6 +896,10 @@ void ModernWindow::buildVaultMenu()
 #endif
 
     m_vaultMenu->addSeparator();
+#ifdef KPXC_FEATURE_UPDATES
+    m_checkUpdatesAction = m_vaultMenu->addAction(tr("Check for Updates…"), this, &ModernWindow::checkForUpdates);
+    m_checkUpdatesAction->setObjectName(QStringLiteral("actionCheckForUpdates"));
+#endif
     m_aboutAction = m_vaultMenu->addAction(tr("About KeePassXC…"), this, &ModernWindow::openAboutDialog);
     m_aboutAction->setObjectName(QStringLiteral("actionAbout"));
     m_vaultMenu->addSeparator();
@@ -1014,6 +1052,28 @@ void ModernWindow::buildThemeMenu()
     addThemeChoice(tr("Light"), QStringLiteral("light"), QStringLiteral("actionThemeLight"));
     addThemeChoice(tr("Dark"), QStringLiteral("dark"), QStringLiteral("actionThemeDark"));
     addThemeChoice(tr("Classic (Platform-native)"), QStringLiteral("classic"), QStringLiteral("actionThemeClassic"));
+
+    m_themeMenu->addSeparator();
+
+    auto* viewHeader = m_themeMenu->addAction(tr("View"));
+    viewHeader->setEnabled(false);
+
+    m_alwaysOnTopAction = m_themeMenu->addAction(tr("Always on Top"));
+    m_alwaysOnTopAction->setObjectName(QStringLiteral("actionAlwaysOnTop"));
+    m_alwaysOnTopAction->setCheckable(true);
+    connect(m_alwaysOnTopAction, &QAction::toggled, this, &ModernWindow::setAlwaysOnTop);
+
+    m_allowScreenCaptureAction = m_themeMenu->addAction(tr("Allow Screen Capture"));
+    m_allowScreenCaptureAction->setObjectName(QStringLiteral("actionAllowScreenCapture"));
+    m_allowScreenCaptureAction->setCheckable(true);
+    m_allowScreenCaptureAction->setChecked(m_allowScreenCapture);
+    m_allowScreenCaptureAction->setVisible(osUtils->canPreventScreenCapture());
+    connect(m_allowScreenCaptureAction, &QAction::toggled, this, &ModernWindow::setAllowScreenCapture);
+
+    m_compactModeAction = m_themeMenu->addAction(tr("Compact Mode"));
+    m_compactModeAction->setObjectName(QStringLiteral("actionCompactMode"));
+    m_compactModeAction->setCheckable(true);
+    connect(m_compactModeAction, &QAction::toggled, this, &ModernWindow::setCompactMode);
 }
 
 void ModernWindow::applyThemeStyles()
@@ -1039,6 +1099,9 @@ void ModernWindow::applyThemeStyles()
     if (m_searchHelpPopup && m_searchHelpPopup->styleSheet() != stylesheet) {
         m_searchHelpPopup->setStyleSheet(stylesheet);
     }
+    if (m_clipboardCountdownWidget && m_clipboardCountdownWidget->styleSheet() != stylesheet) {
+        m_clipboardCountdownWidget->setStyleSheet(stylesheet);
+    }
 }
 
 void ModernWindow::applySettingsChanges()
@@ -1052,6 +1115,7 @@ void ModernWindow::applySettingsChanges()
     }
     registerGlobalAutoTypeShortcut();
     kpxcApp->applyFontSize();
+    setCompactMode(config()->get(Config::GUI_CompactMode).toBool());
     updateThemeMenu();
     applyThemeStyles();
     updateSaveAction();
@@ -1604,6 +1668,19 @@ void ModernWindow::updateThemeMenu()
             action->setChecked(action->data().toString() == selected);
         }
     }
+    if (m_alwaysOnTopAction) {
+        const QSignalBlocker blocker(m_alwaysOnTopAction);
+        m_alwaysOnTopAction->setChecked(config()->get(Config::GUI_AlwaysOnTop).toBool());
+    }
+    if (m_allowScreenCaptureAction) {
+        const QSignalBlocker blocker(m_allowScreenCaptureAction);
+        m_allowScreenCaptureAction->setChecked(m_allowScreenCapture);
+        m_allowScreenCaptureAction->setVisible(osUtils->canPreventScreenCapture());
+    }
+    if (m_compactModeAction) {
+        const QSignalBlocker blocker(m_compactModeAction);
+        m_compactModeAction->setChecked(config()->get(Config::GUI_CompactMode).toBool());
+    }
 }
 
 void ModernWindow::updateActionIcons()
@@ -1663,6 +1740,9 @@ void ModernWindow::updateActionIcons()
 #endif
     if (m_saveAsAction) {
         m_saveAsAction->setIcon(icons()->icon(QStringLiteral("document-save")));
+    }
+    if (m_saveBackupAction) {
+        m_saveBackupAction->setIcon(icons()->icon(QStringLiteral("document-save")));
     }
     if (m_dbSettingsAction) {
         m_dbSettingsAction->setIcon(icons()->icon(QStringLiteral("database-settings")));
@@ -2021,6 +2101,7 @@ QWidget* ModernWindow::createVaultPage()
     m_sortCombo->addItem(tr("Title (Z–A)"), static_cast<int>(VaultSession::SortOrder::TitleDesc));
     m_sortCombo->addItem(tr("Modified"), static_cast<int>(VaultSession::SortOrder::ModifiedDesc));
     m_sortCombo->addItem(tr("Created"), static_cast<int>(VaultSession::SortOrder::CreatedDesc));
+    m_sortCombo->addItem(tr("Group order"), static_cast<int>(VaultSession::SortOrder::GroupOrder));
 
     filterRow->addWidget(m_filterTotpButton);
     filterRow->addWidget(m_filterUrlButton);
@@ -2036,7 +2117,8 @@ QWidget* ModernWindow::createVaultPage()
     m_entries->setContextMenuPolicy(Qt::CustomContextMenu);
     m_entries->setMouseTracking(true);
     m_entries->setEditTriggers(QAbstractItemView::NoEditTriggers);
-    m_entries->setItemDelegate(new EntryListDelegate(m_entries));
+    m_entryListDelegate = new EntryListDelegate(m_entries);
+    m_entries->setItemDelegate(m_entryListDelegate);
     listLayout->addWidget(m_entries, 1);
 
     m_detailStack = new QStackedWidget(m_splitter);
@@ -2186,6 +2268,13 @@ QWidget* ModernWindow::createVaultPage()
             if (code.valid) {
                 copySecretToClipboard(code.code, tr("One-time password copied to clipboard."));
             }
+        }
+    });
+
+    auto* copyPasswordTotpShortcut = new QShortcut(QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_T), m_splitter);
+    connect(copyPasswordTotpShortcut, &QShortcut::activated, this, [this] {
+        if (canTriggerEntryShortcut()) {
+            copyEntryPasswordTotp(m_currentEntryId);
         }
     });
 
@@ -3692,6 +3781,9 @@ void ModernWindow::updateSession(bool unlocked)
     if (m_saveAsAction) {
         m_saveAsAction->setEnabled(unlocked && m_session.canEdit() && !m_session.isBusy());
     }
+    if (m_saveBackupAction) {
+        m_saveBackupAction->setEnabled(unlocked && !m_session.isBusy());
+    }
 #ifdef KPXC_FEATURE_BROWSER
     if (m_importPasskeyAction) {
         m_importPasskeyAction->setEnabled(unlocked && m_session.canEdit() && !m_session.isBusy());
@@ -4074,9 +4166,23 @@ void ModernWindow::updateDetail()
         moreButton->setProperty("hasMenu", true);
         moreButton->setEnabled(editable);
         auto* moreMenu = new QMenu(moreButton);
+        auto* copyPasswordTotpAction =
+            moreMenu->addAction(icons()->icon(QStringLiteral("totp-copy")), tr("Copy Password + TOTP"));
+        copyPasswordTotpAction->setObjectName(QStringLiteral("actionCopyPasswordTotp"));
+        copyPasswordTotpAction->setEnabled(details.totp.valid);
+        connect(copyPasswordTotpAction, &QAction::triggered, this, [this, id] { copyEntryPasswordTotp(id); });
+        moreMenu->addSeparator();
+
         auto* duplicateAction = moreMenu->addAction(icons()->icon(QStringLiteral("entry-clone")), tr("Duplicate"));
         duplicateAction->setEnabled(editable && !details.recycled);
         connect(duplicateAction, &QAction::triggered, this, [this, id] { duplicateEntry(id); });
+
+        auto* cloneOptionsAction =
+            moreMenu->addAction(icons()->icon(QStringLiteral("entry-clone")), tr("Clone with options…"));
+        cloneOptionsAction->setObjectName(QStringLiteral("actionCloneWithOptions"));
+        cloneOptionsAction->setEnabled(editable && !details.recycled);
+        connect(cloneOptionsAction, &QAction::triggered, this, [this, id] { cloneEntryInteractive(id); });
+
         auto* moveMenu = moreMenu->addMenu(icons()->icon(QStringLiteral("folder")), tr("Move to Group"));
         moveMenu->setEnabled(editable && !details.recycled);
         if (editable && !details.recycled) {
@@ -4086,6 +4192,13 @@ void ModernWindow::updateDetail()
                     populateMoveEntryMenu(moveMenu, id, entryGroupId);
                 }
             });
+        }
+
+        auto* tagsMenu = moreMenu->addMenu(icons()->icon(QStringLiteral("tag")), tr("Tags"));
+        tagsMenu->setObjectName(QStringLiteral("menuEntryTags"));
+        tagsMenu->setEnabled(editable && !details.recycled);
+        if (editable && !details.recycled) {
+            populateTagsMenu(tagsMenu, {id});
         }
         auto* attachAction = moreMenu->addAction(icons()->icon(QStringLiteral("document-open")), tr("Attach file…"));
         attachAction->setObjectName(QStringLiteral("actionAttachFile"));
@@ -5806,6 +5919,13 @@ void ModernWindow::showEntryContextMenu(const QPoint& pos)
             });
         }
 
+        auto* tagsMenu = menu->addMenu(icons()->icon(QStringLiteral("tag")), tr("Tags"));
+        tagsMenu->setObjectName(QStringLiteral("menuEntryTags"));
+        tagsMenu->setEnabled(editable && !anyRecycled);
+        if (editable && !anyRecycled) {
+            populateTagsMenu(tagsMenu, selectedIds);
+        }
+
         if (allRecycled) {
             auto* restoreAction = menu->addAction(icons()->icon(QStringLiteral("entry-restore")),
                                                   tr("Restore %n entry(s)", "", selectedIds.size()));
@@ -5864,6 +5984,12 @@ void ModernWindow::showEntryContextMenu(const QPoint& pos)
         });
     }
 
+    auto* copyPasswordTotpAction =
+        menu->addAction(icons()->icon(QStringLiteral("totp-copy")), tr("Copy Password + TOTP"));
+    copyPasswordTotpAction->setObjectName(QStringLiteral("actionCopyPasswordTotp"));
+    copyPasswordTotpAction->setEnabled(details.totp.valid);
+    connect(copyPasswordTotpAction, &QAction::triggered, this, [this, id] { copyEntryPasswordTotp(id); });
+
     if (fieldHasValue(details, EntryAttributes::URLKey)) {
         auto* openUrl = menu->addAction(icons()->icon(QStringLiteral("web")), tr("Open URL"));
         connect(openUrl, &QAction::triggered, this, [this, id] { openEntryUrl(id); });
@@ -5886,10 +6012,39 @@ void ModernWindow::showEntryContextMenu(const QPoint& pos)
     duplicateAction->setEnabled(editable && !details.recycled);
     connect(duplicateAction, &QAction::triggered, this, [this, id] { duplicateEntry(id); });
 
+    auto* cloneOptionsAction = menu->addAction(icons()->icon(QStringLiteral("entry-clone")), tr("Clone with options…"));
+    cloneOptionsAction->setObjectName(QStringLiteral("actionCloneWithOptions"));
+    cloneOptionsAction->setEnabled(editable && !details.recycled);
+    connect(cloneOptionsAction, &QAction::triggered, this, [this, id] { cloneEntryInteractive(id); });
+
     auto* moveMenu = menu->addMenu(icons()->icon(QStringLiteral("folder")), tr("Move to Group"));
     moveMenu->setEnabled(editable && !details.recycled);
     if (editable && !details.recycled) {
         populateMoveEntryMenu(moveMenu, id, details.groupId);
+    }
+
+    if (editable && !details.recycled && canReorderInCurrentView()) {
+        auto* grp = m_session.legacyGroup(m_currentGroupId);
+        auto* ent = m_session.legacyEntry(id);
+        const int idx = (grp && ent) ? grp->entries().indexOf(ent) : -1;
+        if (idx >= 0) {
+            auto* moveUpAction = menu->addAction(icons()->icon(QStringLiteral("move-up")), tr("Move Up"));
+            moveUpAction->setObjectName(QStringLiteral("actionMoveEntryUp"));
+            moveUpAction->setEnabled(idx > 0);
+            connect(moveUpAction, &QAction::triggered, this, [this, id] { moveEntryOrder(id, true); });
+
+            auto* moveDownAction = menu->addAction(icons()->icon(QStringLiteral("move-down")), tr("Move Down"));
+            moveDownAction->setObjectName(QStringLiteral("actionMoveEntryDown"));
+            moveDownAction->setEnabled(idx + 1 < grp->entries().size());
+            connect(moveDownAction, &QAction::triggered, this, [this, id] { moveEntryOrder(id, false); });
+        }
+    }
+
+    auto* tagsMenu = menu->addMenu(icons()->icon(QStringLiteral("tag")), tr("Tags"));
+    tagsMenu->setObjectName(QStringLiteral("menuEntryTags"));
+    tagsMenu->setEnabled(editable && !details.recycled);
+    if (editable && !details.recycled) {
+        populateTagsMenu(tagsMenu, {id});
     }
 
 #ifdef KPXC_FEATURE_BROWSER
@@ -7514,3 +7669,307 @@ void ModernWindow::handleFdoBridgeUnlockRequested(DatabaseWidget* dbWidget, cons
     }
 }
 #endif
+
+bool ModernWindow::saveBackup()
+{
+    if (!m_session.isUnlocked() || m_session.isBusy()) {
+        return false;
+    }
+
+    QString defaultPath = m_path;
+    if (!QFileInfo::exists(defaultPath)) {
+        const QString defaultFileName = config()->get(Config::DefaultDatabaseFileName).toString();
+        defaultPath = QDir::toNativeSeparators(
+            FileDialog::getLastDir(QStringLiteral("db")) + QLatin1Char('/')
+            + (defaultFileName.isEmpty() ? tr("Passwords").append(QStringLiteral(".kdbx")) : defaultFileName));
+    }
+
+    auto path = fileDialog()->getSaveFileName(this,
+                                              tr("Save Database Backup"),
+                                              FileDialog::getLastDir(QStringLiteral("backup"), defaultPath),
+                                              tr("KeePass 2 Database").append(QStringLiteral(" (*.kdbx)")));
+    if (path.isEmpty()) {
+        return false;
+    }
+    if (!path.endsWith(QLatin1String(".kdbx"), Qt::CaseInsensitive)) {
+        path += QLatin1String(".kdbx");
+    }
+
+    QString error;
+    if (!m_session.saveBackup(path, &error)) {
+        statusBar()->showMessage(tr("Failed to save backup database: %1").arg(error), 5000);
+        return false;
+    }
+    FileDialog::saveLastDir(QStringLiteral("backup"), path, true);
+    updateSaveAction();
+    statusBar()->showMessage(tr("Backup saved to %1.").arg(QFileInfo(path).fileName()), 4000);
+    return true;
+}
+
+#ifdef KPXC_FEATURE_UPDATES
+void ModernWindow::checkForUpdates()
+{
+    if (m_updateCheckDialog) {
+        m_updateCheckDialog->showNormal();
+        m_updateCheckDialog->raise();
+        m_updateCheckDialog->activateWindow();
+        return;
+    }
+    m_updateCheckDialog = ClassicBridge::showUpdateCheckDialog(this);
+}
+#endif
+
+void ModernWindow::setAlwaysOnTop(bool alwaysOnTop)
+{
+    if (config()->get(Config::GUI_AlwaysOnTop).toBool() != alwaysOnTop) {
+        config()->set(Config::GUI_AlwaysOnTop, alwaysOnTop);
+        config()->sync();
+    }
+    const bool wasVisible = isVisible();
+    setWindowFlag(Qt::WindowStaysOnTopHint, alwaysOnTop);
+    if (wasVisible) {
+        show();
+    }
+    if (m_alwaysOnTopAction) {
+        const QSignalBlocker blocker(m_alwaysOnTopAction);
+        m_alwaysOnTopAction->setChecked(alwaysOnTop);
+    }
+}
+
+void ModernWindow::setAllowScreenCapture(bool allow)
+{
+    m_allowScreenCapture = allow;
+    for (auto* window : qApp->topLevelWindows()) {
+        if (window && window->isVisible()) {
+            osUtils->setPreventScreenCapture(window, !m_allowScreenCapture);
+        }
+    }
+    if (m_allowScreenCaptureAction) {
+        const QSignalBlocker blocker(m_allowScreenCaptureAction);
+        m_allowScreenCaptureAction->setChecked(m_allowScreenCapture);
+    }
+}
+
+void ModernWindow::setCompactMode(bool compact)
+{
+    if (config()->get(Config::GUI_CompactMode).toBool() != compact) {
+        config()->set(Config::GUI_CompactMode, compact);
+        config()->sync();
+    }
+    if (m_entryListDelegate) {
+        m_entryListDelegate->setCompactMode(compact);
+    }
+    if (m_entries) {
+        m_entries->setSpacing(compact ? 1 : 2);
+        if (m_entryListDelegate && m_entries->count() > 0 && m_entries->model()) {
+            emit m_entryListDelegate->sizeHintChanged(m_entries->model()->index(0, 0));
+        }
+        m_entries->doItemsLayout();
+        m_entries->viewport()->update();
+    }
+    if (m_compactModeAction) {
+        const QSignalBlocker blocker(m_compactModeAction);
+        m_compactModeAction->setChecked(compact);
+    }
+}
+
+void ModernWindow::updateClipboardCountdown(int percentage, const QString& message)
+{
+    if (!m_clipboardCountdownWidget) {
+        return;
+    }
+    if (percentage < 0) {
+        m_clipboardCountdownWidget->setVisible(false);
+        if (m_clipboardCountdownLabel) {
+            m_clipboardCountdownLabel->clear();
+        }
+        return;
+    }
+    if (m_clipboardCountdownLabel) {
+        m_clipboardCountdownLabel->setText(message);
+    }
+    if (m_clipboardCountdownBar) {
+        m_clipboardCountdownBar->setValue(std::clamp(percentage, 0, 100));
+    }
+    m_clipboardCountdownWidget->setVisible(true);
+}
+
+void ModernWindow::copyEntryPasswordTotp(const QUuid& id)
+{
+    if (!m_session.isUnlocked() || m_session.isBusy() || id.isNull()) {
+        return;
+    }
+    const auto* entry = m_session.legacyEntry(id);
+    if (!entry || !entry->hasValidTotp()) {
+        return;
+    }
+    const auto combined = entry->resolveMultiplePlaceholders(entry->password()) + entry->totp();
+    copySecretToClipboard(combined, tr("Password + TOTP copied to clipboard."));
+}
+
+void ModernWindow::cloneEntryInteractive(const QUuid& id)
+{
+    if (!m_session.isUnlocked() || !m_session.canEdit() || m_session.isBusy() || id.isNull()) {
+        return;
+    }
+    const auto* entry = m_session.legacyEntry(id);
+    if (!entry || entry->isRecycled()) {
+        return;
+    }
+    const QString entryTitle = entry->title().isEmpty() ? tr("Untitled Entry") : entry->title();
+
+    QDialog dlg(this);
+    dlg.setObjectName(QStringLiteral("cloneEntryDialog"));
+    dlg.setWindowTitle(tr("Clone Entry"));
+    dlg.setModal(true);
+    dlg.setStyleSheet(m_lastAppliedStylesheet);
+
+    auto* layout = new QVBoxLayout(&dlg);
+    layout->setContentsMargins(16, 16, 16, 16);
+    layout->setSpacing(10);
+
+    auto* subtitle = new QLabel(tr("Choose options for cloning \"%1\":").arg(entryTitle), &dlg);
+    subtitle->setWordWrap(true);
+    layout->addWidget(subtitle);
+
+    auto* renameCheck = new QCheckBox(tr("Append \"- Clone\" to title"), &dlg);
+    renameCheck->setObjectName(QStringLiteral("cloneRenameTitleCheck"));
+    renameCheck->setChecked(true);
+    layout->addWidget(renameCheck);
+
+    auto* refCheck = new QCheckBox(tr("Reference username and password from original entry"), &dlg);
+    refCheck->setObjectName(QStringLiteral("cloneRefCredentialsCheck"));
+    refCheck->setChecked(false);
+    layout->addWidget(refCheck);
+
+    auto* historyCheck = new QCheckBox(tr("Include entry history"), &dlg);
+    historyCheck->setObjectName(QStringLiteral("cloneIncludeHistoryCheck"));
+    historyCheck->setChecked(false);
+    layout->addWidget(historyCheck);
+
+    auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dlg);
+    connect(buttons, &QDialogButtonBox::accepted, &dlg, &QDialog::accept);
+    connect(buttons, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
+    layout->addWidget(buttons);
+
+    if (dlg.exec() != QDialog::Accepted) {
+        return;
+    }
+
+    VaultSession::CloneOptions options;
+    options.renameTitle = renameCheck->isChecked();
+    options.referenceCredentials = refCheck->isChecked();
+    options.includeHistory = historyCheck->isChecked();
+
+    QString error;
+    const auto clonedId = m_session.cloneEntry(id, options, &error);
+    if (clonedId.isNull()) {
+        statusBar()->showMessage(error, 5000);
+        return;
+    }
+    refreshGroups(m_currentGroupId);
+    updateEntries(clonedId);
+    updateSaveAction();
+    statusBar()->showMessage(tr("Cloned entry."), 3000);
+}
+
+bool ModernWindow::canReorderInCurrentView() const
+{
+    if (!m_session.isUnlocked() || !m_session.canEdit() || m_session.isBusy() || m_editor
+        || m_activeSmartFilter != VaultSession::SmartFilter::None || !m_activeTag.isEmpty() || m_currentGroupId.isNull()
+        || !m_search || !m_search->text().trimmed().isEmpty() || (m_filterTotpButton && m_filterTotpButton->isChecked())
+        || (m_filterUrlButton && m_filterUrlButton->isChecked())) {
+        return false;
+    }
+    const auto db = m_session.legacyDatabase();
+    const auto* grp = m_session.legacyGroup(m_currentGroupId);
+    return db && grp && grp != db->metadata()->recycleBin() && !grp->isRecycled();
+}
+
+void ModernWindow::moveEntryOrder(const QUuid& id, bool moveUp)
+{
+    if (!canReorderInCurrentView() || id.isNull()) {
+        return;
+    }
+    QString error;
+    if (!m_session.moveEntryOrder(id, moveUp, &error)) {
+        if (!error.isEmpty()) {
+            statusBar()->showMessage(error, 5000);
+        }
+        return;
+    }
+    if (m_sortCombo) {
+        const int idx = m_sortCombo->findData(static_cast<int>(VaultSession::SortOrder::GroupOrder));
+        if (idx >= 0) {
+            const QSignalBlocker blocker(m_sortCombo);
+            m_sortCombo->setCurrentIndex(idx);
+        }
+    }
+    updateEntries(id);
+    updateSaveAction();
+}
+
+void ModernWindow::populateTagsMenu(QMenu* menu, const QList<QUuid>& entryIds)
+{
+    if (!menu || entryIds.isEmpty() || !m_session.isUnlocked()) {
+        return;
+    }
+
+    auto allTags = m_session.tags();
+    std::sort(allTags.begin(), allTags.end(), [](const QString& a, const QString& b) {
+        return QString::compare(a, b, Qt::CaseInsensitive) < 0;
+    });
+
+    for (const auto& tag : allTags) {
+        bool allHave = true;
+        bool anyEligible = false;
+        for (const auto& id : entryIds) {
+            const auto* raw = m_session.legacyEntry(id);
+            if (!raw || raw->isRecycled()) {
+                continue;
+            }
+            anyEligible = true;
+            if (!raw->tagList().contains(tag)) {
+                allHave = false;
+                break;
+            }
+        }
+        auto* tagAction = menu->addAction(tag);
+        tagAction->setObjectName(QStringLiteral("actionTag_%1").arg(tag));
+        tagAction->setCheckable(true);
+        tagAction->setChecked(anyEligible && allHave);
+        connect(tagAction, &QAction::toggled, this, [this, entryIds, tag](bool checked) {
+            applyTagToEntries(entryIds, tag, checked);
+        });
+    }
+
+    if (!allTags.isEmpty()) {
+        menu->addSeparator();
+    }
+    auto* newTagAction = menu->addAction(icons()->icon(QStringLiteral("tag")), tr("New Tag…"));
+    newTagAction->setObjectName(QStringLiteral("actionEntryNewTag"));
+    connect(newTagAction, &QAction::triggered, this, [this, entryIds] {
+        bool ok = false;
+        const auto tag =
+            QInputDialog::getText(this, tr("New Tag"), tr("Tag name:"), QLineEdit::Normal, {}, &ok).trimmed();
+        if (ok && !tag.isEmpty()) {
+            applyTagToEntries(entryIds, tag, true);
+        }
+    });
+}
+
+void ModernWindow::applyTagToEntries(const QList<QUuid>& entryIds, const QString& tag, bool enabled)
+{
+    QString error;
+    if (!m_session.setTagForEntries(entryIds, tag, enabled, &error)) {
+        if (!error.isEmpty()) {
+            statusBar()->showMessage(error, 5000);
+        }
+        return;
+    }
+    refreshGroups(m_currentGroupId);
+    updateEntries(m_currentEntryId);
+    updateDetail();
+    updateSaveAction();
+    statusBar()->showMessage(enabled ? tr("Added tag \"%1\".").arg(tag) : tr("Removed tag \"%1\".").arg(tag), 3000);
+}
