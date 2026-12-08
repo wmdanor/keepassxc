@@ -30,6 +30,9 @@
 #include "gui/ApplicationSettingsWidget.h"
 #include "gui/DatabaseOpenWidget.h"
 #include "gui/FileDialog.h"
+#ifdef KPXC_FEATURE_NETWORK
+#include "gui/IconDownloaderDialog.h"
+#endif
 #include "gui/Icons.h"
 #include "gui/MergeDialog.h"
 #include "gui/MessageBox.h"
@@ -594,4 +597,28 @@ namespace ClassicBridge
         dialog->setAttribute(Qt::WA_DeleteOnClose);
         return dialog;
     }
+
+#ifdef KPXC_FEATURE_NETWORK
+    bool downloadFaviconsForEntries(QWidget* parent,
+                                    const QSharedPointer<Database>& db,
+                                    const QList<Entry*>& entries,
+                                    std::function<void()> onFinished,
+                                    bool force)
+    {
+        if (!db || entries.isEmpty()) {
+            return false;
+        }
+        auto* dlg = new IconDownloaderDialog(parent);
+        dlg->setAttribute(Qt::WA_DeleteOnClose);
+        if (onFinished) {
+            QObject::connect(dlg, &QDialog::finished, dlg, [onFinished](int) { onFinished(); });
+        }
+        dlg->downloadFavicons(db, entries, force);
+        if (!dlg->isVisible()) {
+            dlg->deleteLater();
+            return false;
+        }
+        return true;
+    }
+#endif
 } // namespace ClassicBridge

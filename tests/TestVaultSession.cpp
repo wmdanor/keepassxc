@@ -81,6 +81,7 @@ private slots:
     void testPasswordStrengthCacheAndAsyncSnapshot();
     void testBatchEntryOperations();
     void testEntryAdvancedSettings();
+    void testGroupAdvancedOperations();
 
 private:
     QTemporaryDir m_dir;
@@ -2010,6 +2011,92 @@ void TestVaultSession::testEntryAdvancedSettings()
     const auto afterPkRemove = session.details(entryId);
     QVERIFY(!afterPkRemove.passkey.present);
     QVERIFY(afterPkRemove.passkey.relyingParty.isEmpty());
+}
+
+void TestVaultSession::testGroupAdvancedOperations()
+{
+    const auto path = m_dir.filePath(QStringLiteral("group-advanced.kdbx"));
+    {
+        Database db;
+        QVERIFY(db.setKey(m_key));
+        db.metadata()->customData()->set(CustomData::BrowserKeyPrefix + QStringLiteral("WorkBrowser"),
+                                         QStringLiteral("abc"));
+        QString err;
+        QVERIFY2(db.saveAs(path, Database::Atomic, {}, &err), qPrintable(err));
+    }
+
+    VaultSession session;
+    QString error;
+    QVERIFY2(session.unlock(path, QStringLiteral("disposable"), {}, &error), qPrintable(error));
+
+    QCOMPARE(session.browserKeys(), QStringList{QStringLiteral("WorkBrowser")});
+
+    const auto rootId = session.defaultCreateGroup();
+    const auto alphaId = session.createGroup(rootId, {QStringLiteral("Alpha"), QStringLiteral("Main notes")}, &error);
+    QVERIFY(!alphaId.isNull());
+    const auto gammaId = session.createGroup(alphaId, {QStringLiteral("Gamma"), {}}, &error);
+    const auto betaId = session.createGroup(alphaId, {QStringLiteral("Beta"), {}}, &error);
+    QVERIFY(!gammaId.isNull() && !betaId.isNull());
+
+    VaultSession::EntryEdit entryEdit;
+    entryEdit.standardFields.insert(EntryAttributes::TitleKey, QStringLiteral("Inside Alpha"));
+    const auto entryId = session.createEntry(alphaId, entryEdit, &error);
+    QVERIFY(!entryId.isNull());
+
+    VaultSession::GroupEdit groupEdit;
+    groupEdit.name = QStringLiteral("Alpha");
+    groupEdit.notes = QStringLiteral("Updated notes");
+    groupEdit.expires = true;
+    groupEdit.expiryTime = QDateTime(QDate(2030, 5, 1), QTime(12, 0), Qt::UTC).toLocalTime();
+    groupEdit.searchingEnabled = 2; // Disable
+    groupEdit.autoTypeEnabled = 1; // Enable
+    groupEdit.defaultAutoTypeSequence = QStringLiteral("{PASSWORD}{ENTER}");
+    groupEdit.browserHideEntries = 1;
+    groupEdit.browserSkipAutoSubmit = 1;
+    groupEdit.browserOnlyHttpAuth = 2;
+    groupEdit.browserNotHttpAuth = 1;
+    groupEdit.browserOmitWww = 1;
+    groupEdit.updateBrowserRestrictKey = true;
+    groupEdit.browserRestrictKey = QStringLiteral("WorkBrowser");
+    QVERIFY2(session.updateGroup(alphaId, groupEdit, &error), qPrintable(error));
+
+    const auto details = session.groupDetails(alphaId);
+    QVERIFY(details.expires);
+    QCOMPARE(details.searchingEnabled, 2);
+    QCOMPARE(details.autoTypeEnabled, 1);
+    QCOMPARE(details.defaultAutoTypeSequence, QStringLiteral("{PASSWORD}{ENTER}"));
+    QCOMPARE(details.browserHideEntries, 1);
+    QCOMPARE(details.browserSkipAutoSubmit, 1);
+    QCOMPARE(details.browserOnlyHttpAuth, 2);
+    QCOMPARE(details.browserNotHttpAuth, 1);
+    QCOMPARE(details.browserOmitWww, 1);
+    QVERIFY(details.browserRestrictKey.has_value());
+    QCOMPARE(*details.browserRestrictKey, QStringLiteral("WorkBrowser"));
+
+    const auto* betaRaw = session.legacyGroup(betaId);
+    QVERIFY(betaRaw);
+    QVERIFY(!betaRaw->resolveSearchingEnabled());
+    QCOMPARE(betaRaw->resolveCustomDataString(QStringLiteral("BrowserRestrictKey")), QStringLiteral("WorkBrowser"));
+
+    // Sort subgroups A-Z then Z-A
+    QVERIFY2(session.sortSubgroups(alphaId, false, &error), qPrintable(error));
+    const auto* alphaRaw = session.legacyGroup(alphaId);
+    QCOMPARE(alphaRaw->children().size(), 2);
+    QCOMPARE(alphaRaw->children().at(0)->name(), QStringLiteral("Beta"));
+    QCOMPARE(alphaRaw->children().at(1)->name(), QStringLiteral("Gamma"));
+
+    QVERIFY2(session.sortSubgroups(alphaId, true, &error), qPrintable(error));
+    QCOMPARE(alphaRaw->children().at(0)->name(), QStringLiteral("Gamma"));
+    QCOMPARE(alphaRaw->children().at(1)->name(), QStringLiteral("Beta"));
+
+    // Clone Group copies entries and subgroups with "- Clone" name
+    const auto clonedId = session.cloneGroup(alphaId, &error);
+    QVERIFY2(!clonedId.isNull(), qPrintable(error));
+    const auto* clonedRaw = session.legacyGroup(clonedId);
+    QVERIFY(clonedRaw);
+    QCOMPARE(clonedRaw->name(), QStringLiteral("Alpha - Clone"));
+    QCOMPARE(clonedRaw->entries().size(), 1);
+    QCOMPARE(clonedRaw->children().size(), 2);
 }
 
 #include "TestVaultSession.moc"

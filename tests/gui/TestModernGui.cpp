@@ -90,6 +90,7 @@
 #include <QSpinBox>
 #include <QSplitter>
 #include <QStackedWidget>
+#include <QTabWidget>
 #include <QTemporaryDir>
 #include <QTest>
 #include <QTextStream>
@@ -289,6 +290,7 @@ private slots:
     void testBatchSelectionAndPerEntrySshKeyCard();
     void testModernAutoTypeQuickDialog();
     void testEntryAdvancedEditorsAndPasskeyActions();
+    void testGroupAdvancedDialogAndActions();
 
 private:
     QString createDisposableVault(const QString& filename, QUuid* entryUuid = nullptr);
@@ -3136,6 +3138,172 @@ void TestModernGui::testEntryAdvancedEditorsAndPasskeyActions()
     QTRY_VERIFY(removeConfirmed);
     QTRY_VERIFY(m_window->findChild<QWidget*>(QStringLiteral("detailPasskeyCard")) == nullptr);
 #endif
+}
+
+void TestModernGui::testGroupAdvancedDialogAndActions()
+{
+    const auto path = m_dir.filePath(QStringLiteral("group-adv-gui.kdbx"));
+    {
+        Database db;
+        QVERIFY(db.setKey(m_key));
+
+        auto* work = new Group();
+        work->setUuid(QUuid::createUuid());
+        work->setName(QStringLiteral("Work"));
+        work->setParent(db.rootGroup());
+
+        auto* zebra = new Group();
+        zebra->setUuid(QUuid::createUuid());
+        zebra->setName(QStringLiteral("Zebra"));
+        zebra->setParent(work);
+
+        auto* alpha = new Group();
+        alpha->setUuid(QUuid::createUuid());
+        alpha->setName(QStringLiteral("Alpha"));
+        alpha->setParent(work);
+
+        auto* entry = new Entry();
+        entry->setUuid(QUuid::createUuid());
+        entry->setTitle(QStringLiteral("Work Item"));
+        entry->setGroup(work);
+
+        QString err;
+        QVERIFY2(db.saveAs(path, Database::Atomic, {}, &err), qPrintable(err));
+    }
+
+    m_window->openDatabase(path, QStringLiteral("disposable"));
+    auto* pages = m_window->findChild<QStackedWidget*>();
+    auto* groups = m_window->findChild<QTreeWidget*>(QStringLiteral("groupTree"));
+    QVERIFY(pages && groups);
+    QTRY_COMPARE(pages->currentIndex(), 1);
+
+    auto openContextMenuForGroup = [&](const QString& groupName) -> QMenu* {
+        groups->expandAll();
+        auto* item = findSidebarItem(groups, groupName);
+        if (!item) {
+            return nullptr;
+        }
+        groups->scrollToItem(item);
+        QApplication::processEvents();
+        const auto rect = groups->visualItemRect(item);
+        if (rect.isEmpty()) {
+            return nullptr;
+        }
+        emit groups->customContextMenuRequested(rect.center());
+        return groups->findChild<QMenu*>(QStringLiteral("groupContextMenu"));
+    };
+
+    // 1. Verify Group Edit dialog tabs (General, Browser, KeeShare) and save overrides
+    QPointer<QMenu> menu = openContextMenuForGroup(QStringLiteral("Work"));
+    QVERIFY(menu);
+    auto* editAction = menu->findChild<QAction*>(QStringLiteral("actionEditGroup"));
+    auto* cloneAction = menu->findChild<QAction*>(QStringLiteral("actionCloneGroup"));
+    auto* sortAscAction = menu->findChild<QAction*>(QStringLiteral("actionSortSubgroupsAsc"));
+    auto* sortDescAction = menu->findChild<QAction*>(QStringLiteral("actionSortSubgroupsDesc"));
+    QVERIFY(editAction && cloneAction && sortAscAction && sortDescAction);
+    QVERIFY(editAction->isEnabled() && cloneAction->isEnabled() && sortAscAction->isEnabled()
+            && sortDescAction->isEnabled());
+#ifdef KPXC_FEATURE_NETWORK
+    auto* faviconsAction = menu->findChild<QAction*>(QStringLiteral("actionGroupDownloadFavicons"));
+    QVERIFY(faviconsAction && faviconsAction->isEnabled());
+#endif
+
+    bool editHandled = false;
+    handleNextModalDialog([&editHandled](QDialog* dlg) {
+        editHandled = true;
+        QCOMPARE(dlg->objectName(), QStringLiteral("groupEditDialog"));
+        auto* tabs = dlg->findChild<QTabWidget*>(QStringLiteral("groupEditTabs"));
+        QVERIFY(tabs);
+#ifdef KPXC_FEATURE_BROWSER
+        QVERIFY(tabs->count() >= 3);
+#else
+        QVERIFY(tabs->count() >= 2);
+#endif
+        QVERIFY(dlg->findChild<QWidget*>(QStringLiteral("groupEditKeeShareWidget")) != nullptr);
+
+        auto* expireCheck = dlg->findChild<QCheckBox*>(QStringLiteral("groupExpireCheck"));
+        auto* searchCombo = dlg->findChild<QComboBox*>(QStringLiteral("groupSearchCombo"));
+        auto* autoTypeCombo = dlg->findChild<QComboBox*>(QStringLiteral("groupAutoTypeCombo"));
+        auto* seqCheck = dlg->findChild<QCheckBox*>(QStringLiteral("groupAutoTypeSeqCustomCheck"));
+        auto* seqEdit = dlg->findChild<QLineEdit*>(QStringLiteral("groupAutoTypeSeqEdit"));
+        auto* saveBtn = dlg->findChild<QPushButton*>(QStringLiteral("groupSaveButton"));
+        QVERIFY(expireCheck && searchCombo && autoTypeCombo && seqCheck && seqEdit && saveBtn);
+
+        expireCheck->setChecked(true);
+        searchCombo->setCurrentIndex(2); // Disable
+        autoTypeCombo->setCurrentIndex(1); // Enable
+        seqCheck->setChecked(true);
+        seqEdit->setText(QStringLiteral("{PASSWORD}{ENTER}"));
+
+#ifdef KPXC_FEATURE_BROWSER
+        auto* browserHideCombo = dlg->findChild<QComboBox*>(QStringLiteral("groupBrowserHideCombo"));
+        QVERIFY(browserHideCombo);
+        browserHideCombo->setCurrentIndex(1); // Enable
+#endif
+        saveBtn->click();
+    });
+    menu->close();
+    editAction->trigger();
+    QTRY_VERIFY(editHandled);
+
+    // Re-open Edit Group dialog and verify persisted values
+    menu = openContextMenuForGroup(QStringLiteral("Work"));
+    QVERIFY(menu);
+    editAction = menu->findChild<QAction*>(QStringLiteral("actionEditGroup"));
+    QVERIFY(editAction);
+    bool verifyHandled = false;
+    handleNextModalDialog([&verifyHandled](QDialog* dlg) {
+        verifyHandled = true;
+        QVERIFY(dlg->findChild<QCheckBox*>(QStringLiteral("groupExpireCheck"))->isChecked());
+        QCOMPARE(dlg->findChild<QComboBox*>(QStringLiteral("groupSearchCombo"))->currentIndex(), 2);
+        QCOMPARE(dlg->findChild<QComboBox*>(QStringLiteral("groupAutoTypeCombo"))->currentIndex(), 1);
+        QVERIFY(dlg->findChild<QCheckBox*>(QStringLiteral("groupAutoTypeSeqCustomCheck"))->isChecked());
+        QCOMPARE(dlg->findChild<QLineEdit*>(QStringLiteral("groupAutoTypeSeqEdit"))->text(),
+                 QStringLiteral("{PASSWORD}{ENTER}"));
+#ifdef KPXC_FEATURE_BROWSER
+        QCOMPARE(dlg->findChild<QComboBox*>(QStringLiteral("groupBrowserHideCombo"))->currentIndex(), 1);
+#endif
+        dlg->findChild<QPushButton*>(QStringLiteral("groupCancelButton"))->click();
+    });
+    menu->close();
+    editAction->trigger();
+    QTRY_VERIFY(verifyHandled);
+
+    // 2. Sort subgroups Asc ("Alpha" < "Zebra") then Desc ("Zebra" > "Alpha")
+    menu = openContextMenuForGroup(QStringLiteral("Work"));
+    QVERIFY(menu);
+    sortAscAction = menu->findChild<QAction*>(QStringLiteral("actionSortSubgroupsAsc"));
+    QVERIFY(sortAscAction);
+    menu->close();
+    sortAscAction->trigger();
+    QApplication::processEvents();
+
+    auto* workItem = findSidebarItem(groups, QStringLiteral("Work"));
+    QVERIFY(workItem && workItem->childCount() == 2);
+    QCOMPARE(workItem->child(0)->text(0), QStringLiteral("Alpha"));
+    QCOMPARE(workItem->child(1)->text(0), QStringLiteral("Zebra"));
+
+    menu = openContextMenuForGroup(QStringLiteral("Work"));
+    QVERIFY(menu);
+    sortDescAction = menu->findChild<QAction*>(QStringLiteral("actionSortSubgroupsDesc"));
+    QVERIFY(sortDescAction);
+    menu->close();
+    sortDescAction->trigger();
+    QApplication::processEvents();
+
+    workItem = findSidebarItem(groups, QStringLiteral("Work"));
+    QVERIFY(workItem && workItem->childCount() == 2);
+    QCOMPARE(workItem->child(0)->text(0), QStringLiteral("Zebra"));
+    QCOMPARE(workItem->child(1)->text(0), QStringLiteral("Alpha"));
+
+    // 3. Clone Group creates "Work - Clone"
+    menu = openContextMenuForGroup(QStringLiteral("Work"));
+    QVERIFY(menu);
+    cloneAction = menu->findChild<QAction*>(QStringLiteral("actionCloneGroup"));
+    QVERIFY(cloneAction);
+    menu->close();
+    cloneAction->trigger();
+    QTRY_VERIFY(findSidebarItem(groups, QStringLiteral("Work - Clone")) != nullptr);
 }
 
 #include "TestModernGui.moc"

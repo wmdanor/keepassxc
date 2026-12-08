@@ -35,6 +35,7 @@
 class ChallengeResponseKey;
 class Database;
 class Entry;
+class Group;
 
 class VaultSession : public QObject
 {
@@ -56,14 +57,62 @@ public:
         bool isRecycled = false;
         bool canDelete = false;
         bool canRestore = false;
+
+        int searchingEnabled = 0; // Group::TriState
+        int autoTypeEnabled = 0; // Group::TriState
+        bool parentSearchingResolved = true;
+        bool parentAutoTypeResolved = true;
+        QString defaultAutoTypeSequence;
+        QString effectiveAutoTypeSequence;
+        QString parentEffectiveAutoTypeSequence;
+        bool expires = false;
+        QDateTime expiryTime;
+
+        int browserHideEntries = 0;
+        int browserSkipAutoSubmit = 0;
+        int browserOnlyHttpAuth = 0;
+        int browserNotHttpAuth = 0;
+        int browserOmitWww = 0;
+        bool parentBrowserHideResolved = false;
+        bool parentBrowserSkipAutoSubmitResolved = false;
+        bool parentBrowserOnlyHttpAuthResolved = false;
+        bool parentBrowserNotHttpAuthResolved = false;
+        bool parentBrowserOmitWwwResolved = false;
+        std::optional<QString> browserRestrictKey;
+        QString parentBrowserRestrictKey;
     };
 
     struct GroupEdit
     {
+        GroupEdit() = default;
+        GroupEdit(QString name_,
+                  QString notes_ = {},
+                  std::optional<int> iconNumber_ = std::nullopt,
+                  std::optional<QUuid> iconUuid_ = std::nullopt)
+            : name(std::move(name_))
+            , notes(std::move(notes_))
+            , iconNumber(iconNumber_)
+            , iconUuid(iconUuid_)
+        {
+        }
+
         QString name;
         QString notes;
         std::optional<int> iconNumber;
         std::optional<QUuid> iconUuid;
+        std::optional<int> searchingEnabled;
+        std::optional<int> autoTypeEnabled;
+        std::optional<QString> defaultAutoTypeSequence;
+        std::optional<bool> expires;
+        std::optional<QDateTime> expiryTime;
+
+        std::optional<int> browserHideEntries;
+        std::optional<int> browserSkipAutoSubmit;
+        std::optional<int> browserOnlyHttpAuth;
+        std::optional<int> browserNotHttpAuth;
+        std::optional<int> browserOmitWww;
+        bool updateBrowserRestrictKey = false;
+        std::optional<QString> browserRestrictKey;
     };
 
     struct EntryItem
@@ -412,11 +461,15 @@ public:
     /// Internal bridge returning the live Database for staged Classic dialogs.
     QSharedPointer<Database> legacyDatabase() const;
     Entry* legacyEntry(const QUuid& id) const;
+    Group* legacyGroup(const QUuid& groupId) const;
 
     QList<GroupItem> groups() const;
     GroupItem groupDetails(const QUuid& groupId) const;
+    QStringList browserKeys() const;
     QUuid createGroup(const QUuid& parentGroupId, const GroupEdit& edit, QString* error);
     bool updateGroup(const QUuid& groupId, const GroupEdit& edit, QString* error);
+    QUuid cloneGroup(const QUuid& groupId, QString* error = nullptr);
+    bool sortSubgroups(const QUuid& groupId, bool reverse, QString* error = nullptr);
     bool moveGroup(const QUuid& groupId, const QUuid& targetParentId, QString* error);
     bool recycleGroup(const QUuid& groupId, QString* error);
     bool restoreGroup(const QUuid& groupId, QString* error);

@@ -30,6 +30,7 @@
 #endif
 #include "core/AsyncTask.h"
 #include "core/Config.h"
+#include "core/CustomData.h"
 #include "core/Database.h"
 #include "core/Entry.h"
 #include "core/EntryAttributes.h"
@@ -47,6 +48,7 @@
 #include "gui/osutils/OSUtils.h"
 #include "gui/osutils/ScreenLockListener.h"
 #include "keeshare/KeeShare.h"
+#include "keeshare/group/EditGroupWidgetKeeShare.h"
 #include "keys/ChallengeResponseKey.h"
 #include "qrcode/QrCode.h"
 #ifdef KPXC_FEATURE_SSHAGENT
@@ -63,6 +65,7 @@
 #include <QCheckBox>
 #include <QCloseEvent>
 #include <QComboBox>
+#include <QDateTimeEdit>
 #include <QDesktopServices>
 #include <QDialog>
 #include <QDir>
@@ -105,6 +108,7 @@
 #include <QStringDecoder>
 #include <QStyle>
 #include <QStyleOption>
+#include <QTabWidget>
 #include <QTextEdit>
 #include <QTextLayout>
 #include <QTextOption>
@@ -6164,10 +6168,16 @@ void ModernWindow::editGroupInteractive(const QUuid& groupId)
         return;
     }
 
+    QScopedPointer<Group> keeShareTempGroup;
+    auto* rawGroup = m_session.legacyGroup(groupId);
+    if (rawGroup) {
+        keeShareTempGroup.reset(rawGroup->clone(Entry::CloneNoFlags, Group::CloneNoFlags));
+    }
+
     QDialog dlg(this);
     dlg.setObjectName(QStringLiteral("groupEditDialog"));
     dlg.setWindowTitle(tr("Edit Group"));
-    dlg.setMinimumWidth(380);
+    dlg.setMinimumWidth(460);
     dlg.setStyleSheet(ModernTheme::buildStylesheet(ModernTheme::colors(palette())));
 
     auto* layout = new QVBoxLayout(&dlg);
@@ -6175,24 +6185,38 @@ void ModernWindow::editGroupInteractive(const QUuid& groupId)
     layout->setSpacing(12);
     layout->addWidget(label(tr("Edit Group"), &dlg, QStringLiteral("entryTitle")));
 
-    auto* form = new QFormLayout;
-    form->setRowWrapPolicy(QFormLayout::WrapAllRows);
-    form->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
+    auto* tabs = new QTabWidget(&dlg);
+    tabs->setObjectName(QStringLiteral("groupEditTabs"));
+    layout->addWidget(tabs, 1);
 
-    auto* nameEdit = new QLineEdit(group.name, &dlg);
+    const auto populateTriStateCombo = [](QComboBox* combo, bool parentResolved) {
+        const QString inheritChoice = parentResolved ? tr("Enable") : tr("Disable");
+        combo->addItem(tr("Inherit from parent group (%1)").arg(inheritChoice));
+        combo->addItem(tr("Enable"));
+        combo->addItem(tr("Disable"));
+    };
+
+    // Tab 1: General (Name, Icon, Notes, Expiry, Search, Auto-Type overrides)
+    auto* generalTab = new QWidget(tabs);
+    auto* generalForm = new QFormLayout(generalTab);
+    generalForm->setRowWrapPolicy(QFormLayout::WrapAllRows);
+    generalForm->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
+    generalForm->setSpacing(8);
+
+    auto* nameEdit = new QLineEdit(group.name, generalTab);
     nameEdit->setObjectName(QStringLiteral("groupNameEdit"));
-    form->addRow(label(tr("Name"), &dlg, QStringLiteral("fieldLabel")), nameEdit);
+    generalForm->addRow(label(tr("Name"), generalTab, QStringLiteral("fieldLabel")), nameEdit);
 
     bool iconModified = false;
     int selectedIconNumber = group.iconNumber;
     QUuid selectedIconUuid = group.iconUuid;
     auto* iconRow = new QHBoxLayout;
     iconRow->setSpacing(8);
-    auto* iconPreview = new QLabel(&dlg);
+    auto* iconPreview = new QLabel(generalTab);
     iconPreview->setObjectName(QStringLiteral("groupIconPreview"));
     iconPreview->setFixedSize(28, 28);
     iconPreview->setAlignment(Qt::AlignCenter);
-    auto* iconPickButton = new QPushButton(tr("Choose Icon…"), &dlg);
+    auto* iconPickButton = new QPushButton(tr("Choose Icon…"), generalTab);
     iconPickButton->setObjectName(QStringLiteral("groupIconPickerButton"));
     iconPickButton->setProperty("role", QStringLiteral("subtleAction"));
     const auto updateIconPreview = [&]() {
@@ -6217,13 +6241,136 @@ void ModernWindow::editGroupInteractive(const QUuid& groupId)
     iconRow->addWidget(iconPreview);
     iconRow->addWidget(iconPickButton);
     iconRow->addStretch();
-    form->addRow(label(tr("Icon"), &dlg, QStringLiteral("fieldLabel")), iconRow);
+    generalForm->addRow(label(tr("Icon"), generalTab, QStringLiteral("fieldLabel")), iconRow);
 
-    auto* notesEdit = new QPlainTextEdit(group.notes, &dlg);
+    auto* notesEdit = new QPlainTextEdit(group.notes, generalTab);
     notesEdit->setObjectName(QStringLiteral("groupNotesEdit"));
-    notesEdit->setFixedHeight(84);
-    form->addRow(label(tr("Notes"), &dlg, QStringLiteral("fieldLabel")), notesEdit);
-    layout->addLayout(form);
+    notesEdit->setFixedHeight(72);
+    generalForm->addRow(label(tr("Notes"), generalTab, QStringLiteral("fieldLabel")), notesEdit);
+
+    auto* expireRow = new QHBoxLayout;
+    expireRow->setSpacing(8);
+    auto* expireCheck = new QCheckBox(tr("Expires"), generalTab);
+    expireCheck->setObjectName(QStringLiteral("groupExpireCheck"));
+    expireCheck->setChecked(group.expires);
+    auto* expiryEdit = new QDateTimeEdit(
+        group.expiryTime.isValid() ? group.expiryTime : QDateTime::currentDateTime().addYears(1), generalTab);
+    expiryEdit->setObjectName(QStringLiteral("groupExpiryEdit"));
+    expiryEdit->setCalendarPopup(true);
+    expiryEdit->setEnabled(group.expires);
+    connect(expireCheck, &QCheckBox::toggled, expiryEdit, &QWidget::setEnabled);
+    expireRow->addWidget(expireCheck);
+    expireRow->addWidget(expiryEdit, 1);
+    generalForm->addRow(label(tr("Expiry"), generalTab, QStringLiteral("fieldLabel")), expireRow);
+
+    auto* searchCombo = new QComboBox(generalTab);
+    searchCombo->setObjectName(QStringLiteral("groupSearchCombo"));
+    populateTriStateCombo(searchCombo, group.parentSearchingResolved);
+    searchCombo->setCurrentIndex(qBound(0, group.searchingEnabled, 2));
+    generalForm->addRow(label(tr("Searching"), generalTab, QStringLiteral("fieldLabel")), searchCombo);
+
+    auto* autoTypeCombo = new QComboBox(generalTab);
+    autoTypeCombo->setObjectName(QStringLiteral("groupAutoTypeCombo"));
+    populateTriStateCombo(autoTypeCombo, group.parentAutoTypeResolved);
+    autoTypeCombo->setCurrentIndex(qBound(0, group.autoTypeEnabled, 2));
+    generalForm->addRow(label(tr("Auto-Type"), generalTab, QStringLiteral("fieldLabel")), autoTypeCombo);
+
+    auto* autoTypeSeqCustomCheck = new QCheckBox(tr("Override default Auto-Type sequence"), generalTab);
+    autoTypeSeqCustomCheck->setObjectName(QStringLiteral("groupAutoTypeSeqCustomCheck"));
+    const bool hasCustomSeq = !group.defaultAutoTypeSequence.isEmpty();
+    autoTypeSeqCustomCheck->setChecked(hasCustomSeq);
+
+    auto* autoTypeSeqEdit =
+        new QLineEdit(hasCustomSeq ? group.defaultAutoTypeSequence : group.effectiveAutoTypeSequence, generalTab);
+    autoTypeSeqEdit->setObjectName(QStringLiteral("groupAutoTypeSeqEdit"));
+    autoTypeSeqEdit->setFont(QFontDatabase::systemFont(QFontDatabase::FixedFont));
+    autoTypeSeqEdit->setEnabled(hasCustomSeq);
+    connect(autoTypeSeqCustomCheck, &QCheckBox::toggled, generalTab, [&](bool checked) {
+        autoTypeSeqEdit->setEnabled(checked);
+        if (!checked) {
+            autoTypeSeqEdit->setText(group.parentEffectiveAutoTypeSequence);
+        }
+    });
+    generalForm->addRow(autoTypeSeqCustomCheck);
+    generalForm->addRow(autoTypeSeqEdit);
+
+    tabs->addTab(generalTab, icons()->icon(QStringLiteral("document-edit")), tr("General"));
+
+#ifdef KPXC_FEATURE_BROWSER
+    // Tab 2: Browser Integration overrides
+    auto* browserTab = new QWidget(tabs);
+    auto* browserForm = new QFormLayout(browserTab);
+    browserForm->setRowWrapPolicy(QFormLayout::WrapAllRows);
+    browserForm->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
+    browserForm->setSpacing(8);
+
+    auto* browserHideCombo = new QComboBox(browserTab);
+    browserHideCombo->setObjectName(QStringLiteral("groupBrowserHideCombo"));
+    populateTriStateCombo(browserHideCombo, group.parentBrowserHideResolved);
+    browserHideCombo->setCurrentIndex(qBound(0, group.browserHideEntries, 2));
+    browserForm->addRow(label(tr("Hide entries in browser"), browserTab, QStringLiteral("fieldLabel")),
+                        browserHideCombo);
+
+    auto* browserSkipCombo = new QComboBox(browserTab);
+    browserSkipCombo->setObjectName(QStringLiteral("groupBrowserSkipAutoSubmitCombo"));
+    populateTriStateCombo(browserSkipCombo, group.parentBrowserSkipAutoSubmitResolved);
+    browserSkipCombo->setCurrentIndex(qBound(0, group.browserSkipAutoSubmit, 2));
+    browserForm->addRow(label(tr("Skip auto-submit for entries"), browserTab, QStringLiteral("fieldLabel")),
+                        browserSkipCombo);
+
+    auto* browserOnlyHttpCombo = new QComboBox(browserTab);
+    browserOnlyHttpCombo->setObjectName(QStringLiteral("groupBrowserOnlyHttpAuthCombo"));
+    populateTriStateCombo(browserOnlyHttpCombo, group.parentBrowserOnlyHttpAuthResolved);
+    browserOnlyHttpCombo->setCurrentIndex(qBound(0, group.browserOnlyHttpAuth, 2));
+    browserForm->addRow(label(tr("Only return entries for HTTP Auth"), browserTab, QStringLiteral("fieldLabel")),
+                        browserOnlyHttpCombo);
+
+    auto* browserNotHttpCombo = new QComboBox(browserTab);
+    browserNotHttpCombo->setObjectName(QStringLiteral("groupBrowserNotHttpAuthCombo"));
+    populateTriStateCombo(browserNotHttpCombo, group.parentBrowserNotHttpAuthResolved);
+    browserNotHttpCombo->setCurrentIndex(qBound(0, group.browserNotHttpAuth, 2));
+    browserForm->addRow(label(tr("Exclude entries from HTTP Auth"), browserTab, QStringLiteral("fieldLabel")),
+                        browserNotHttpCombo);
+
+    auto* browserOmitWwwCombo = new QComboBox(browserTab);
+    browserOmitWwwCombo->setObjectName(QStringLiteral("groupBrowserOmitWwwCombo"));
+    populateTriStateCombo(browserOmitWwwCombo, group.parentBrowserOmitWwwResolved);
+    browserOmitWwwCombo->setCurrentIndex(qBound(0, group.browserOmitWww, 2));
+    browserForm->addRow(label(tr("Omit www. subdomain"), browserTab, QStringLiteral("fieldLabel")),
+                        browserOmitWwwCombo);
+
+    auto* browserRestrictKeyCombo = new QComboBox(browserTab);
+    browserRestrictKeyCombo->setObjectName(QStringLiteral("groupBrowserRestrictKeyCombo"));
+    const QString inheritedKeyText =
+        group.parentBrowserRestrictKey.isEmpty() ? tr("Disable") : group.parentBrowserRestrictKey;
+    browserRestrictKeyCombo->addItem(tr("Inherit from parent group (%1)").arg(inheritedKeyText));
+    browserRestrictKeyCombo->addItem(tr("Disable"));
+    browserRestrictKeyCombo->insertSeparator(2);
+    for (const auto& keyName : m_session.browserKeys()) {
+        browserRestrictKeyCombo->addItem(keyName);
+    }
+    if (!group.browserRestrictKey.has_value()) {
+        browserRestrictKeyCombo->setCurrentIndex(0);
+    } else if (group.browserRestrictKey->isEmpty()) {
+        browserRestrictKeyCombo->setCurrentIndex(1);
+    } else {
+        const int idx = browserRestrictKeyCombo->findText(*group.browserRestrictKey);
+        browserRestrictKeyCombo->setCurrentIndex(idx >= 0 ? idx : 0);
+    }
+    browserForm->addRow(label(tr("Restrict access to browser key"), browserTab, QStringLiteral("fieldLabel")),
+                        browserRestrictKeyCombo);
+
+    tabs->addTab(browserTab, icons()->icon(QStringLiteral("internet-web-browser")), tr("Browser"));
+#endif
+
+    // Tab 3: KeeShare setup widget
+    if (keeShareTempGroup) {
+        auto* keeShareWidget = new EditGroupWidgetKeeShare(tabs);
+        keeShareWidget->setObjectName(QStringLiteral("groupEditKeeShareWidget"));
+        keeShareWidget->setGroup(keeShareTempGroup.data(), m_session.legacyDatabase());
+        tabs->addTab(
+            keeShareWidget, icons()->icon(QStringLiteral("preferences-system-network-sharing")), tr("KeeShare"));
+    }
 
     auto* errorLabel = label({}, &dlg, QStringLiteral("infoText"));
     errorLabel->setObjectName(QStringLiteral("groupDialogError"));
@@ -6246,10 +6393,24 @@ void ModernWindow::editGroupInteractive(const QUuid& groupId)
     connect(cancelBtn, &QPushButton::clicked, &dlg, &QDialog::reject);
     connect(okBtn, &QPushButton::clicked, &dlg, [&] {
         if (nameEdit->text().trimmed().isEmpty()) {
+            tabs->setCurrentIndex(0);
             errorLabel->setText(tr("Group name cannot be empty."));
             errorLabel->setVisible(true);
             nameEdit->setFocus();
             return;
+        }
+        if (autoTypeSeqCustomCheck->isChecked() && !autoTypeSeqEdit->text().isEmpty()) {
+            Entry tempEntry;
+            const Entry* validationEntry =
+                (rawGroup && !rawGroup->entries().isEmpty()) ? rawGroup->entries().first() : &tempEntry;
+            QString syntaxError;
+            if (!AutoType::verifyAutoTypeSyntax(autoTypeSeqEdit->text(), validationEntry, syntaxError)) {
+                tabs->setCurrentIndex(0);
+                errorLabel->setText(tr("Invalid Auto-Type sequence: %1").arg(syntaxError));
+                errorLabel->setVisible(true);
+                autoTypeSeqEdit->setFocus();
+                return;
+            }
         }
         dlg.accept();
     });
@@ -6270,12 +6431,59 @@ void ModernWindow::editGroupInteractive(const QUuid& groupId)
             edit.iconNumber = selectedIconNumber;
         }
     }
+    edit.expires = expireCheck->isChecked();
+    edit.expiryTime = expiryEdit->dateTime();
+    edit.searchingEnabled = searchCombo->currentIndex();
+    edit.autoTypeEnabled = autoTypeCombo->currentIndex();
+    edit.defaultAutoTypeSequence = autoTypeSeqCustomCheck->isChecked() ? autoTypeSeqEdit->text() : QString();
+
+#ifdef KPXC_FEATURE_BROWSER
+    edit.browserHideEntries = browserHideCombo->currentIndex();
+    edit.browserSkipAutoSubmit = browserSkipCombo->currentIndex();
+    edit.browserOnlyHttpAuth = browserOnlyHttpCombo->currentIndex();
+    edit.browserNotHttpAuth = browserNotHttpCombo->currentIndex();
+    edit.browserOmitWww = browserOmitWwwCombo->currentIndex();
+    edit.updateBrowserRestrictKey = true;
+    const int restrictIdx = browserRestrictKeyCombo->currentIndex();
+    if (restrictIdx <= 0) {
+        edit.browserRestrictKey = std::nullopt;
+    } else if (restrictIdx == 1) {
+        edit.browserRestrictKey = QString();
+    } else {
+        edit.browserRestrictKey = browserRestrictKeyCombo->currentText();
+    }
+#endif
 
     QString error;
     if (!m_session.updateGroup(groupId, edit, &error)) {
         statusBar()->showMessage(error, 5000);
         return;
     }
+
+    if (keeShareTempGroup && rawGroup) {
+        bool keeShareChanged = false;
+        auto* targetCustom = rawGroup->customData();
+        const auto* sourceCustom = keeShareTempGroup->customData();
+        for (const auto& key : targetCustom->keys()) {
+            if (key.startsWith(QStringLiteral("KeeShare")) && !sourceCustom->contains(key)) {
+                targetCustom->remove(key);
+                keeShareChanged = true;
+            }
+        }
+        for (const auto& key : sourceCustom->keys()) {
+            if (key.startsWith(QStringLiteral("KeeShare"))
+                && (!targetCustom->contains(key) || targetCustom->value(key) != sourceCustom->value(key))) {
+                targetCustom->set(key, sourceCustom->value(key));
+                keeShareChanged = true;
+            }
+        }
+        if (keeShareChanged) {
+            if (auto db = m_session.legacyDatabase()) {
+                db->markAsModified();
+            }
+        }
+    }
+
     refreshGroups();
     updateEntries(m_currentEntryId);
     updateSaveAction();
@@ -6283,6 +6491,77 @@ void ModernWindow::editGroupInteractive(const QUuid& groupId)
         scheduleAutoSave();
     }
 }
+
+void ModernWindow::cloneGroupInteractive(const QUuid& groupId)
+{
+    if (!m_session.isUnlocked() || !m_session.canEdit() || m_session.isBusy() || groupId.isNull()
+        || !confirmDiscardDraft()) {
+        return;
+    }
+    QString error;
+    const auto clonedId = m_session.cloneGroup(groupId, &error);
+    if (clonedId.isNull()) {
+        statusBar()->showMessage(error, 5000);
+        return;
+    }
+    refreshGroups(clonedId);
+    updateEntries();
+    updateSaveAction();
+    if (config()->get(Config::AutoSaveAfterEveryChange).toBool()) {
+        scheduleAutoSave();
+    }
+}
+
+void ModernWindow::sortSubgroupsInteractive(const QUuid& groupId, bool reverse)
+{
+    if (!m_session.isUnlocked() || !m_session.canEdit() || m_session.isBusy() || groupId.isNull()
+        || !confirmDiscardDraft()) {
+        return;
+    }
+    QString error;
+    if (!m_session.sortSubgroups(groupId, reverse, &error)) {
+        statusBar()->showMessage(error, 5000);
+        return;
+    }
+    refreshGroups(groupId);
+    updateSaveAction();
+    if (config()->get(Config::AutoSaveAfterEveryChange).toBool()) {
+        scheduleAutoSave();
+    }
+}
+
+#ifdef KPXC_FEATURE_NETWORK
+void ModernWindow::downloadGroupFavicons(const QUuid& groupId)
+{
+    if (!m_session.isUnlocked() || !m_session.canEdit() || m_session.isBusy() || groupId.isNull()
+        || !confirmDiscardDraft()) {
+        return;
+    }
+    const auto* rawGroup = m_session.legacyGroup(groupId);
+    if (!rawGroup || rawGroup->entries().isEmpty()) {
+        return;
+    }
+    const bool started = ClassicBridge::downloadFaviconsForEntries(
+        this,
+        m_session.legacyDatabase(),
+        rawGroup->entries(),
+        [this] {
+            m_customIconCache.clear();
+            m_resolvedIconCache.clear();
+            refreshGroups();
+            updateEntries();
+            updateDetail();
+            updateSaveAction();
+            if (config()->get(Config::AutoSaveAfterEveryChange).toBool()) {
+                scheduleAutoSave();
+            }
+        },
+        false);
+    if (!started) {
+        statusBar()->showMessage(tr("No entries eligible for favicon download in this group."), 4000);
+    }
+}
+#endif
 
 void ModernWindow::moveGroupInteractive(const QUuid& groupId)
 {
@@ -6551,12 +6830,43 @@ void ModernWindow::showGroupContextMenu(const QPoint& pos)
         editAction->setEnabled(editable);
         connect(editAction, &QAction::triggered, this, [this, groupId] { editGroupInteractive(groupId); });
 
+        const auto* rawGroup = m_session.legacyGroup(groupId);
         if (group.canDelete) {
+            auto* cloneAction = menu->addAction(icons()->icon(QStringLiteral("entry-clone")), tr("Clone Group"));
+            cloneAction->setObjectName(QStringLiteral("actionCloneGroup"));
+            cloneAction->setEnabled(editable);
+            connect(cloneAction, &QAction::triggered, this, [this, groupId] { cloneGroupInteractive(groupId); });
+
             auto* moveAction = menu->addAction(icons()->icon(QStringLiteral("folder")), tr("Move Group…"));
             moveAction->setObjectName(QStringLiteral("actionMoveGroup"));
             moveAction->setEnabled(editable);
             connect(moveAction, &QAction::triggered, this, [this, groupId] { moveGroupInteractive(groupId); });
+        }
 
+        const bool hasSubgroups = rawGroup && !rawGroup->children().isEmpty();
+        menu->addSeparator();
+        auto* sortAscAction = menu->addAction(tr("Sort Subgroups (A–Z)"));
+        sortAscAction->setObjectName(QStringLiteral("actionSortSubgroupsAsc"));
+        sortAscAction->setEnabled(editable && hasSubgroups);
+        connect(
+            sortAscAction, &QAction::triggered, this, [this, groupId] { sortSubgroupsInteractive(groupId, false); });
+
+        auto* sortDescAction = menu->addAction(tr("Sort Subgroups (Z–A)"));
+        sortDescAction->setObjectName(QStringLiteral("actionSortSubgroupsDesc"));
+        sortDescAction->setEnabled(editable && hasSubgroups);
+        connect(
+            sortDescAction, &QAction::triggered, this, [this, groupId] { sortSubgroupsInteractive(groupId, true); });
+
+#ifdef KPXC_FEATURE_NETWORK
+        const bool hasEntries = rawGroup && !rawGroup->entries().isEmpty();
+        auto* faviconsAction =
+            menu->addAction(icons()->icon(QStringLiteral("favicon-download")), tr("Download All Favicons…"));
+        faviconsAction->setObjectName(QStringLiteral("actionGroupDownloadFavicons"));
+        faviconsAction->setEnabled(editable && hasEntries);
+        connect(faviconsAction, &QAction::triggered, this, [this, groupId] { downloadGroupFavicons(groupId); });
+#endif
+
+        if (group.canDelete) {
             menu->addSeparator();
             const bool permanent = !m_session.recycleBinEnabled();
             auto* deleteAction =

@@ -82,8 +82,66 @@ namespace
     const QString BrowserSkipAutoSubmitKey = QStringLiteral("BrowserSkipAutoSubmit");
     const QString BrowserOnlyHttpAuthKey = QStringLiteral("BrowserOnlyHttpAuth");
     const QString BrowserNotHttpAuthKey = QStringLiteral("BrowserNotHttpAuth");
+    const QString BrowserOmitWwwKey = QStringLiteral("BrowserOmitWww");
+    const QString BrowserRestrictKey = QStringLiteral("BrowserRestrictKey");
     const QString TrueValue = QStringLiteral("true");
     const QString FalseValue = QStringLiteral("false");
+
+    Group::TriState groupTriStateFromInt(int value)
+    {
+        switch (value) {
+        case 1:
+            return Group::Enable;
+        case 2:
+            return Group::Disable;
+        default:
+            return Group::Inherit;
+        }
+    }
+
+    void applyGroupEditFields(Group* group, const VaultSession::GroupEdit& edit)
+    {
+        if (!group) {
+            return;
+        }
+        if (edit.expires.has_value()) {
+            group->setExpires(*edit.expires);
+        }
+        if (edit.expiryTime.has_value()) {
+            group->setExpiryTime(edit.expiryTime->toUTC());
+        }
+        if (edit.searchingEnabled.has_value()) {
+            group->setSearchingEnabled(groupTriStateFromInt(*edit.searchingEnabled));
+        }
+        if (edit.autoTypeEnabled.has_value()) {
+            group->setAutoTypeEnabled(groupTriStateFromInt(*edit.autoTypeEnabled));
+        }
+        if (edit.defaultAutoTypeSequence.has_value()) {
+            group->setDefaultAutoTypeSequence(*edit.defaultAutoTypeSequence);
+        }
+        if (edit.browserHideEntries.has_value()) {
+            group->setCustomDataTriState(BrowserHideEntryKey, groupTriStateFromInt(*edit.browserHideEntries));
+        }
+        if (edit.browserSkipAutoSubmit.has_value()) {
+            group->setCustomDataTriState(BrowserSkipAutoSubmitKey, groupTriStateFromInt(*edit.browserSkipAutoSubmit));
+        }
+        if (edit.browserOnlyHttpAuth.has_value()) {
+            group->setCustomDataTriState(BrowserOnlyHttpAuthKey, groupTriStateFromInt(*edit.browserOnlyHttpAuth));
+        }
+        if (edit.browserNotHttpAuth.has_value()) {
+            group->setCustomDataTriState(BrowserNotHttpAuthKey, groupTriStateFromInt(*edit.browserNotHttpAuth));
+        }
+        if (edit.browserOmitWww.has_value()) {
+            group->setCustomDataTriState(BrowserOmitWwwKey, groupTriStateFromInt(*edit.browserOmitWww));
+        }
+        if (edit.updateBrowserRestrictKey) {
+            if (!edit.browserRestrictKey.has_value()) {
+                group->customData()->remove(BrowserRestrictKey);
+            } else {
+                group->customData()->set(BrowserRestrictKey, *edit.browserRestrictKey);
+            }
+        }
+    }
 
     bool isAdditionalUrlAttribute(const QString& key)
     {
@@ -607,6 +665,36 @@ namespace
         item.isRecycled = isRecycled;
         item.canDelete = !isRoot && !isBin;
         item.canRestore = isRecycled;
+
+        item.searchingEnabled = static_cast<int>(group->searchingEnabled());
+        item.autoTypeEnabled = static_cast<int>(group->autoTypeEnabled());
+        item.parentSearchingResolved = parent ? parent->resolveSearchingEnabled() : true;
+        item.parentAutoTypeResolved = parent ? parent->resolveAutoTypeEnabled() : true;
+        item.defaultAutoTypeSequence = group->defaultAutoTypeSequence();
+        item.effectiveAutoTypeSequence = group->effectiveAutoTypeSequence();
+        item.parentEffectiveAutoTypeSequence =
+            parent ? parent->effectiveAutoTypeSequence() : Group::RootAutoTypeSequence;
+        item.expires = group->timeInfo().expires();
+        item.expiryTime = group->timeInfo().expiryTime().toLocalTime();
+
+        item.browserHideEntries = static_cast<int>(group->resolveCustomDataTriState(BrowserHideEntryKey, false));
+        item.browserSkipAutoSubmit =
+            static_cast<int>(group->resolveCustomDataTriState(BrowserSkipAutoSubmitKey, false));
+        item.browserOnlyHttpAuth = static_cast<int>(group->resolveCustomDataTriState(BrowserOnlyHttpAuthKey, false));
+        item.browserNotHttpAuth = static_cast<int>(group->resolveCustomDataTriState(BrowserNotHttpAuthKey, false));
+        item.browserOmitWww = static_cast<int>(group->resolveCustomDataTriState(BrowserOmitWwwKey, false));
+        item.parentBrowserHideResolved = parent ? parent->resolveBrowserOptionEnabled(BrowserHideEntryKey) : false;
+        item.parentBrowserSkipAutoSubmitResolved =
+            parent ? parent->resolveBrowserOptionEnabled(BrowserSkipAutoSubmitKey) : false;
+        item.parentBrowserOnlyHttpAuthResolved =
+            parent ? parent->resolveBrowserOptionEnabled(BrowserOnlyHttpAuthKey) : false;
+        item.parentBrowserNotHttpAuthResolved =
+            parent ? parent->resolveBrowserOptionEnabled(BrowserNotHttpAuthKey) : false;
+        item.parentBrowserOmitWwwResolved = parent ? parent->resolveBrowserOptionEnabled(BrowserOmitWwwKey) : false;
+        if (group->customData() && group->customData()->contains(BrowserRestrictKey)) {
+            item.browserRestrictKey = group->customData()->value(BrowserRestrictKey);
+        }
+        item.parentBrowserRestrictKey = parent ? parent->resolveCustomDataString(BrowserRestrictKey) : QString();
         return item;
     }
 
@@ -1427,6 +1515,14 @@ Entry* VaultSession::legacyEntry(const QUuid& id) const
     return m_database->rootGroup()->findEntryByUuid(id, true);
 }
 
+Group* VaultSession::legacyGroup(const QUuid& groupId) const
+{
+    if (!m_database || m_busy || groupId.isNull()) {
+        return nullptr;
+    }
+    return m_database->rootGroup()->findGroupByUuid(groupId);
+}
+
 QList<VaultSession::GroupItem> VaultSession::groups() const
 {
     QList<GroupItem> result;
@@ -1445,6 +1541,23 @@ VaultSession::GroupItem VaultSession::groupDetails(const QUuid& groupId) const
     }
     const auto* group = m_database->rootGroup()->findGroupByUuid(groupId);
     return buildGroupItem(*m_database, group);
+}
+
+QStringList VaultSession::browserKeys() const
+{
+    QStringList keys;
+    if (!m_database || m_busy || !m_database->metadata() || !m_database->metadata()->customData()) {
+        return keys;
+    }
+    for (const QString& key : m_database->metadata()->customData()->keys()) {
+        if (key.startsWith(CustomData::BrowserKeyPrefix)) {
+            auto stripped = key;
+            stripped.remove(CustomData::BrowserKeyPrefix);
+            keys.append(stripped);
+        }
+    }
+    keys.sort(Qt::CaseInsensitive);
+    return keys;
 }
 
 QUuid VaultSession::createGroup(const QUuid& parentGroupId, const GroupEdit& edit, QString* error)
@@ -1476,6 +1589,7 @@ QUuid VaultSession::createGroup(const QUuid& parentGroupId, const GroupEdit& edi
     } else if (edit.iconNumber && *edit.iconNumber >= 0) {
         group->setIcon(*edit.iconNumber);
     }
+    applyGroupEditFields(group, edit);
     group->setParent(parent);
     m_database->markAsModified();
     return group->uuid();
@@ -1502,6 +1616,38 @@ bool VaultSession::updateGroup(const QUuid& groupId, const GroupEdit& edit, QStr
     } else if (edit.iconNumber && *edit.iconNumber >= 0) {
         group->setIcon(*edit.iconNumber);
     }
+    applyGroupEditFields(group, edit);
+    m_database->markAsModified();
+    return true;
+}
+
+QUuid VaultSession::cloneGroup(const QUuid& groupId, QString* error)
+{
+    auto* source = canEdit() && !m_busy ? m_database->rootGroup()->findGroupByUuid(groupId) : nullptr;
+    if (!source || source == m_database->rootGroup() || source == m_database->metadata()->recycleBin()
+        || source->isRecycled() || !source->parentGroup()) {
+        setError(error, tr("This group cannot be cloned."));
+        return {};
+    }
+
+    auto* cloned = source->clone(Entry::CloneCopy, Group::CloneDefault | Group::CloneRenameTitle);
+    cloned->setParent(source->parentGroup());
+    m_database->updateTagList();
+    m_database->markAsModified();
+    return cloned->uuid();
+}
+
+bool VaultSession::sortSubgroups(const QUuid& groupId, bool reverse, QString* error)
+{
+    auto* group = canEdit() && !m_busy
+                      ? (groupId.isNull() ? m_database->rootGroup() : m_database->rootGroup()->findGroupByUuid(groupId))
+                      : nullptr;
+    if (!group || group == m_database->metadata()->recycleBin() || group->isRecycled()) {
+        setError(error, tr("The group subgroups cannot be sorted."));
+        return false;
+    }
+
+    group->sortChildrenRecursively(reverse);
     m_database->markAsModified();
     return true;
 }

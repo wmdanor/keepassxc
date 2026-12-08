@@ -195,6 +195,11 @@ private:
     void createGroupInteractive(const QUuid& parentGroupId = {});
     void editGroupInteractive(const QUuid& groupId);
     void moveGroupInteractive(const QUuid& groupId);
+    void cloneGroupInteractive(const QUuid& groupId);
+    void sortSubgroupsInteractive(const QUuid& groupId, bool reverse);
+#ifdef KPXC_FEATURE_NETWORK
+    void downloadGroupFavicons(const QUuid& groupId);
+#endif
     void restoreGroup(const QUuid& groupId);
     void deleteOrRecycleGroup(const QUuid& groupId);
     void emptyRecycleBin();

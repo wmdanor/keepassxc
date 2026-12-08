@@ -79,6 +79,13 @@ namespace ClassicBridge
 #ifdef KPXC_FEATURE_BROWSER
     void importPasskey(QWidget* parent, QSharedPointer<Database> db, ::Entry* entry = nullptr);
 #endif
+#ifdef KPXC_FEATURE_NETWORK
+    bool downloadFaviconsForEntries(QWidget* parent,
+                                    const QSharedPointer<Database>& db,
+                                    const QList<::Entry*>& entries,
+                                    std::function<void()> onFinished = {},
+                                    bool force = false);
+#endif
 } // namespace ClassicBridge
 
 #endif // KEEPASSXC_CLASSICBRIDGE_H

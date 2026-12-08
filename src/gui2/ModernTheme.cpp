@@ -866,7 +866,42 @@ namespace ModernTheme
                                           c.accentText.name(),
                                           (c.dark ? c.accent.lighter(114) : c.accent.darker(108)).name());
 
-        return baseCss + controlsCss + strengthCss + phase3Css + autoTypeCss;
+        const auto tabCss = QStringLiteral(R"(
+            QTabWidget#groupEditTabs::pane {
+                background: %1;
+                border: 1px solid %2;
+                border-radius: 8px;
+                top: -1px;
+                padding: 8px;
+            }
+            QTabWidget#groupEditTabs QTabBar::tab {
+                background: %3;
+                color: %4;
+                border: 1px solid %2;
+                border-bottom: none;
+                border-top-left-radius: 6px;
+                border-top-right-radius: 6px;
+                padding: 6px 14px;
+                margin-right: 4px;
+                font-weight: 500;
+            }
+            QTabWidget#groupEditTabs QTabBar::tab:selected {
+                background: %1;
+                color: %5;
+                font-weight: 600;
+            }
+            QTabWidget#groupEditTabs QTabBar::tab:hover:!selected {
+                background: %6;
+            }
+        )")
+                                .arg(c.cardBg.name(),
+                                     c.cardBorder.name(),
+                                     c.pillBg.name(),
+                                     c.labelText.name(),
+                                     c.primaryText.name(),
+                                     c.hoverBg.name());
+
+        return baseCss + controlsCss + strengthCss + phase3Css + autoTypeCss + tabCss;
     }
 } // namespace ModernTheme
 
