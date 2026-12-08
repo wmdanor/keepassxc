@@ -22,6 +22,7 @@
 #include <QMainWindow>
 #include <QPixmap>
 #include <QPointer>
+#include <QSharedPointer>
 #include <QSystemTrayIcon>
 #include <QTimer>
 
@@ -41,6 +42,7 @@ class QActionGroup;
 class QCheckBox;
 class QComboBox;
 class QDialog;
+class QFrame;
 class QLabel;
 class QLineEdit;
 class QListWidget;
@@ -49,7 +51,9 @@ class QMenu;
 class QProgressBar;
 class QPushButton;
 class QScrollArea;
+class QSplitter;
 class QStackedWidget;
+class QToolButton;
 class QTreeWidget;
 class QTreeWidgetItem;
 
@@ -92,6 +96,7 @@ private:
     void performEntryAutoType(const QUuid& id, const QString& sequence = {});
     void populateAutoTypeMenu(QMenu* menu, const QUuid& id, const VaultSession::EntryDetails& details);
     void connectDatabaseSignals(const QSharedPointer<Database>& db);
+    void syncKeeShareDatabase(const QSharedPointer<Database>& db);
     void scheduleExternalMutationRefresh();
     void handleExternalDatabaseMutation();
     void handleDatabaseFileChanged(bool triggeredBySave);
@@ -142,6 +147,10 @@ private:
     void onGroupChanged(QTreeWidgetItem* current, QTreeWidgetItem* previous);
     void onEntryChanged(QListWidgetItem* current, QListWidgetItem* previous);
     void updateSearchPlaceholder();
+    void toggleSearchHelp();
+    void copySecretToClipboard(const QString& text, const QString& statusMessage = {});
+    bool isTextInputFocused() const;
+    bool canTriggerEntryShortcut() const;
     void updateEntries(const QUuid& selectEntryId = {});
     void updateDetail();
     void updateLiveTotp();
@@ -217,6 +226,7 @@ private:
 
     GuiFrontendHost* m_frontendHost = nullptr;
     QPointer<Database> m_connectedDatabase;
+    QSharedPointer<Database> m_keeShareDatabase;
     InactivityTimer* m_inactivityTimer = nullptr;
     QPointer<QSystemTrayIcon> m_trayIcon;
     QPointer<QMenu> m_trayMenu;
@@ -276,9 +286,12 @@ private:
     QPushButton* m_newEntryButton = nullptr;
     QPushButton* m_newTemplateButton = nullptr;
     QMenu* m_newTemplateMenu = nullptr;
+    QSplitter* m_splitter = nullptr;
     QTreeWidget* m_groups = nullptr;
     QLineEdit* m_search = nullptr;
     QAction* m_searchAction = nullptr;
+    QToolButton* m_searchHelpButton = nullptr;
+    QFrame* m_searchHelpPopup = nullptr;
     QPushButton* m_filterTotpButton = nullptr;
     QPushButton* m_filterUrlButton = nullptr;
     QPushButton* m_clearFiltersButton = nullptr;

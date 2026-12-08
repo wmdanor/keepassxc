@@ -50,6 +50,8 @@
 #include "gui2/ModernTheme.h"
 #include "gui2/ModernWindow.h"
 #include "gui2/PasswordGeneratorPanel.h"
+#include "keeshare/KeeShare.h"
+#include "keeshare/KeeShareSettings.h"
 #include "keys/FileKey.h"
 #include "keys/PasswordKey.h"
 #include "mock/MockClock.h"
@@ -75,6 +77,7 @@
 #include <QListWidget>
 #include <QMenu>
 #include <QMessageBox>
+#include <QMouseEvent>
 #include <QPlainTextEdit>
 #include <QProgressBar>
 #include <QPushButton>
@@ -83,11 +86,13 @@
 #include <QScrollArea>
 #include <QScrollBar>
 #include <QSpinBox>
+#include <QSplitter>
 #include <QStackedWidget>
 #include <QTemporaryDir>
 #include <QTest>
 #include <QTextStream>
 #include <QTimer>
+#include <QToolButton>
 #include <QTreeWidget>
 
 #include <memory>
@@ -278,6 +283,7 @@ private slots:
     void testBrowserServiceIntegration();
     void testExternalReloadAndSshAgentAndTrayBehavior();
     void testAsyncWeakCountAndResponsiveInteractions();
+    void testPhase3ShortcutsGeometryAndKeeShare();
 
 private:
     QString createDisposableVault(const QString& filename, QUuid* entryUuid = nullptr);
@@ -2466,6 +2472,188 @@ void TestModernGui::testAsyncWeakCountAndResponsiveInteractions()
 
     m_window->findChild<QPushButton*>(QStringLiteral("editorCancel"))->click();
     QTRY_VERIFY(m_window->findChild<EntryEditorWidget*>() == nullptr);
+}
+
+void TestModernGui::testPhase3ShortcutsGeometryAndKeeShare()
+{
+    const auto origKeeShareActive = KeeShare::active();
+    const auto origGeom = config()->get(Config::GUI_MainWindowGeometry);
+    const auto origSplitter = config()->get(Config::GUI_ModernSplitterState);
+    const auto origHideOnCopy = config()->get(Config::HideWindowOnCopy);
+    const auto origMinimizeOnCopy = config()->get(Config::MinimizeOnCopy);
+    const auto origDoubleClickCopy = config()->get(Config::Security_EnableCopyOnDoubleClick);
+    const auto origMinimizeOnClose = config()->get(Config::GUI_MinimizeOnClose);
+    const auto origMinimizeToTray = config()->get(Config::GUI_MinimizeToTray);
+    auto restoreConfig = qScopeGuard([&] {
+        KeeShare::setActive(origKeeShareActive);
+        config()->set(Config::GUI_MainWindowGeometry, origGeom);
+        config()->set(Config::GUI_ModernSplitterState, origSplitter);
+        config()->set(Config::HideWindowOnCopy, origHideOnCopy);
+        config()->set(Config::MinimizeOnCopy, origMinimizeOnCopy);
+        config()->set(Config::Security_EnableCopyOnDoubleClick, origDoubleClickCopy);
+        config()->set(Config::GUI_MinimizeOnClose, origMinimizeOnClose);
+        config()->set(Config::GUI_MinimizeToTray, origMinimizeToTray);
+    });
+
+    KeeShare::setActive(KeeShareSettings::Active());
+    config()->set(Config::HideWindowOnCopy, false);
+    config()->set(Config::MinimizeOnCopy, false);
+    config()->set(Config::Security_EnableCopyOnDoubleClick, false);
+    config()->set(Config::GUI_MinimizeOnClose, false);
+    config()->set(Config::GUI_MinimizeToTray, false);
+
+    const auto path = m_dir.filePath(QStringLiteral("phase3a.kdbx"));
+    const auto sharePath = m_dir.filePath(QStringLiteral("shared.kdbx.zip"));
+    {
+        Database db;
+        QVERIFY(db.setKey(m_key));
+
+        auto* sharedGroup = new Group();
+        sharedGroup->setUuid(QUuid::createUuid());
+        sharedGroup->setName(QStringLiteral("Team Share"));
+        sharedGroup->setParent(db.rootGroup());
+
+        KeeShareSettings::Reference ref;
+        ref.type = KeeShareSettings::ExportTo;
+        ref.uuid = sharedGroup->uuid();
+        ref.path = sharePath;
+        KeeShare::setReferenceTo(sharedGroup, ref);
+
+        auto* entry = new Entry();
+        entry->setUuid(QUuid::createUuid());
+        entry->setGroup(sharedGroup);
+        entry->setTitle(QStringLiteral("Phase 3 Account"));
+        entry->setUsername(QStringLiteral("alice.phase3"));
+        entry->setPassword(QStringLiteral("Phase3Secret!42"));
+        entry->setUrl(QStringLiteral("https://phase3.example.org"));
+        entry->setTotp(Totp::createSettings(QStringLiteral("GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ")));
+
+        QString err;
+        QVERIFY2(db.saveAs(path, Database::Atomic, {}, &err), qPrintable(err));
+    }
+
+    m_window->openDatabase(path, QStringLiteral("disposable"));
+
+    auto* groupsTree = m_window->findChild<QTreeWidget*>(QStringLiteral("groupTree"));
+    auto* entriesList = m_window->findChild<QListWidget*>(QStringLiteral("entryList"));
+    auto* searchEdit = m_window->findChild<QLineEdit*>(QStringLiteral("searchLineEdit"));
+    auto* helpButton = m_window->findChild<QToolButton*>(QStringLiteral("searchHelpButton"));
+    auto* splitter = m_window->findChild<QSplitter*>(QStringLiteral("modernSplitter"));
+    QVERIFY(groupsTree && entriesList && searchEdit && helpButton && splitter);
+    QTRY_COMPARE(entriesList->count(), 1);
+
+    // 1. KeeShare group displays shared tooltip
+    QTreeWidgetItem* sharedItem = nullptr;
+    for (QTreeWidgetItemIterator it(groupsTree); *it; ++it) {
+        if ((*it)->text(0) == QStringLiteral("Team Share")) {
+            sharedItem = *it;
+            break;
+        }
+    }
+    QVERIFY(sharedItem);
+    QVERIFY(sharedItem->toolTip(0).contains(sharePath));
+
+    // 2. Search help '?' button opens and dismisses themed searchHelpPopup
+    helpButton->click();
+    auto* helpPopup = m_window->findChild<QFrame*>(QStringLiteral("searchHelpPopup"));
+    QVERIFY(helpPopup);
+    QTRY_VERIFY(helpPopup->isVisible());
+    QTest::keyClick(helpPopup, Qt::Key_Escape);
+    QTRY_VERIFY(!helpPopup->isVisible());
+
+    // 3. Power-user shortcuts copy secrets cleanly without hijacking focused search input
+    entriesList->setFocus();
+    QApplication::processEvents();
+    QTest::keyClick(entriesList, Qt::Key_B, Qt::ControlModifier);
+    QTRY_COMPARE(QApplication::clipboard()->text(), QStringLiteral("alice.phase3"));
+
+    QTest::keyClick(entriesList, Qt::Key_C, Qt::ControlModifier);
+    QTRY_COMPARE(QApplication::clipboard()->text(), QStringLiteral("Phase3Secret!42"));
+
+    QTest::keyClick(entriesList, Qt::Key_T, Qt::ControlModifier);
+    QTRY_VERIFY(QApplication::clipboard()->text().size() == 6);
+    QVERIFY(QApplication::clipboard()->text() != QStringLiteral("Phase3Secret!42"));
+
+    QTest::keyClick(entriesList, Qt::Key_U, Qt::ControlModifier | Qt::ShiftModifier);
+    QTRY_COMPARE(QApplication::clipboard()->text(), QStringLiteral("https://phase3.example.org"));
+
+    // F3 focuses search box, and Ctrl+C in searchLineEdit copies search text rather than entry password
+    QTest::keyClick(entriesList, Qt::Key_F3);
+    QTRY_VERIFY(searchEdit->hasFocus());
+    searchEdit->setText(QStringLiteral("Phase 3"));
+    searchEdit->selectAll();
+    QTest::keyClick(searchEdit, Qt::Key_C, Qt::ControlModifier);
+    QTRY_COMPARE(QApplication::clipboard()->text(), QStringLiteral("Phase 3"));
+    searchEdit->clear();
+    QTRY_COMPARE(entriesList->count(), 1);
+
+    // 4. Return key & Double-click open editor by default, or copies secret when Security_EnableCopyOnDoubleClick is
+    // true
+    entriesList->setFocus();
+    QApplication::processEvents();
+    QTest::keyClick(entriesList, Qt::Key_Return);
+    QTRY_VERIFY(m_window->findChild<EntryEditorWidget*>() != nullptr);
+    m_window->findChild<QPushButton*>(QStringLiteral("editorCancel"))->click();
+    QTRY_VERIFY(m_window->findChild<EntryEditorWidget*>() == nullptr);
+
+    QTRY_VERIFY(!entriesList->visualItemRect(entriesList->item(0)).isEmpty());
+    const auto itemCenter = entriesList->visualItemRect(entriesList->item(0)).center();
+    const auto globalCenter = entriesList->viewport()->mapToGlobal(itemCenter);
+    const auto sendDoubleClick = [&] {
+        QMouseEvent press(
+            QEvent::MouseButtonPress, itemCenter, globalCenter, Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+        QMouseEvent release1(
+            QEvent::MouseButtonRelease, itemCenter, globalCenter, Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
+        QMouseEvent dblClick(
+            QEvent::MouseButtonDblClick, itemCenter, globalCenter, Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+        QMouseEvent release2(
+            QEvent::MouseButtonRelease, itemCenter, globalCenter, Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
+        QApplication::sendEvent(entriesList->viewport(), &press);
+        QApplication::sendEvent(entriesList->viewport(), &release1);
+        QApplication::sendEvent(entriesList->viewport(), &dblClick);
+        QApplication::sendEvent(entriesList->viewport(), &release2);
+    };
+    sendDoubleClick();
+    QTRY_VERIFY(m_window->findChild<EntryEditorWidget*>() != nullptr);
+    m_window->findChild<QPushButton*>(QStringLiteral("editorCancel"))->click();
+    QTRY_VERIFY(m_window->findChild<EntryEditorWidget*>() == nullptr);
+
+    config()->set(Config::Security_EnableCopyOnDoubleClick, true);
+    config()->set(Config::HideWindowOnCopy, true);
+    config()->set(Config::MinimizeOnCopy, true);
+    QApplication::clipboard()->clear();
+    sendDoubleClick();
+    QTRY_COMPARE(QApplication::clipboard()->text(), QStringLiteral("Phase3Secret!42"));
+    QVERIFY(m_window->findChild<EntryEditorWidget*>() == nullptr);
+    QTRY_VERIFY(m_window->isMinimized() || m_window->windowState().testFlag(Qt::WindowMinimized));
+    m_window->bringToFront();
+    QApplication::processEvents();
+
+    // 5. Window geometry & Modern 3-pane splitter state persist cleanly across windows (including KeeShare reuse)
+    m_window->resize(1020, 660);
+    const QList<int> targetSizes{210, 310, 500};
+    splitter->setSizes(targetSizes);
+    QApplication::processEvents();
+    const auto savedStateBeforeClose = splitter->saveState();
+    QVERIFY(!savedStateBeforeClose.isEmpty());
+
+    QVERIFY(m_window->close());
+    QVERIFY(!config()->get(Config::GUI_MainWindowGeometry).toByteArray().isEmpty());
+    const auto persistedSplitter = config()->get(Config::GUI_ModernSplitterState).toByteArray();
+    QVERIFY(!persistedSplitter.isEmpty());
+
+    m_window.reset();
+    QApplication::processEvents();
+
+    m_window = std::make_unique<ModernWindow>(true);
+    m_window->show();
+    m_window->activateWindow();
+    QVERIFY(QTest::qWaitForWindowActive(m_window.get()));
+    auto* secondSplitter = m_window->findChild<QSplitter*>(QStringLiteral("modernSplitter"));
+    QVERIFY(secondSplitter);
+    QCOMPARE(secondSplitter->saveState(), persistedSplitter);
+    m_window->openDatabase(path, QStringLiteral("disposable"));
+    QTRY_COMPARE(m_window->findChild<QListWidget*>(QStringLiteral("entryList"))->count(), 1);
 }
 
 #include "TestModernGui.moc"

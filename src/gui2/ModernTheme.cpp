@@ -744,7 +744,41 @@ namespace ModernTheme
                                           c.strengthGood.name(),
                                           c.strengthExcellent.name());
 
-        return baseCss + controlsCss + strengthCss;
+        const auto phase3Css = QStringLiteral(R"(
+            QToolButton#searchHelpButton {
+                background: %1;
+                color: %3;
+                border: 1px solid %2;
+                border-radius: 6px;
+                min-width: 24px;
+                min-height: 24px;
+                font-weight: 600;
+            }
+            QToolButton#searchHelpButton:hover {
+                background: %4;
+                color: %5;
+            }
+            QToolButton#searchHelpButton:pressed {
+                background: %6;
+                color: %7;
+                border: 1px solid %6;
+            }
+            QFrame#searchHelpPopup {
+                background: %8;
+                border: 1px solid %2;
+                border-radius: 10px;
+            }
+        )")
+                                   .arg(c.pillBg.name(),
+                                        c.cardBorder.name(),
+                                        c.labelText.name(),
+                                        c.hoverBg.name(),
+                                        c.primaryText.name(),
+                                        c.accent.name(),
+                                        c.accentText.name(),
+                                        c.cardBg.name());
+
+        return baseCss + controlsCss + strengthCss + phase3Css;
     }
 } // namespace ModernTheme
 

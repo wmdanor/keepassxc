@@ -41,15 +41,18 @@
 #include "gui/GuiFrontend.h"
 #include "gui/Icons.h"
 #include "gui/MessageBox.h"
+#include "gui/MessageWidget.h"
 #include "gui/SquareSvgWidget.h"
 #include "gui/osutils/OSUtils.h"
 #include "gui/osutils/ScreenLockListener.h"
+#include "keeshare/KeeShare.h"
 #include "keys/ChallengeResponseKey.h"
 #include "qrcode/QrCode.h"
 #ifdef KPXC_FEATURE_SSHAGENT
 #include "sshagent/SSHAgent.h"
 #endif
 
+#include <QAbstractSpinBox>
 #include <QAction>
 #include <QActionGroup>
 #include <QApplication>
@@ -69,6 +72,7 @@
 #include <QFontDatabase>
 #include <QFormLayout>
 #include <QFrame>
+#include <QGridLayout>
 #include <QGuiApplication>
 #include <QHBoxLayout>
 #include <QImage>
@@ -98,9 +102,11 @@
 #include <QStringDecoder>
 #include <QStyle>
 #include <QStyleOption>
+#include <QTextEdit>
 #include <QTextLayout>
 #include <QTextOption>
 #include <QTimer>
+#include <QToolButton>
 #include <QTreeWidget>
 #include <QUrl>
 #include <QVBoxLayout>
@@ -675,6 +681,21 @@ ModernWindow::ModernWindow(bool allowScreenCapture)
     m_searchDebounceTimer.setInterval(60);
     connect(&m_searchDebounceTimer, &QTimer::timeout, this, [this] { updateEntries(); });
 
+    static bool s_keeShareInitialized = false;
+    if (!s_keeShareInitialized) {
+        KeeShare::init(qApp);
+        s_keeShareInitialized = true;
+    }
+    connect(KeeShare::instance(),
+            &KeeShare::sharingMessage,
+            this,
+            [this](const QString& message, MessageWidget::MessageType) { statusBar()->showMessage(message, 6000); });
+    connect(KeeShare::instance(), &KeeShare::activeChanged, this, [this] {
+        if (m_session.isUnlocked() && !m_session.isBusy() && !m_editor) {
+            refreshGroups(m_currentGroupId);
+        }
+    });
+
 #ifdef KPXC_FEATURE_BROWSER
     browserService()->connectFrontendHost(m_frontendHost);
     connect(browserService(), &BrowserService::requestUnlock, this, &ModernWindow::performBrowserUnlock);
@@ -746,6 +767,10 @@ ModernWindow::ModernWindow(bool allowScreenCapture)
     refreshRecentDatabases();
     updateSession(false);
     updateTrayIcon();
+    const auto savedGeometry = config()->get(Config::GUI_MainWindowGeometry).toByteArray();
+    if (!savedGeometry.isEmpty()) {
+        restoreGeometry(savedGeometry);
+    }
 }
 
 void ModernWindow::buildVaultMenu()
@@ -965,6 +990,9 @@ void ModernWindow::applyThemeStyles()
     if (m_trayMenu && m_trayMenu->styleSheet() != stylesheet) {
         m_trayMenu->setStyleSheet(stylesheet);
     }
+    if (m_searchHelpPopup && m_searchHelpPopup->styleSheet() != stylesheet) {
+        m_searchHelpPopup->setStyleSheet(stylesheet);
+    }
 }
 
 void ModernWindow::applySettingsChanges()
@@ -1130,6 +1158,7 @@ void ModernWindow::populateAutoTypeMenu(QMenu* menu, const QUuid& id, const Vaul
 
 void ModernWindow::connectDatabaseSignals(const QSharedPointer<Database>& db)
 {
+    syncKeeShareDatabase(db);
     if (m_connectedDatabase == db.data()) {
         return;
     }
@@ -1141,6 +1170,16 @@ void ModernWindow::connectDatabaseSignals(const QSharedPointer<Database>& db)
         connect(m_connectedDatabase, &Database::modified, this, &ModernWindow::updateSaveAction);
         connect(m_connectedDatabase, &Database::databaseFileChanged, this, &ModernWindow::handleDatabaseFileChanged);
     }
+}
+
+void ModernWindow::syncKeeShareDatabase(const QSharedPointer<Database>& db)
+{
+    if (m_keeShareDatabase == db) {
+        return;
+    }
+    const auto oldDb = m_keeShareDatabase;
+    m_keeShareDatabase = db;
+    KeeShare::instance()->connectDatabase(m_keeShareDatabase, oldDb);
 }
 
 void ModernWindow::scheduleExternalMutationRefresh()
@@ -1760,8 +1799,9 @@ QWidget* ModernWindow::createUnlockPage()
 
 QWidget* ModernWindow::createVaultPage()
 {
-    auto* splitter = new QSplitter(m_pages);
-    auto* navigation = new QWidget(splitter);
+    m_splitter = new QSplitter(m_pages);
+    m_splitter->setObjectName(QStringLiteral("modernSplitter"));
+    auto* navigation = new QWidget(m_splitter);
     auto* navLayout = new QVBoxLayout(navigation);
     navLayout->setContentsMargins(0, 0, 6, 0);
     navLayout->setSpacing(6);
@@ -1799,7 +1839,7 @@ QWidget* ModernWindow::createVaultPage()
     });
     navLayout->addWidget(m_groups, 1);
 
-    auto* listPane = new QWidget(splitter);
+    auto* listPane = new QWidget(m_splitter);
     auto* listLayout = new QVBoxLayout(listPane);
     listLayout->setContentsMargins(6, 0, 6, 0);
     listLayout->setSpacing(8);
@@ -1833,7 +1873,19 @@ QWidget* ModernWindow::createVaultPage()
     m_search->setAccessibleName(tr("Search entries"));
     m_search->setClearButtonEnabled(true);
     m_searchAction = m_search->addAction(QIcon(), QLineEdit::LeadingPosition);
-    listLayout->addWidget(m_search);
+
+    m_searchHelpButton = new QToolButton(listPane);
+    m_searchHelpButton->setObjectName(QStringLiteral("searchHelpButton"));
+    m_searchHelpButton->setText(QStringLiteral("?"));
+    m_searchHelpButton->setToolTip(tr("Search syntax help (F1)"));
+    m_searchHelpButton->setAccessibleName(tr("Search syntax help"));
+    m_searchHelpButton->setAutoRaise(false);
+
+    auto* searchRow = new QHBoxLayout;
+    searchRow->setSpacing(6);
+    searchRow->addWidget(m_search, 1);
+    searchRow->addWidget(m_searchHelpButton);
+    listLayout->addLayout(searchRow);
 
     auto* filterRow = new QHBoxLayout;
     filterRow->setSpacing(6);
@@ -1872,10 +1924,11 @@ QWidget* ModernWindow::createVaultPage()
     m_entries->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
     m_entries->setContextMenuPolicy(Qt::CustomContextMenu);
     m_entries->setMouseTracking(true);
+    m_entries->setEditTriggers(QAbstractItemView::NoEditTriggers);
     m_entries->setItemDelegate(new EntryListDelegate(m_entries));
     listLayout->addWidget(m_entries, 1);
 
-    m_detailStack = new QStackedWidget(splitter);
+    m_detailStack = new QStackedWidget(m_splitter);
     m_detail = new QScrollArea(m_detailStack);
     m_detail->setObjectName(QStringLiteral("detailScroll"));
     m_detail->setWidgetResizable(true);
@@ -1890,11 +1943,15 @@ QWidget* ModernWindow::createVaultPage()
     m_detailStack->addWidget(m_detail);
     m_detailStack->addWidget(m_editorContainer);
 
-    splitter->addWidget(navigation);
-    splitter->addWidget(listPane);
-    splitter->addWidget(m_detailStack);
-    splitter->setSizes({235, 325, 540});
-    splitter->setChildrenCollapsible(false);
+    m_splitter->addWidget(navigation);
+    m_splitter->addWidget(listPane);
+    m_splitter->addWidget(m_detailStack);
+    m_splitter->setSizes({235, 325, 540});
+    m_splitter->setChildrenCollapsible(false);
+    const auto savedSplitter = config()->get(Config::GUI_ModernSplitterState).toByteArray();
+    if (!savedSplitter.isEmpty()) {
+        m_splitter->restoreState(savedSplitter);
+    }
 
     connect(m_groups, &QTreeWidget::currentItemChanged, this, &ModernWindow::onGroupChanged);
     connect(m_groups, &QWidget::customContextMenuRequested, this, &ModernWindow::showGroupContextMenu);
@@ -1924,7 +1981,30 @@ QWidget* ModernWindow::createVaultPage()
         updateEntries();
     });
     connect(m_sortCombo, qOverload<int>(&QComboBox::currentIndexChanged), this, [this] { updateEntries(); });
+    connect(m_searchHelpButton, &QToolButton::clicked, this, &ModernWindow::toggleSearchHelp);
     connect(m_entries, &QListWidget::currentItemChanged, this, &ModernWindow::onEntryChanged);
+    connect(m_entries, &QListWidget::itemDoubleClicked, this, [this](QListWidgetItem* item) {
+        if (!item || m_editor || !m_session.isUnlocked() || m_session.isBusy()) {
+            return;
+        }
+        const auto id = item->data(Qt::UserRole).toUuid();
+        if (id.isNull()) {
+            return;
+        }
+        if (config()->get(Config::Security_EnableCopyOnDoubleClick).toBool()) {
+            auto secret = m_session.fieldValue(id, EntryAttributes::PasswordKey);
+            QString status = tr("Password copied to clipboard.");
+            if (secret.isEmpty()) {
+                secret = m_session.fieldValue(id, EntryAttributes::UserNameKey);
+                status = tr("Username copied to clipboard.");
+            }
+            if (!secret.isEmpty()) {
+                copySecretToClipboard(secret, status);
+            }
+            return;
+        }
+        startEditEntry(id);
+    });
     connect(m_entries, &QWidget::customContextMenuRequested, this, &ModernWindow::showEntryContextMenu);
     connect(m_newEntryButton, &QPushButton::clicked, this, &ModernWindow::startNewEntry);
 
@@ -1935,6 +2015,20 @@ QWidget* ModernWindow::createVaultPage()
             m_search->selectAll();
         }
     });
+    auto* findF3 = new QShortcut(QKeySequence(Qt::Key_F3), m_splitter);
+    connect(findF3, &QShortcut::activated, this, [this] {
+        if (m_session.isUnlocked() && !m_editor) {
+            m_search->setFocus();
+            m_search->selectAll();
+        }
+    });
+    auto* helpF1 = new QShortcut(QKeySequence(Qt::Key_F1), m_splitter);
+    connect(helpF1, &QShortcut::activated, this, [this] {
+        if (m_session.isUnlocked() && !m_editor) {
+            toggleSearchHelp();
+        }
+    });
+
     auto* newShortcut = new QShortcut(QKeySequence::New, this);
     connect(newShortcut, &QShortcut::activated, this, &ModernWindow::startNewEntry);
 
@@ -1951,6 +2045,67 @@ QWidget* ModernWindow::createVaultPage()
             duplicateEntry(m_currentEntryId);
         }
     });
+
+    auto* copyUserShortcut = new QShortcut(QKeySequence(Qt::CTRL | Qt::Key_B), m_splitter);
+    connect(copyUserShortcut, &QShortcut::activated, this, [this] {
+        if (canTriggerEntryShortcut()) {
+            const auto user = m_session.fieldValue(m_currentEntryId, EntryAttributes::UserNameKey);
+            if (!user.isEmpty()) {
+                copySecretToClipboard(user, tr("Username copied to clipboard."));
+            }
+        }
+    });
+
+    auto* copyPasswordShortcut = new QShortcut(QKeySequence::Copy, m_entries);
+    copyPasswordShortcut->setContext(Qt::WidgetShortcut);
+    connect(copyPasswordShortcut, &QShortcut::activated, this, [this] {
+        if (m_session.isUnlocked() && !m_session.isBusy() && !m_editor && !m_currentEntryId.isNull()) {
+            const auto pw = m_session.fieldValue(m_currentEntryId, EntryAttributes::PasswordKey);
+            if (!pw.isEmpty()) {
+                copySecretToClipboard(pw, tr("Password copied to clipboard."));
+            }
+        }
+    });
+
+    auto* copyTotpShortcut = new QShortcut(QKeySequence(Qt::CTRL | Qt::Key_T), m_splitter);
+    connect(copyTotpShortcut, &QShortcut::activated, this, [this] {
+        if (canTriggerEntryShortcut()) {
+            const auto code = m_session.totpCode(m_currentEntryId);
+            if (code.valid) {
+                copySecretToClipboard(code.code, tr("One-time password copied to clipboard."));
+            }
+        }
+    });
+
+    auto* openUrlShortcut = new QShortcut(QKeySequence(Qt::CTRL | Qt::Key_U), m_splitter);
+    connect(openUrlShortcut, &QShortcut::activated, this, [this] {
+        if (canTriggerEntryShortcut()) {
+            openEntryUrl(m_currentEntryId);
+        }
+    });
+
+    auto* copyUrlShortcut = new QShortcut(QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_U), m_splitter);
+    connect(copyUrlShortcut, &QShortcut::activated, this, [this] {
+        if (canTriggerEntryShortcut()) {
+            const auto url = m_session.fieldValue(m_currentEntryId, EntryAttributes::URLKey);
+            if (!url.isEmpty()) {
+                copySecretToClipboard(url, tr("URL copied to clipboard."));
+            }
+        }
+    });
+
+    const auto bindEntryEditKey = [this](Qt::Key key) {
+        auto* shortcut = new QShortcut(QKeySequence(key), m_entries);
+        shortcut->setContext(Qt::WidgetShortcut);
+        connect(shortcut, &QShortcut::activated, this, [this] {
+            if (!m_editor && !m_currentEntryId.isNull()) {
+                startEditEntry(m_currentEntryId);
+            }
+        });
+    };
+    bindEntryEditKey(Qt::Key_Return);
+    bindEntryEditKey(Qt::Key_Enter);
+    bindEntryEditKey(Qt::Key_F2);
 
     auto* deleteShortcut = new QShortcut(QKeySequence(Qt::Key_Delete), m_entries);
     deleteShortcut->setContext(Qt::WidgetShortcut);
@@ -1980,7 +2135,7 @@ QWidget* ModernWindow::createVaultPage()
     bindAutoTypeShortcuts(m_entries);
     bindAutoTypeShortcuts(m_detail);
 
-    return splitter;
+    return m_splitter;
 }
 
 void ModernWindow::chooseDatabase()
@@ -2027,6 +2182,10 @@ void ModernWindow::adoptNewDatabase(const QSharedPointer<Database>& database, bo
     delete m_dbSettingsDialog;
     delete m_reportsDialog;
     delete m_totpQrDialog;
+    if (m_searchHelpPopup) {
+        m_searchHelpPopup->hide();
+    }
+    syncKeeShareDatabase({});
     m_session.lock();
 
     QString targetPath;
@@ -2360,6 +2519,10 @@ void ModernWindow::openDatabase(const QString& path, const QString& password, co
         sshAgent()->databaseLocked(db);
     }
 #endif
+    if (m_searchHelpPopup) {
+        m_searchHelpPopup->hide();
+    }
+    syncKeeShareDatabase({});
     m_session.lock();
     m_path = absolutePath;
     recordRecentDatabase(m_path);
@@ -2527,6 +2690,10 @@ void ModernWindow::lock()
         sshAgent()->databaseLocked(db);
     }
 #endif
+    if (m_searchHelpPopup) {
+        m_searchHelpPopup->hide();
+    }
+    syncKeeShareDatabase({});
     m_session.lock();
     if (discarded) {
         setUnlockStatus(tr("The database locked with unsaved changes. Those changes were discarded."), true);
@@ -2661,9 +2828,17 @@ void ModernWindow::syncWithRemote(const QString& profileName)
     m_newEntryButton->setEnabled(false);
     m_newTemplateButton->setEnabled(false);
 
+    const auto shareDb = m_session.legacyDatabase();
+    const bool sharingPaused = KeeShare::instance()->setSharingEnabled(shareDb, false);
+    const auto restoreSharing = qScopeGuard([shareDb, sharingPaused] {
+        if (sharingPaused && shareDb) {
+            KeeShare::instance()->setSharingEnabled(shareDb, true);
+        }
+    });
+
     const auto result = ClassicBridge::syncWithRemote(
         this,
-        m_session.legacyDatabase(),
+        shareDb,
         profileName,
         [this](QString* err) -> bool {
             if (m_session.filePath().isEmpty()) {
@@ -2719,9 +2894,17 @@ void ModernWindow::mergeFromDatabase()
     m_newEntryButton->setEnabled(false);
     m_newTemplateButton->setEnabled(false);
 
+    const auto shareDb = m_session.legacyDatabase();
+    const bool sharingPaused = KeeShare::instance()->setSharingEnabled(shareDb, false);
+    const auto restoreSharing = qScopeGuard([shareDb, sharingPaused] {
+        if (sharingPaused && shareDb) {
+            KeeShare::instance()->setSharingEnabled(shareDb, true);
+        }
+    });
+
     bool changed = false;
     QString message;
-    const bool merged = ClassicBridge::mergeDatabaseFromFile(this, m_session.legacyDatabase(), {}, &changed, &message);
+    const bool merged = ClassicBridge::mergeDatabaseFromFile(this, shareDb, {}, &changed, &message);
 
     if (m_session.isUnlocked()) {
         const bool editable = m_session.canEdit() && !m_session.isBusy();
@@ -3007,13 +3190,24 @@ void ModernWindow::refreshGroups(const QUuid& selectGroupId)
     }
 
     addSection(tr("Groups"));
+    const auto legacyDb = m_session.legacyDatabase();
     QHash<QUuid, QTreeWidgetItem*> items;
     for (const auto& group : allGroups) {
         if (group.isRecycleBin) {
             continue;
         }
         auto* item = new QTreeWidgetItem(QStringList{group.name});
-        item->setIcon(0, resolveIcon(group.iconNumber, group.iconUuid, false, IconSize::Default));
+        auto iconPixmap = resolveIcon(group.iconNumber, group.iconUuid, false, IconSize::Default);
+        if (const auto* rawGroup = legacyDb ? legacyDb->rootGroup()->findGroupByUuid(group.id) : nullptr) {
+            if (KeeShare::isShared(rawGroup)) {
+                iconPixmap = KeeShare::indicatorBadge(rawGroup, iconPixmap);
+                const auto shareLabel = KeeShare::sharingLabel(rawGroup);
+                if (!shareLabel.isEmpty()) {
+                    item->setToolTip(0, shareLabel);
+                }
+            }
+        }
+        item->setIcon(0, QIcon(iconPixmap));
         item->setData(0, Qt::UserRole, group.id);
         item->setData(0, ModernTheme::KindRole, static_cast<int>(ModernTheme::SidebarKind::Group));
         item->setData(0, ModernTheme::SmartFilterRole, static_cast<int>(VaultSession::SmartFilter::None));
@@ -3224,8 +3418,102 @@ void ModernWindow::updateSearchPlaceholder()
     }
 }
 
+void ModernWindow::toggleSearchHelp()
+{
+    if (m_searchHelpPopup && m_searchHelpPopup->isVisible()) {
+        m_searchHelpPopup->hide();
+        return;
+    }
+    if (!m_searchHelpPopup) {
+        m_searchHelpPopup = new QFrame(this, Qt::Popup);
+        m_searchHelpPopup->setObjectName(QStringLiteral("searchHelpPopup"));
+        m_searchHelpPopup->setMinimumWidth(360);
+        m_searchHelpPopup->setMaximumWidth(420);
+
+        auto* layout = new QVBoxLayout(m_searchHelpPopup);
+        layout->setContentsMargins(14, 12, 14, 12);
+        layout->setSpacing(8);
+        layout->addWidget(label(tr("Search Syntax"), m_searchHelpPopup, QStringLiteral("paneTitle")));
+        layout->addWidget(wrapLabel(tr("Space-separated terms match with AND. Qualifiers narrow fields:"),
+                                    m_searchHelpPopup,
+                                    QStringLiteral("infoText")));
+
+        auto* grid = new QGridLayout;
+        grid->setHorizontalSpacing(14);
+        grid->setVerticalSpacing(5);
+        const QList<QPair<QString, QString>> rows = {
+            {QStringLiteral("title:  username:  url:  notes:"), tr("Match specific standard entry fields")},
+            {QStringLiteral("tag:  group:  attr:  attach:"), tr("Match tags, group hierarchy, attributes, or files")},
+            {QStringLiteral("is:expired  is:weak  has:totp"), tr("Filter expired, weak, or 2FA entries")},
+            {QStringLiteral("\"exact phrase\"  =exact  !exclude"), tr("Exact phrases, full matches, or negated terms")},
+            {QStringLiteral("+case  *regex  ?single  a | b"), tr("Case-sensitive, wildcards/regex, or logical OR")},
+        };
+        const auto mono = QFontDatabase::systemFont(QFontDatabase::FixedFont);
+        for (int i = 0; i < rows.size(); ++i) {
+            auto* syntax = label(rows.at(i).first, m_searchHelpPopup, QStringLiteral("fieldLabel"));
+            syntax->setFont(mono);
+            syntax->setWordWrap(true);
+            auto* desc = wrapLabel(rows.at(i).second, m_searchHelpPopup, QStringLiteral("infoText"));
+            grid->addWidget(syntax, i, 0, Qt::AlignTop);
+            grid->addWidget(desc, i, 1, Qt::AlignTop);
+        }
+        grid->setColumnStretch(1, 1);
+        layout->addLayout(grid);
+    }
+
+    if (!m_lastAppliedStylesheet.isEmpty()) {
+        m_searchHelpPopup->setStyleSheet(m_lastAppliedStylesheet);
+    }
+    m_searchHelpPopup->ensurePolished();
+    m_searchHelpPopup->adjustSize();
+    if (m_searchHelpButton) {
+        auto pos = m_searchHelpButton->mapToGlobal(QPoint(0, m_searchHelpButton->height() + 4));
+        const auto winRect = frameGeometry();
+        if (pos.x() + m_searchHelpPopup->width() > winRect.right() - 8) {
+            pos.setX(std::max(winRect.left() + 8, winRect.right() - m_searchHelpPopup->width() - 8));
+        }
+        if (pos.y() + m_searchHelpPopup->height() > winRect.bottom() - 8) {
+            pos.setY(std::max(winRect.top() + 8,
+                              m_searchHelpButton->mapToGlobal(QPoint(0, -m_searchHelpPopup->height() - 4)).y()));
+        }
+        m_searchHelpPopup->move(pos);
+    }
+    m_searchHelpPopup->show();
+}
+
+void ModernWindow::copySecretToClipboard(const QString& text, const QString& statusMessage)
+{
+    clipboard()->setText(text);
+    if (!statusMessage.isEmpty()) {
+        statusBar()->showMessage(statusMessage, 2500);
+    }
+    if (config()->get(Config::HideWindowOnCopy).toBool()) {
+        if (config()->get(Config::MinimizeOnCopy).toBool()) {
+            minimizeOrHide();
+        } else if (config()->get(Config::DropToBackgroundOnCopy).toBool()) {
+            lower();
+        }
+    }
+}
+
+bool ModernWindow::isTextInputFocused() const
+{
+    auto* fw = QApplication::focusWidget();
+    return qobject_cast<QLineEdit*>(fw) || qobject_cast<QTextEdit*>(fw) || qobject_cast<QPlainTextEdit*>(fw)
+           || qobject_cast<QAbstractSpinBox*>(fw);
+}
+
+bool ModernWindow::canTriggerEntryShortcut() const
+{
+    return m_session.isUnlocked() && !m_session.isBusy() && !m_editor && !m_currentEntryId.isNull()
+           && !isTextInputFocused();
+}
+
 void ModernWindow::updateSession(bool unlocked)
 {
+    if (!unlocked && m_searchHelpPopup) {
+        m_searchHelpPopup->hide();
+    }
     cancelEdit(true);
     const auto selected = !m_path.isEmpty();
     const auto dbTitle = selected ? QFileInfo(m_path).fileName() : tr("New vault");
@@ -3702,9 +3990,10 @@ void ModernWindow::updateDetail()
                     copy->setObjectName(QStringLiteral("viewUrlCopy"));
                 }
                 row->addWidget(copy, 0, Qt::AlignTop);
-                connect(copy, &QPushButton::clicked, this, [this, id, key = field.key] {
+                connect(copy, &QPushButton::clicked, this, [this, id, key = field.key, labelText = field.label] {
                     if (m_session.isUnlocked() && !m_session.isBusy()) {
-                        clipboard()->setText(m_session.fieldValue(id, key));
+                        copySecretToClipboard(m_session.fieldValue(id, key),
+                                              tr("%1 copied to clipboard.").arg(labelText));
                     }
                 });
 
@@ -3761,7 +4050,7 @@ void ModernWindow::updateDetail()
                     if (m_session.isUnlocked() && !m_session.isBusy()) {
                         const auto current = m_session.totpCode(id);
                         if (current.valid) {
-                            clipboard()->setText(current.code);
+                            copySecretToClipboard(current.code, tr("One-time password copied to clipboard."));
                         }
                     }
                 });
@@ -4089,7 +4378,9 @@ void ModernWindow::updateDetail()
                     copyBtn->setIcon(icons()->icon(QStringLiteral("clipboard-text")));
                     copyBtn->setAccessibleName(tr("Copy %1").arg(titleText));
                     row->addWidget(copyBtn, 0, Qt::AlignTop);
-                    connect(copyBtn, &QPushButton::clicked, this, [val] { clipboard()->setText(val); });
+                    connect(copyBtn, &QPushButton::clicked, this, [this, titleText, val] {
+                        copySecretToClipboard(val, tr("%1 copied to clipboard.").arg(titleText));
+                    });
 
                     rowBox->addLayout(row);
                     pkLayout->addLayout(rowBox);
@@ -4776,13 +5067,15 @@ void ModernWindow::showEntryContextMenu(const QPoint& pos)
     auto* copyUser = menu->addAction(icons()->icon(QStringLiteral("username-copy")), tr("Copy username"));
     copyUser->setEnabled(fieldHasValue(details, EntryAttributes::UserNameKey));
     connect(copyUser, &QAction::triggered, this, [this, id] {
-        clipboard()->setText(m_session.fieldValue(id, EntryAttributes::UserNameKey));
+        copySecretToClipboard(m_session.fieldValue(id, EntryAttributes::UserNameKey),
+                              tr("Username copied to clipboard."));
     });
 
     auto* copyPassword = menu->addAction(icons()->icon(QStringLiteral("password-copy")), tr("Copy password"));
     copyPassword->setEnabled(fieldHasValue(details, EntryAttributes::PasswordKey));
     connect(copyPassword, &QAction::triggered, this, [this, id] {
-        clipboard()->setText(m_session.fieldValue(id, EntryAttributes::PasswordKey));
+        copySecretToClipboard(m_session.fieldValue(id, EntryAttributes::PasswordKey),
+                              tr("Password copied to clipboard."));
     });
 
     if (details.totp.valid) {
@@ -4790,7 +5083,7 @@ void ModernWindow::showEntryContextMenu(const QPoint& pos)
         connect(copyTotp, &QAction::triggered, this, [this, id] {
             const auto code = m_session.totpCode(id);
             if (code.valid) {
-                clipboard()->setText(code.code);
+                copySecretToClipboard(code.code, tr("One-time password copied to clipboard."));
             }
         });
     }
@@ -5933,6 +6226,13 @@ void ModernWindow::closeEvent(QCloseEvent* event)
     if (std::exchange(m_pendingBrowserUnlock, false) && m_frontendHost) {
         m_frontendHost->emitDatabaseUnlockFinished(false);
     }
+    if (m_searchHelpPopup) {
+        m_searchHelpPopup->hide();
+    }
+    config()->set(Config::GUI_MainWindowGeometry, saveGeometry());
+    if (m_splitter) {
+        config()->set(Config::GUI_ModernSplitterState, m_splitter->saveState());
+    }
     saveLastDatabase();
     if (m_generatorDialog) {
         if (auto* panel = m_generatorDialog->findChild<PasswordGeneratorPanel*>()) {
@@ -5954,6 +6254,7 @@ void ModernWindow::closeEvent(QCloseEvent* event)
     }
     sshAgent()->removeAllIdentities();
 #endif
+    syncKeeShareDatabase({});
     m_session.lock();
     if (m_trayIcon) {
         m_trayIcon->hide();
