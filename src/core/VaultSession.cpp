@@ -1811,6 +1811,402 @@ QString VaultSession::defaultUserName() const
     return m_database ? m_database->metadata()->defaultUserName() : QString();
 }
 
+namespace
+{
+    QString etmFieldTypeString(VaultSession::FieldType type)
+    {
+        switch (type) {
+        case VaultSession::FieldType::Inline:
+            return QStringLiteral("Inline");
+        case VaultSession::FieldType::ProtectedInline:
+            return QStringLiteral("Protected Inline");
+        case VaultSession::FieldType::Multiline:
+            return QStringLiteral("Multiline");
+        case VaultSession::FieldType::ProtectedMultiline:
+            return QStringLiteral("Protected Multiline");
+        case VaultSession::FieldType::Url:
+            return QStringLiteral("Inline URL");
+        case VaultSession::FieldType::Date:
+            return QStringLiteral("Date Time");
+        case VaultSession::FieldType::Divider:
+            return QStringLiteral("Divider");
+        }
+        return QStringLiteral("Inline");
+    }
+
+    bool validateAndWriteTemplateEntry(Entry& entry, const VaultSession::TemplateDefinitionEdit& edit, QString* error)
+    {
+        const QString trimmedName = edit.name.trimmed();
+        if (trimmedName.isEmpty()) {
+            setError(error, VaultSession::tr("Template name cannot be empty."));
+            return false;
+        }
+
+        QList<VaultSession::TemplateField> normalized;
+        normalized.reserve(edit.fields.size());
+        QSet<QString> usedKeys;
+        int dividerCounter = 1;
+
+        for (const auto& rawField : edit.fields) {
+            VaultSession::TemplateField field = rawField;
+            field.label = field.label.trimmed();
+
+            if (field.type == VaultSession::FieldType::Divider) {
+                QString divKey = field.key.trimmed();
+                while (divKey.isEmpty() || divKey.startsWith(TemplatePrefix)
+                       || EntryAttributes::isDefaultAttribute(divKey) || usedKeys.contains(divKey)) {
+                    divKey = QStringLiteral("divider_%1").arg(dividerCounter++);
+                }
+                field.key = divKey;
+                field.custom = true;
+                field.protectedValue = false;
+                field.defaultValue.clear();
+                usedKeys.insert(field.key);
+                normalized.append(field);
+                continue;
+            }
+
+            QString key = field.key.trimmed();
+            if (key.isEmpty()) {
+                key = field.label;
+            }
+            if (field.label.isEmpty()) {
+                field.label = key;
+            }
+            if (key.isEmpty() || field.label.isEmpty()) {
+                setError(error, VaultSession::tr("Enter a label for each template field."));
+                return false;
+            }
+            if (key == EntryAttributes::TitleKey || key.startsWith(TemplatePrefix) || isTotpAttribute(key)
+                || EntryAttributes::isPasskeyAttribute(key) || key == EntryAttributes::RememberCmdExecAttr
+                || key == EntryAttributes::AdditionalUrlAttribute) {
+                setError(error, VaultSession::tr("The field key \"%1\" is reserved.").arg(key));
+                return false;
+            }
+            if (usedKeys.contains(key)) {
+                setError(error, VaultSession::tr("Duplicate field key \"%1\" in template.").arg(key));
+                return false;
+            }
+
+            field.key = key;
+            field.custom = !EntryAttributes::isDefaultAttribute(key);
+            field.protectedValue = (field.type == VaultSession::FieldType::ProtectedInline
+                                    || field.type == VaultSession::FieldType::ProtectedMultiline);
+            usedKeys.insert(field.key);
+            normalized.append(field);
+        }
+
+        entry.beginUpdate();
+        entry.setTitle(trimmedName);
+        entry.setNotes(edit.notes);
+        if (edit.iconUuid && !edit.iconUuid->isNull()) {
+            entry.setIcon(*edit.iconUuid);
+        } else {
+            entry.setIcon(std::max(0, edit.iconNumber));
+        }
+
+        entry.setUsername({});
+        entry.setPassword({});
+        entry.setUrl({});
+
+        auto* attrs = entry.attributes();
+        const auto existingCustomKeys = attrs->customKeys();
+        for (const auto& existingKey : existingCustomKeys) {
+            if (existingKey.startsWith(TemplatePrefix)
+                || (!existingKey.startsWith(QLatin1Char('_')) && !isTotpAttribute(existingKey)
+                    && !EntryAttributes::isPasskeyAttribute(existingKey))) {
+                attrs->remove(existingKey);
+            }
+        }
+
+        attrs->set(TemplateMarker, QStringLiteral("1"));
+        int position = 0;
+        for (const auto& field : normalized) {
+            attrs->set(TemplatePosition + field.key, QString::number(position++));
+            attrs->set(TemplateTitle + field.key, field.label);
+            attrs->set(TemplateType + field.key, etmFieldTypeString(field.type));
+            if (field.type != VaultSession::FieldType::Divider && !field.defaultValue.isEmpty()) {
+                if (field.key == EntryAttributes::UserNameKey) {
+                    entry.setUsername(field.defaultValue);
+                } else if (field.key == EntryAttributes::PasswordKey) {
+                    entry.setPassword(field.defaultValue);
+                } else if (field.key == EntryAttributes::URLKey) {
+                    entry.setUrl(field.defaultValue);
+                } else if (field.key != EntryAttributes::NotesKey) {
+                    attrs->set(field.key, field.defaultValue, field.protectedValue);
+                }
+            }
+        }
+        entry.endUpdate();
+        return true;
+    }
+} // namespace
+
+QUuid VaultSession::ensureTemplatesGroup(QString* error)
+{
+    if (!canEdit() || m_busy || !m_database) {
+        setError(error, tr("The database is unavailable for editing."));
+        return {};
+    }
+
+    const auto* existingConst = m_database->metadata()->entryTemplatesGroup();
+    auto* existing = existingConst ? m_database->rootGroup()->findGroupByUuid(existingConst->uuid()) : nullptr;
+    if (existing && !existing->isRecycled()) {
+        return existing->uuid();
+    }
+
+    for (auto* child : m_database->rootGroup()->children()) {
+        if (!child || child->isRecycled() || child == m_database->metadata()->recycleBin()) {
+            continue;
+        }
+        if (QString::compare(child->name(), tr("Templates"), Qt::CaseInsensitive) == 0
+            || QString::compare(child->name(), QStringLiteral("Templates"), Qt::CaseInsensitive) == 0) {
+            existing = child;
+            break;
+        }
+    }
+
+    if (!existing) {
+        auto* group = new Group();
+        group->setUuid(QUuid::createUuid());
+        group->setName(tr("Templates"));
+        group->setIcon(Group::DefaultIconNumber);
+        group->setSearchingEnabled(Group::Disable);
+        group->setAutoTypeEnabled(Group::Disable);
+        group->setParent(m_database->rootGroup());
+        existing = group;
+    }
+
+    m_database->metadata()->setEntryTemplatesGroup(existing);
+    m_database->metadata()->setEntryTemplatesGroupChanged(Clock::currentDateTimeUtc());
+    m_database->markAsModified();
+    return existing->uuid();
+}
+
+std::optional<VaultSession::TemplateDefinitionEdit> VaultSession::templateDetails(const QString& templateId) const
+{
+    if (!m_database || m_busy || templateId.trimmed().isEmpty()) {
+        return std::nullopt;
+    }
+
+    const QString trimmed = templateId.trimmed();
+    const QUuid asUuid(trimmed);
+    const auto allTemplates = templates();
+    for (const auto& tmpl : allTemplates) {
+        if (tmpl.id == trimmed || (!asUuid.isNull() && tmpl.entryUuid == asUuid)) {
+            TemplateDefinitionEdit edit;
+            edit.name = tmpl.name;
+            edit.iconNumber = tmpl.iconNumber;
+            if (!tmpl.iconUuid.isNull()) {
+                edit.iconUuid = tmpl.iconUuid;
+            }
+            edit.fields = tmpl.fields;
+            if (!tmpl.builtIn && !tmpl.entryUuid.isNull()) {
+                if (const auto* entry = m_database->rootGroup()->findEntryByUuid(tmpl.entryUuid)) {
+                    edit.notes = entry->notes();
+                    for (auto& field : edit.fields) {
+                        if (field.type == FieldType::Divider || !field.defaultValue.isEmpty() || !field.custom) {
+                            continue;
+                        }
+                        if (entry->attributes()->hasKey(field.key)) {
+                            field.defaultValue = entry->attributes()->value(field.key);
+                        }
+                    }
+                }
+            }
+            return edit;
+        }
+    }
+    return std::nullopt;
+}
+
+QUuid VaultSession::createTemplate(const TemplateDefinitionEdit& edit, QString* error)
+{
+    if (!canEdit() || m_busy || !m_database) {
+        setError(error, tr("The database is unavailable for editing."));
+        return {};
+    }
+
+    const auto groupId = ensureTemplatesGroup(error);
+    if (groupId.isNull()) {
+        return {};
+    }
+    auto* group = m_database->rootGroup()->findGroupByUuid(groupId);
+    if (!group || group->isRecycled()) {
+        setError(error, tr("Templates group is unavailable."));
+        return {};
+    }
+
+    auto* entry = new Entry();
+    entry->setUuid(QUuid::createUuid());
+    if (!validateAndWriteTemplateEntry(*entry, edit, error)) {
+        delete entry;
+        return {};
+    }
+    entry->setGroup(group);
+    m_database->updateTagList();
+    m_database->markAsModified();
+    return entry->uuid();
+}
+
+bool VaultSession::updateTemplate(const QUuid& templateEntryId, const TemplateDefinitionEdit& edit, QString* error)
+{
+    if (!canEdit() || m_busy || !m_database) {
+        setError(error, tr("The database is unavailable for editing."));
+        return false;
+    }
+
+    auto* entry = m_database->rootGroup()->findEntryByUuid(templateEntryId);
+    if (!entry || entry->isRecycled() || entry->attributes()->value(TemplateMarker) != QLatin1String("1")) {
+        setError(error, tr("The template could not be found for editing."));
+        return false;
+    }
+
+    if (!validateAndWriteTemplateEntry(*entry, edit, error)) {
+        return false;
+    }
+
+    m_database->updateTagList();
+    m_database->markAsModified();
+    return true;
+}
+
+QUuid VaultSession::materializeBuiltInTemplate(const QString& builtInTemplateId, QString* error)
+{
+    if (!canEdit() || m_busy || !m_database) {
+        setError(error, tr("The database is unavailable for editing."));
+        return {};
+    }
+    if (!builtInTemplateId.startsWith(QLatin1String("builtin:"))) {
+        setError(error, tr("Only built-in templates can be materialized."));
+        return {};
+    }
+
+    const auto allTemplates = templates();
+    for (const auto& tmpl : allTemplates) {
+        if (tmpl.id == builtInTemplateId) {
+            if (!tmpl.builtIn && !tmpl.entryUuid.isNull()) {
+                return tmpl.entryUuid;
+            }
+            TemplateDefinitionEdit edit;
+            edit.name = tmpl.name;
+            edit.iconNumber = tmpl.iconNumber;
+            if (!tmpl.iconUuid.isNull()) {
+                edit.iconUuid = tmpl.iconUuid;
+            }
+            edit.fields = tmpl.fields;
+            return createTemplate(edit, error);
+        }
+    }
+
+    QString expectedName;
+    for (const auto& bi : builtInTemplates()) {
+        if (bi.id == builtInTemplateId) {
+            expectedName = bi.name;
+            break;
+        }
+    }
+    if (!expectedName.isEmpty()) {
+        for (const auto& tmpl : allTemplates) {
+            if (!tmpl.builtIn && !tmpl.entryUuid.isNull()
+                && QString::compare(tmpl.name, expectedName, Qt::CaseInsensitive) == 0) {
+                return tmpl.entryUuid;
+            }
+        }
+    }
+
+    setError(error, tr("The requested built-in template was not found."));
+    return {};
+}
+
+std::optional<VaultSession::TemplateDefinitionEdit> VaultSession::templateEditFromEntry(const QUuid& entryId) const
+{
+    if (!m_database || m_busy) {
+        return std::nullopt;
+    }
+    const auto* rawEntry = m_database->rootGroup()->findEntryByUuid(entryId);
+    if (!rawEntry || rawEntry->isRecycled()) {
+        return std::nullopt;
+    }
+    if (rawEntry->attributes()->value(TemplateMarker) == QLatin1String("1")) {
+        return templateDetails(Tools::uuidToHex(entryId).toUpper());
+    }
+
+    const auto det = details(entryId);
+    TemplateDefinitionEdit edit;
+    const QString sourceTitle = rawEntry->title().trimmed();
+    edit.name = sourceTitle.isEmpty() ? tr("Custom Template") : sourceTitle;
+    edit.iconNumber = det.iconNumber;
+    if (!det.iconUuid.isNull()) {
+        edit.iconUuid = det.iconUuid;
+    }
+    // Never copy secrets or notes from live entries into reusable template definitions.
+    edit.notes.clear();
+
+    QSet<QString> seenKeys;
+    int pos = 0;
+
+    if (det.hasTemplateSchema) {
+        for (const auto& field : det.fields) {
+            if (!field.fromTemplate) {
+                continue;
+            }
+            TemplateField tf;
+            tf.key = field.key;
+            tf.label = field.label.trimmed().isEmpty() ? field.key : field.label.trimmed();
+            tf.type = field.fieldType;
+            tf.protectedValue = field.protectedValue;
+            tf.custom = field.custom;
+            tf.position = pos++;
+            seenKeys.insert(tf.key);
+            edit.fields.append(tf);
+        }
+    } else {
+        for (const auto& field : det.fields) {
+            if (field.custom) {
+                continue;
+            }
+            if ((field.key == EntryAttributes::UserNameKey || field.key == EntryAttributes::PasswordKey
+                 || field.key == EntryAttributes::URLKey)
+                && field.hasValue) {
+                TemplateField tf;
+                tf.key = field.key;
+                tf.label = field.label.trimmed().isEmpty() ? field.key : field.label.trimmed();
+                tf.type = (field.key == EntryAttributes::PasswordKey)
+                              ? FieldType::ProtectedInline
+                              : (field.key == EntryAttributes::URLKey ? FieldType::Url : FieldType::Inline);
+                tf.protectedValue = (field.key == EntryAttributes::PasswordKey);
+                tf.custom = false;
+                tf.position = pos++;
+                seenKeys.insert(tf.key);
+                edit.fields.append(tf);
+            }
+        }
+    }
+
+    for (const auto& field : det.fields) {
+        if (!field.custom || seenKeys.contains(field.key)) {
+            continue;
+        }
+        TemplateField tf;
+        tf.key = field.key;
+        tf.label = field.label.trimmed().isEmpty() ? field.key : field.label.trimmed();
+        tf.type = field.fieldType;
+        if (tf.type != FieldType::Divider && field.protectedValue) {
+            tf.type = (tf.type == FieldType::Multiline || tf.type == FieldType::ProtectedMultiline)
+                          ? FieldType::ProtectedMultiline
+                          : FieldType::ProtectedInline;
+        }
+        tf.protectedValue = field.protectedValue;
+        tf.custom = true;
+        tf.position = pos++;
+        seenKeys.insert(tf.key);
+        edit.fields.append(tf);
+    }
+
+    return edit;
+}
+
 QStringList VaultSession::tags() const
 {
     return m_database ? m_database->tagList() : QStringList();

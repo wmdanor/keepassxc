@@ -83,6 +83,7 @@ private slots:
     void testEntryAdvancedSettings();
     void testGroupAdvancedOperations();
     void testBackupCloneOrderAndBatchTags();
+    void testCreateUpdateMaterializeAndSaveEntryAsTemplate();
 
 private:
     QTemporaryDir m_dir;
@@ -2209,6 +2210,162 @@ void TestVaultSession::testBackupCloneOrderAndBatchTags()
              qPrintable(error));
     QVERIFY(!session.details(firstId).tags.contains(QStringLiteral("Finance")));
     QVERIFY(!session.details(secondId).tags.contains(QStringLiteral("Finance")));
+}
+
+void TestVaultSession::testCreateUpdateMaterializeAndSaveEntryAsTemplate()
+{
+    const auto path = m_dir.filePath(QStringLiteral("template-crud.kdbx"));
+    QUuid rootId;
+    {
+        Database db;
+        QVERIFY(db.setKey(m_key));
+        rootId = db.rootGroup()->uuid();
+        QString err;
+        QVERIFY2(db.saveAs(path, Database::Atomic, {}, &err), qPrintable(err));
+    }
+
+    VaultSession session;
+    QString error;
+    QVERIFY2(session.unlock(path, QStringLiteral("disposable"), {}, &error), qPrintable(error));
+
+    // 1. Create custom template -> ensures Templates group with search/auto-type disabled
+    VaultSession::TemplateDefinitionEdit createEdit;
+    createEdit.name = QStringLiteral("API Key");
+    createEdit.iconNumber = 30;
+    createEdit.notes = QStringLiteral("Internal service keys");
+    createEdit.fields = {
+        {QStringLiteral("Endpoint"), QStringLiteral("Endpoint"), VaultSession::FieldType::Url, false, true, 0, {}},
+        {QStringLiteral("Token"),
+         QStringLiteral("Token"),
+         VaultSession::FieldType::ProtectedInline,
+         true,
+         true,
+         1,
+         QStringLiteral("should-be-editable-default")},
+        {QString(), QStringLiteral("Deployment"), VaultSession::FieldType::Divider, false, true, 2, {}},
+        {QStringLiteral("Region"),
+         QStringLiteral("Region"),
+         VaultSession::FieldType::Inline,
+         false,
+         true,
+         3,
+         QStringLiteral("us-east-1")},
+    };
+
+    const auto tmplId = session.createTemplate(createEdit, &error);
+    QVERIFY2(!tmplId.isNull(), qPrintable(error));
+
+    const auto templatesGroupId = session.ensureTemplatesGroup(&error);
+    QVERIFY2(!templatesGroupId.isNull(), qPrintable(error));
+    const auto tmplGroupItem = session.groupDetails(templatesGroupId);
+    QVERIFY(tmplGroupItem.isTemplatesGroup);
+    QCOMPARE(tmplGroupItem.searchingEnabled, static_cast<int>(Group::Disable));
+    QCOMPARE(tmplGroupItem.autoTypeEnabled, static_cast<int>(Group::Disable));
+
+    const auto* rawTmpl = session.legacyEntry(tmplId);
+    QVERIFY(rawTmpl);
+    QCOMPARE(rawTmpl->attributes()->value(QStringLiteral("_etm_template")), QStringLiteral("1"));
+    QCOMPARE(rawTmpl->attributes()->value(QStringLiteral("_etm_title_Endpoint")), QStringLiteral("Endpoint"));
+    QCOMPARE(rawTmpl->attributes()->value(QStringLiteral("_etm_type_Endpoint")), QStringLiteral("Inline URL"));
+    QCOMPARE(rawTmpl->attributes()->value(QStringLiteral("_etm_type_Token")), QStringLiteral("Protected Inline"));
+    QCOMPARE(rawTmpl->notes(), QStringLiteral("Internal service keys"));
+
+    const auto tmplHexId = Tools::uuidToHex(tmplId).toUpper();
+    const auto loadedDetails = session.templateDetails(tmplHexId);
+    QVERIFY(loadedDetails.has_value());
+    QCOMPARE(loadedDetails->name, QStringLiteral("API Key"));
+    QCOMPARE(loadedDetails->fields.size(), 4);
+    QCOMPARE(loadedDetails->fields.last().defaultValue, QStringLiteral("us-east-1"));
+
+    // Create entry linked to the new template
+    VaultSession::EntryEdit entryEdit;
+    entryEdit.templateId = tmplHexId;
+    entryEdit.standardFields.insert(EntryAttributes::TitleKey, QStringLiteral("Billing Service"));
+    entryEdit.customFields.append(
+        {std::nullopt, QStringLiteral("Endpoint"), QStringLiteral("https://billing.internal"), false});
+    entryEdit.customFields.append({std::nullopt, QStringLiteral("Token"), QStringLiteral("tok_live_999"), true});
+    const auto linkedEntryId = session.createEntry(rootId, entryEdit, &error);
+    QVERIFY2(!linkedEntryId.isNull(), qPrintable(error));
+
+    // 2. Update template: reorder fields, rename Endpoint label while keeping key, add Workspace field
+    VaultSession::TemplateDefinitionEdit updateEdit = *loadedDetails;
+    updateEdit.name = QStringLiteral("Service API");
+    QVERIFY(!updateEdit.fields.isEmpty());
+    updateEdit.fields[0].label = QStringLiteral("Base URL");
+    updateEdit.fields.swapItemsAt(0, 1);
+    updateEdit.fields.append({QStringLiteral("Workspace"),
+                              QStringLiteral("Workspace"),
+                              VaultSession::FieldType::Inline,
+                              false,
+                              true,
+                              4,
+                              {}});
+    QVERIFY2(session.updateTemplate(tmplId, updateEdit, &error), qPrintable(error));
+
+    const auto linkedDetails = session.details(linkedEntryId);
+    QCOMPARE(linkedDetails.templateName, QStringLiteral("Service API"));
+    QCOMPARE(linkedDetails.templateId, tmplId);
+    bool sawRenamedEndpoint = false;
+    bool sawNewWorkspace = false;
+    int tokenPos = -1;
+    int endpointPos = -1;
+    for (const auto& f : linkedDetails.fields) {
+        if (f.key == QStringLiteral("Endpoint")) {
+            sawRenamedEndpoint = true;
+            QCOMPARE(f.label, QStringLiteral("Base URL"));
+            QCOMPARE(f.value, QStringLiteral("https://billing.internal"));
+            endpointPos = f.templatePosition;
+        } else if (f.key == QStringLiteral("Token")) {
+            tokenPos = f.templatePosition;
+        } else if (f.key == QStringLiteral("Workspace")) {
+            sawNewWorkspace = true;
+            QVERIFY(f.fromTemplate);
+        }
+    }
+    QVERIFY(sawRenamedEndpoint);
+    QVERIFY(sawNewWorkspace);
+    QVERIFY(tokenPos >= 0 && endpointPos > tokenPos);
+
+    // 3. Materialize built-in template idempotently
+    const auto wifiUuid1 = session.materializeBuiltInTemplate(QStringLiteral("builtin:wifi"), &error);
+    QVERIFY2(!wifiUuid1.isNull(), qPrintable(error));
+    const auto wifiUuid2 = session.materializeBuiltInTemplate(QStringLiteral("builtin:wifi"), &error);
+    QCOMPARE(wifiUuid2, wifiUuid1);
+
+    // 4. Save live entry with secrets as a template draft -> must omit secrets & notes
+    VaultSession::EntryEdit secretEdit;
+    secretEdit.standardFields.insert(EntryAttributes::TitleKey, QStringLiteral("Prod DB"));
+    secretEdit.standardFields.insert(EntryAttributes::UserNameKey, QStringLiteral("dbadmin"));
+    secretEdit.standardFields.insert(EntryAttributes::PasswordKey, QStringLiteral("SuperSecret!42"));
+    secretEdit.standardFields.insert(EntryAttributes::URLKey, QStringLiteral("https://db.prod.local"));
+    secretEdit.standardFields.insert(EntryAttributes::NotesKey, QStringLiteral("Private recovery codes"));
+    secretEdit.customFields.append({std::nullopt, QStringLiteral("Secret Key"), QStringLiteral("s3cr3t"), true});
+    secretEdit.customFields.append({std::nullopt, QStringLiteral("Region"), QStringLiteral("eu-west-1"), false});
+    const auto sourceEntryId = session.createEntry(rootId, secretEdit, &error);
+    QVERIFY2(!sourceEntryId.isNull(), qPrintable(error));
+
+    const auto extracted = session.templateEditFromEntry(sourceEntryId);
+    QVERIFY(extracted.has_value());
+    QCOMPARE(extracted->name, QStringLiteral("Prod DB"));
+    QVERIFY(extracted->notes.isEmpty());
+    QVERIFY(extracted->fields.size() >= 5);
+    for (const auto& f : extracted->fields) {
+        QVERIFY2(f.defaultValue.isEmpty(), qPrintable(QStringLiteral("Expected empty default for %1").arg(f.key)));
+    }
+
+    const auto derivedTmplId = session.createTemplate(*extracted, &error);
+    QVERIFY2(!derivedTmplId.isNull(), qPrintable(error));
+
+    // Persist to disk and reopen
+    QVERIFY2(session.save(&error), qPrintable(error));
+    session.lock();
+
+    Database reopened;
+    QVERIFY2(reopened.open(path, m_key, &error), qPrintable(error));
+    QVERIFY(reopened.metadata()->entryTemplatesGroup() != nullptr);
+    QVERIFY(reopened.rootGroup()->findEntryByUuid(tmplId) != nullptr);
+    QVERIFY(reopened.rootGroup()->findEntryByUuid(wifiUuid1) != nullptr);
+    QVERIFY(reopened.rootGroup()->findEntryByUuid(derivedTmplId) != nullptr);
 }
 
 #include "TestVaultSession.moc"

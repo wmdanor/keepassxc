@@ -78,6 +78,7 @@ public:
     void hideWindow();
 
 protected:
+    bool eventFilter(QObject* obj, QEvent* event) override;
     void changeEvent(QEvent* event) override;
     void closeEvent(QCloseEvent* event) override;
     void resizeEvent(QResizeEvent* event) override;
@@ -342,10 +343,18 @@ private:
     QString m_bannerFullError;
     QTimer m_syncAgeTimer;
     QTimer m_syncBannerTimer;
+    int m_syncBannerAutoHideMs = 0;
 
     QPushButton* m_syncButton = nullptr;
     QMenu* m_syncMenu = nullptr;
     QFrame* m_syncBanner = nullptr;
+
+    QAction* m_manageTemplatesAction = nullptr;
+
+    void createTemplateInteractive(QWidget* dialogParent = nullptr);
+    void editTemplateInteractive(const QString& templateId, QWidget* dialogParent = nullptr);
+    void saveEntryAsTemplateInteractive(const QUuid& entryId);
+    void openTemplateManager();
     QLabel* m_syncBannerTitle = nullptr;
     QLabel* m_syncBannerDetail = nullptr;
     QProgressBar* m_syncBannerProgress = nullptr;

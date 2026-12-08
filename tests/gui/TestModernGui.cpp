@@ -52,6 +52,7 @@
 #include "gui2/ModernTheme.h"
 #include "gui2/ModernWindow.h"
 #include "gui2/PasswordGeneratorPanel.h"
+#include "gui2/TemplateEditorDialog.h"
 #include "keeshare/KeeShare.h"
 #include "keeshare/KeeShareSettings.h"
 #include "keys/FileKey.h"
@@ -303,6 +304,7 @@ private slots:
     void testFdoSecretsBridgeAndSettingsPage();
     void testConvenienceParityActions();
     void testAutoTypeQuickDialogRecentStatePersistence();
+    void testTemplateCreateEditCustomizeAndSaveFromEntry();
 
 private:
     QString createDisposableVault(const QString& filename, QUuid* entryUuid = nullptr);
@@ -4129,7 +4131,7 @@ void TestModernGui::testRemoteSyncStatusPersistenceAndBanner()
     QTRY_COMPARE(syncButton->property("syncState").toString(), QStringLiteral("synced"));
     QVERIFY(syncButton->text().contains(QStringLiteral("just now")));
 
-    // 8. Upload failure -> Error state + persistent top banner + Retry recovery
+    // 8. Upload failure -> Error state + bottom-right floating banner + 20s auto-hide with hover pause + Retry
     failUpload = true;
     QMetaObject::invokeMethod(syncMenu, "aboutToShow", Qt::DirectConnection);
     cloudAction = syncMenu->findChild<QAction*>(QStringLiteral("actionRemoteSync_Cloud"));
@@ -4141,12 +4143,25 @@ void TestModernGui::testRemoteSyncStatusPersistenceAndBanner()
     QCOMPARE(syncButton->text(), QStringLiteral("Sync failed"));
     QVERIFY(banner->isVisible());
     QCOMPARE(pages->geometry(), pagesGeomBefore);
+    const QWidget* central = m_window->centralWidget();
+    QVERIFY(central);
     QVERIFY(banner->geometry().left() >= 0);
-    QVERIFY(banner->geometry().right() < m_window->centralWidget()->width());
+    QVERIFY(banner->geometry().right() < central->width());
+    QVERIFY(banner->geometry().right() >= central->width() - 32);
+    QVERIFY(banner->geometry().bottom() >= central->height() - 40);
+    QVERIFY(banner->geometry().top() > central->height() / 2);
     QCOMPARE(banner->property("bannerState").toString(), QStringLiteral("error"));
+    QVERIFY(banner->property("autoHideActive").toBool());
     QVERIFY(retryBtn->isVisible());
     QVERIFY(dismissBtn->isVisible());
     QVERIFY(detailsBtn->isVisible());
+
+    QEvent enterEvent(QEvent::Enter);
+    QCoreApplication::sendEvent(banner, &enterEvent);
+    QVERIFY(!banner->property("autoHideActive").toBool());
+    QEvent leaveEvent(QEvent::Leave);
+    QCoreApplication::sendEvent(banner, &leaveEvent);
+    QVERIFY(banner->property("autoHideActive").toBool());
 
     failUpload = false;
     retryBtn->click();
@@ -4154,11 +4169,195 @@ void TestModernGui::testRemoteSyncStatusPersistenceAndBanner()
     QTRY_COMPARE(syncButton->property("syncState").toString(), QStringLiteral("synced"));
     QVERIFY(syncButton->text().contains(QStringLiteral("just now")));
     QCOMPARE(banner->property("bannerState").toString(), QStringLiteral("success"));
+    QVERIFY(banner->property("autoHideActive").toBool());
     QCOMPARE(pages->geometry(), pagesGeomBefore);
 
     dismissBtn->click();
     QTRY_VERIFY(!banner->isVisible());
+    QVERIFY(!banner->property("autoHideActive").toBool());
     QCOMPARE(pages->geometry(), pagesGeomBefore);
+}
+
+void TestModernGui::testTemplateCreateEditCustomizeAndSaveFromEntry()
+{
+    QUuid existingEntryId;
+    const auto vaultPath = createDisposableVault(QStringLiteral("modern-templates.kdbx"), &existingEntryId);
+    m_window->openDatabase(vaultPath, QStringLiteral("disposable"));
+    auto* pages = m_window->findChild<QStackedWidget*>();
+    QTRY_COMPARE(pages->currentIndex(), 1);
+
+    auto* templateButton = m_window->findChild<QPushButton*>(QStringLiteral("newTemplateButton"));
+    QVERIFY(templateButton && templateButton->menu());
+    auto* templateMenu = templateButton->menu();
+    QMetaObject::invokeMethod(templateMenu, "aboutToShow", Qt::DirectConnection);
+    auto* newTemplateAction = templateMenu->findChild<QAction*>(QStringLiteral("actionNewTemplateDefinition"));
+    QVERIFY(newTemplateAction != nullptr);
+    QVERIFY(templateMenu->findChild<QAction*>(QStringLiteral("actionManageTemplates")) != nullptr);
+
+    // 1. Create a custom "API Key" template via Template ▾ -> New Template…
+    handleModalDialogByName(QStringLiteral("templateEditorDialog"), [](QDialog* dlg) {
+        auto* nameEdit = dlg->findChild<QLineEdit*>(QStringLiteral("templateNameEdit"));
+        auto* addFieldBtn = dlg->findChild<QPushButton*>(QStringLiteral("templateAddFieldButton"));
+        auto* addDividerBtn = dlg->findChild<QPushButton*>(QStringLiteral("templateAddDividerButton"));
+        auto* saveBtn = dlg->findChild<QPushButton*>(QStringLiteral("templateEditorSave"));
+        QVERIFY(nameEdit && addFieldBtn && addDividerBtn && saveBtn);
+
+        nameEdit->setText(QStringLiteral("API Key"));
+
+        addFieldBtn->click();
+        addFieldBtn->click();
+        addDividerBtn->click();
+        addFieldBtn->click();
+
+        const auto labelEdits = dlg->findChildren<QLineEdit*>(QStringLiteral("templateFieldLabelEdit"));
+        const auto typeCombos = dlg->findChildren<QComboBox*>(QStringLiteral("templateFieldTypeCombo"));
+        const auto defaultEdits = dlg->findChildren<QLineEdit*>(QStringLiteral("templateFieldDefaultEdit"));
+        QCOMPARE(labelEdits.size(), 4);
+        QCOMPARE(typeCombos.size(), 3);
+        QCOMPARE(defaultEdits.size(), 3);
+
+        labelEdits[0]->setText(QStringLiteral("Endpoint"));
+        typeCombos[0]->setCurrentIndex(typeCombos[0]->findData(static_cast<int>(VaultSession::FieldType::Url)));
+        labelEdits[1]->setText(QStringLiteral("Token"));
+        typeCombos[1]->setCurrentIndex(
+            typeCombos[1]->findData(static_cast<int>(VaultSession::FieldType::ProtectedInline)));
+        labelEdits[2]->setText(QStringLiteral("Environment"));
+        labelEdits[3]->setText(QStringLiteral("Region"));
+        defaultEdits[2]->setText(QStringLiteral("us-east-1"));
+
+        saveBtn->click();
+    });
+    newTemplateAction->trigger();
+
+    // 2. Verify "API Key" appears in Template ▾ and pre-populates default value in EntryEditorWidget
+    QMetaObject::invokeMethod(templateMenu, "aboutToShow", Qt::DirectConnection);
+    auto* apiKeyAction = templateMenu->findChild<QAction*>(QStringLiteral("actionNewTemplate_API Key"));
+    QVERIFY(apiKeyAction);
+    apiKeyAction->trigger();
+
+    auto* editor = m_window->findChild<EntryEditorWidget*>();
+    QVERIFY(editor);
+    auto* titleEdit = editor->findChild<QLineEdit*>(QStringLiteral("editorTitle"));
+    auto* regionEdit = editor->findChild<QLineEdit*>(QStringLiteral("editorTemplateField_Region"));
+    auto* tokenEdit = editor->findChild<QLineEdit*>(QStringLiteral("editorTemplateField_Token"));
+    auto* saveEditor = editor->findChild<QPushButton*>(QStringLiteral("editorSave"));
+    QVERIFY(titleEdit && regionEdit && tokenEdit && saveEditor);
+    QCOMPARE(regionEdit->text(), QStringLiteral("us-east-1"));
+    titleEdit->setText(QStringLiteral("Payment API"));
+    tokenEdit->setText(QStringLiteral("tok_secret_123"));
+    saveEditor->click();
+    QTRY_VERIFY(m_window->findChild<EntryEditorWidget*>() == nullptr);
+
+    // 3. Customize built-in "Wi-Fi Network" via Template ▾ -> Manage Templates…
+    QMetaObject::invokeMethod(templateMenu, "aboutToShow", Qt::DirectConnection);
+    auto* manageTemplatesAction = templateMenu->findChild<QAction*>(QStringLiteral("actionManageTemplates"));
+    QVERIFY(manageTemplatesAction);
+    handleModalDialogByName(QStringLiteral("templateManagerDialog"), [this](QDialog* mgr) {
+        auto* list = mgr->findChild<QListWidget*>(QStringLiteral("templateManagerList"));
+        auto* editBtn = mgr->findChild<QPushButton*>(QStringLiteral("templateManagerEditButton"));
+        auto* closeBtn = mgr->findChild<QPushButton*>(QStringLiteral("templateManagerCloseButton"));
+        QVERIFY(list && editBtn && closeBtn);
+
+        bool foundWifi = false;
+        for (int i = 0; i < list->count(); ++i) {
+            if (list->item(i)->text().contains(QStringLiteral("Wi-Fi"))) {
+                list->setCurrentRow(i);
+                foundWifi = true;
+                break;
+            }
+        }
+        QVERIFY(foundWifi);
+        QCOMPARE(editBtn->text(), QStringLiteral("Customize…"));
+
+        handleModalDialogByName(QStringLiteral("templateEditorDialog"), [](QDialog* ed) {
+            auto* addFieldBtn = ed->findChild<QPushButton*>(QStringLiteral("templateAddFieldButton"));
+            auto* saveBtn = ed->findChild<QPushButton*>(QStringLiteral("templateEditorSave"));
+            QVERIFY(addFieldBtn && saveBtn);
+            addFieldBtn->click();
+            const auto labels = ed->findChildren<QLineEdit*>(QStringLiteral("templateFieldLabelEdit"));
+            QVERIFY(!labels.isEmpty());
+            labels.last()->setText(QStringLiteral("VLAN"));
+            saveBtn->click();
+        });
+        editBtn->click();
+
+        QCOMPARE(editBtn->text(), QStringLiteral("Edit…"));
+        closeBtn->click();
+    });
+    manageTemplatesAction->trigger();
+
+    // 4. Save an existing credential entry as a reusable template via More ▾ -> Save as Template…
+    auto* entries = m_window->findChild<QListWidget*>(QStringLiteral("entryList"));
+    QVERIFY(entries);
+    entries->clearSelection();
+    bool selectedExisting = false;
+    for (int i = 0; i < entries->count(); ++i) {
+        if (entries->item(i)->data(Qt::UserRole).toUuid() == existingEntryId) {
+            entries->setCurrentRow(i, QItemSelectionModel::ClearAndSelect);
+            selectedExisting = true;
+            break;
+        }
+    }
+    QVERIFY(selectedExisting);
+    QTRY_VERIFY(m_window->findChild<QPushButton*>(QStringLiteral("viewMoreButton")) != nullptr);
+    auto* moreBtn = m_window->findChild<QPushButton*>(QStringLiteral("viewMoreButton"));
+    QVERIFY(moreBtn && moreBtn->menu());
+    auto* saveAsTemplateAction = moreBtn->menu()->findChild<QAction*>(QStringLiteral("actionSaveAsTemplate"));
+    QVERIFY(saveAsTemplateAction && saveAsTemplateAction->isEnabled());
+
+    handleModalDialogByName(QStringLiteral("templateEditorDialog"), [](QDialog* ed) {
+        auto* nameEdit = ed->findChild<QLineEdit*>(QStringLiteral("templateNameEdit"));
+        auto* notesEdit = ed->findChild<QPlainTextEdit*>(QStringLiteral("templateNotesEdit"));
+        auto* saveBtn = ed->findChild<QPushButton*>(QStringLiteral("templateEditorSave"));
+        QVERIFY(nameEdit && notesEdit && saveBtn);
+        QVERIFY(notesEdit->toPlainText().isEmpty());
+        for (auto* defEdit : ed->findChildren<QLineEdit*>(QStringLiteral("templateFieldDefaultEdit"))) {
+            QVERIFY(defEdit->text().isEmpty());
+        }
+        nameEdit->setText(QStringLiteral("Saved Service Template"));
+        saveBtn->click();
+    });
+    saveAsTemplateAction->trigger();
+
+    QMetaObject::invokeMethod(templateMenu, "aboutToShow", Qt::DirectConnection);
+    QVERIFY(templateMenu->findChild<QAction*>(QStringLiteral("actionNewTemplate_Saved Service Template")) != nullptr);
+
+    // 5. Inspect template definition entry in the Templates group -> Edit template & Edit fields work
+    auto* groups = m_window->findChild<QTreeWidget*>(QStringLiteral("groupTree"));
+    QVERIFY(groups);
+    bool selectedTemplatesGroup = false;
+    QList<QTreeWidgetItem*> stack;
+    for (int i = 0; i < groups->topLevelItemCount(); ++i) {
+        stack.append(groups->topLevelItem(i));
+    }
+    while (!stack.isEmpty()) {
+        auto* item = stack.takeFirst();
+        if (item->text(0) == QStringLiteral("Templates")) {
+            groups->setCurrentItem(item);
+            selectedTemplatesGroup = true;
+            break;
+        }
+        for (int i = 0; i < item->childCount(); ++i) {
+            stack.append(item->child(i));
+        }
+    }
+    QVERIFY(selectedTemplatesGroup);
+    QTRY_VERIFY(entries->count() >= 3);
+    entries->clearSelection();
+    entries->setCurrentRow(0, QItemSelectionModel::ClearAndSelect);
+    QTRY_VERIFY(m_window->findChild<QPushButton*>(QStringLiteral("viewEditButton")) != nullptr);
+    auto* viewEditBtn = m_window->findChild<QPushButton*>(QStringLiteral("viewEditButton"));
+    auto* editFieldsBtn = m_window->findChild<QPushButton*>(QStringLiteral("viewEditTemplateFieldsButton"));
+    QVERIFY(viewEditBtn && editFieldsBtn);
+    QCOMPARE(viewEditBtn->text(), QStringLiteral("Edit template"));
+    QCOMPARE(editFieldsBtn->text(), QStringLiteral("Edit fields"));
+
+    handleModalDialogByName(QStringLiteral("templateEditorDialog"), [](QDialog* ed) {
+        auto* saveBtn = ed->findChild<QPushButton*>(QStringLiteral("templateEditorSave"));
+        QVERIFY(saveBtn);
+        ed->reject();
+    });
+    editFieldsBtn->click();
 }
 
 #include "TestModernGui.moc"

@@ -18,6 +18,7 @@
 #include "gui2/ModernWindow.h"
 #include "gui2/PasswordGeneratorPanel.h"
 #include "gui2/RemoteSyncState.h"
+#include "gui2/TemplateEditorDialog.h"
 #include "keys/CompositeKey.h"
 #include "keys/PasswordKey.h"
 
@@ -594,6 +595,52 @@ int main(int argc, char* argv[])
             dlg->accept();
             pumpUi(60);
         }
+        if (auto* tmplBtn = window.findChild<QPushButton*>(QStringLiteral("newTemplateButton"))) {
+            if (auto* tmplMenu = tmplBtn->menu()) {
+                QMetaObject::invokeMethod(tmplMenu, "aboutToShow", Qt::DirectConnection);
+                if (auto* manageAct = tmplMenu->findChild<QAction*>(QStringLiteral("actionManageTemplates"))) {
+                    QTimer::singleShot(140, [&]() {
+                        auto* mgr = window.findChild<TemplateManagerDialog*>();
+                        if (!mgr) {
+                            return;
+                        }
+                        if (auto* list = mgr->findChild<QListWidget*>(QStringLiteral("templateManagerList"))) {
+                            if (list->count() > 0) {
+                                list->setCurrentRow(0);
+                            }
+                        }
+                        pumpUi(60);
+                        if (auto* editTmplBtn =
+                                mgr->findChild<QPushButton*>(QStringLiteral("templateManagerEditButton"))) {
+                            QTimer::singleShot(140, [&]() {
+                                if (auto* ed = mgr->findChild<TemplateEditorDialog*>()) {
+                                    if (auto* addDivBtn =
+                                            ed->findChild<QPushButton*>(QStringLiteral("templateAddDividerButton"))) {
+                                        addDivBtn->click();
+                                        pumpUi(40);
+                                        for (auto* le :
+                                             ed->findChildren<QLineEdit*>(QStringLiteral("templateFieldLabelEdit"))) {
+                                            if (le->text().isEmpty()) {
+                                                le->setText(QStringLiteral("Security Details"));
+                                            }
+                                        }
+                                    }
+                                    pumpUi(80);
+                                    rec.snap(ed, outDir + QStringLiteral("/modern_16_template_editor_light.png"));
+                                    ed->reject();
+                                }
+                                QTimer::singleShot(60, [mgr]() { mgr->reject(); });
+                            });
+                            editTmplBtn->click();
+                        } else {
+                            mgr->reject();
+                        }
+                    });
+                    manageAct->trigger();
+                    pumpUi(80);
+                }
+            }
+        }
         if (auto* lockBtn = window.findChild<QPushButton*>(QStringLiteral("lockButton"))) {
             lockBtn->click();
             pumpUi(60);
@@ -721,11 +768,63 @@ int main(int argc, char* argv[])
                     act->trigger();
                     pumpUi(120);
                     rec.snap(&window, outDir + QStringLiteral("/modern_14_sync_error_dark.png"));
+                    if (auto* dismissBtn = window.findChild<QPushButton*>(QStringLiteral("syncBannerDismissButton"))) {
+                        dismissBtn->click();
+                        pumpUi(60);
+                    }
                 }
             }
         }
         RemoteHandler::setRemoteProcessFunc(
             [](QObject* parent) { return QScopedPointer<RemoteProcess>(new RemoteProcess(parent)); });
+
+        if (auto* tmplBtn = window.findChild<QPushButton*>(QStringLiteral("newTemplateButton"))) {
+            if (auto* tmplMenu = tmplBtn->menu()) {
+                QMetaObject::invokeMethod(tmplMenu, "aboutToShow", Qt::DirectConnection);
+                if (auto* manageAct = tmplMenu->findChild<QAction*>(QStringLiteral("actionManageTemplates"))) {
+                    QTimer::singleShot(140, [&]() {
+                        auto* mgr = window.findChild<TemplateManagerDialog*>();
+                        if (!mgr) {
+                            return;
+                        }
+                        if (auto* list = mgr->findChild<QListWidget*>(QStringLiteral("templateManagerList"))) {
+                            if (list->count() > 0) {
+                                list->setCurrentRow(0);
+                            }
+                        }
+                        pumpUi(80);
+                        rec.snap(mgr, outDir + QStringLiteral("/modern_18_template_manager_dark.png"));
+                        if (auto* editTmplBtn =
+                                mgr->findChild<QPushButton*>(QStringLiteral("templateManagerEditButton"))) {
+                            QTimer::singleShot(140, [&]() {
+                                if (auto* ed = mgr->findChild<TemplateEditorDialog*>()) {
+                                    if (auto* addDivBtn =
+                                            ed->findChild<QPushButton*>(QStringLiteral("templateAddDividerButton"))) {
+                                        addDivBtn->click();
+                                        pumpUi(40);
+                                        for (auto* le :
+                                             ed->findChildren<QLineEdit*>(QStringLiteral("templateFieldLabelEdit"))) {
+                                            if (le->text().isEmpty()) {
+                                                le->setText(QStringLiteral("Security Details"));
+                                            }
+                                        }
+                                    }
+                                    pumpUi(80);
+                                    rec.snap(ed, outDir + QStringLiteral("/modern_17_template_editor_dark.png"));
+                                    ed->reject();
+                                }
+                                QTimer::singleShot(60, [mgr]() { mgr->reject(); });
+                            });
+                            editTmplBtn->click();
+                        } else {
+                            mgr->reject();
+                        }
+                    });
+                    manageAct->trigger();
+                    pumpUi(80);
+                }
+            }
+        }
 
         if (auto* lockBtn = window.findChild<QPushButton*>(QStringLiteral("lockButton"))) {
             lockBtn->click();

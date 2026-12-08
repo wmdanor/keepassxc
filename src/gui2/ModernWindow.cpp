@@ -25,6 +25,7 @@
 #include "ModernTheme.h"
 #include "PasswordGeneratorPanel.h"
 #include "RemoteSyncState.h"
+#include "TemplateEditorDialog.h"
 #include "autotype/AutoType.h"
 #ifdef KPXC_FEATURE_BROWSER
 #include "browser/BrowserService.h"
@@ -700,6 +701,7 @@ ModernWindow::ModernWindow(bool allowScreenCapture)
     bannerLayout->addWidget(m_syncBannerRetryButton);
     bannerLayout->addWidget(m_syncBannerDismissButton);
     m_syncBanner->setVisible(false);
+    m_syncBanner->installEventFilter(this);
 
     m_pages = new QStackedWidget(m_body);
     m_pages->addWidget(createUnlockPage());
@@ -972,6 +974,8 @@ void ModernWindow::buildVaultMenu()
     m_changeKeyAction->setObjectName(QStringLiteral("actionChangeMasterKey"));
     m_reportsAction = m_vaultMenu->addAction(tr("Database Reports…"), this, &ModernWindow::openDatabaseReports);
     m_reportsAction->setObjectName(QStringLiteral("actionDatabaseReports"));
+    m_manageTemplatesAction = m_vaultMenu->addAction(tr("Templates…"), this, &ModernWindow::openTemplateManager);
+    m_manageTemplatesAction->setObjectName(QStringLiteral("actionVaultManageTemplates"));
     m_quickAutoTypeAction = m_vaultMenu->addAction(tr("Quick Auto-Type…"), this, [this] { performGlobalAutoType({}); });
     m_quickAutoTypeAction->setObjectName(QStringLiteral("actionQuickAutoType"));
     m_quickAutoTypeAction->setVisible(autoType()->isAvailable());
@@ -1245,6 +1249,17 @@ void ModernWindow::rebuildNewTemplateMenu()
             connect(action, &QAction::triggered, this, [this, id = tmpl.id] { startNewEntryWithTemplate(id); });
         }
     }
+
+    m_newTemplateMenu->addSeparator();
+    auto* newTemplateAction =
+        m_newTemplateMenu->addAction(icons()->icon(QStringLiteral("entry-new")), tr("New Template…"));
+    newTemplateAction->setObjectName(QStringLiteral("actionNewTemplateDefinition"));
+    connect(newTemplateAction, &QAction::triggered, this, [this] { createTemplateInteractive(); });
+
+    auto* manageTemplatesAction =
+        m_newTemplateMenu->addAction(icons()->icon(QStringLiteral("entry-edit")), tr("Manage Templates…"));
+    manageTemplatesAction->setObjectName(QStringLiteral("actionManageTemplates"));
+    connect(manageTemplatesAction, &QAction::triggered, this, &ModernWindow::openTemplateManager);
 }
 
 void ModernWindow::buildThemeMenu()
@@ -2014,6 +2029,9 @@ void ModernWindow::updateActionIcons()
     }
     if (m_reportsAction) {
         m_reportsAction->setIcon(icons()->icon(QStringLiteral("reports")));
+    }
+    if (m_manageTemplatesAction) {
+        m_manageTemplatesAction->setIcon(icons()->icon(QStringLiteral("entry-edit")));
     }
     if (m_quickAutoTypeAction) {
         m_quickAutoTypeAction->setIcon(icons()->icon(QStringLiteral("auto-type")));
@@ -3394,7 +3412,7 @@ void ModernWindow::syncWithRemote(const QString& profileName)
         const QString absTime = RemoteSyncState::formatAbsoluteTime(nowSec, nowSec);
         const QString detail = outcomeText.isEmpty() ? absTime : QStringLiteral("%1 · %2").arg(outcomeText, absTime);
         showSyncBanner(
-            QStringLiteral("success"), tr("Synced '%1'").arg(targetProfile), detail, false, false, {}, 10000);
+            QStringLiteral("success"), tr("Synced '%1'").arg(targetProfile), detail, false, false, {}, 15000);
     } else if (result.canceled) {
         m_lastSyncErrorProfile = targetProfile;
         showSyncBanner(QStringLiteral("canceled"),
@@ -3403,7 +3421,7 @@ void ModernWindow::syncWithRemote(const QString& profileName)
                        false,
                        true,
                        {},
-                       8000);
+                       12000);
     } else {
         m_lastSyncError = result.errorMessage;
         m_lastSyncErrorProfile = targetProfile;
@@ -3413,7 +3431,7 @@ void ModernWindow::syncWithRemote(const QString& profileName)
                        false,
                        true,
                        result.errorMessage,
-                       0);
+                       20000);
     }
 
     if (m_session.isUnlocked()) {
@@ -3659,18 +3677,24 @@ void ModernWindow::showSyncBanner(const QString& state,
         !fullError.isEmpty() && (fullError.contains(QLatin1Char('\n')) || fullError.length() > 110);
     m_syncBannerDetailsButton->setVisible(hasExtraDetails);
     m_syncBannerDismissButton->setVisible(!showProgress);
+    m_syncBannerAutoHideMs = autoHideMs;
+    m_syncBanner->setProperty("autoHideActive", autoHideMs > 0);
     m_syncBanner->setVisible(true);
     repositionSyncBanner();
     if (autoHideMs > 0) {
         m_syncBannerTimer.start(autoHideMs);
+    } else {
+        m_syncBannerTimer.stop();
     }
 }
 
 void ModernWindow::hideSyncBanner()
 {
     m_syncBannerTimer.stop();
+    m_syncBannerAutoHideMs = 0;
     m_bannerFullError.clear();
     if (m_syncBanner) {
+        m_syncBanner->setProperty("autoHideActive", false);
         m_syncBanner->setVisible(false);
     }
 }
@@ -3683,7 +3707,7 @@ void ModernWindow::repositionSyncBanner()
 
     constexpr int Margin = 16;
     const int availW = std::max(240, m_body->width() - Margin * 2);
-    const int maxW = std::min(availW, 640);
+    const int maxW = std::min(availW, 540);
 
     m_syncBanner->ensurePolished();
     m_syncBanner->setMaximumWidth(maxW);
@@ -3698,15 +3722,8 @@ void ModernWindow::repositionSyncBanner()
                             : hint.height();
     m_syncBanner->resize(targetW, targetH);
 
-    int x = m_body->width() - targetW - Margin;
-    int y = 48;
-    if (m_syncButton && m_syncButton->isVisible()) {
-        const QPoint btnCenterBottom =
-            m_syncButton->mapTo(m_body, QPoint(m_syncButton->width() / 2, m_syncButton->height()));
-        x = btnCenterBottom.x() - targetW / 2;
-        y = btnCenterBottom.y() + 8;
-    }
-    x = std::clamp(x, Margin, std::max(Margin, m_body->width() - targetW - Margin));
+    const int x = std::max(Margin, m_body->width() - targetW - Margin);
+    const int y = std::max(Margin, m_body->height() - targetH - 14);
     m_syncBanner->move(x, y);
     m_syncBanner->raise();
 }
@@ -4392,6 +4409,9 @@ void ModernWindow::updateSession(bool unlocked)
     if (m_reportsAction) {
         m_reportsAction->setEnabled(unlocked);
     }
+    if (m_manageTemplatesAction) {
+        m_manageTemplatesAction->setEnabled(unlocked && m_session.canEdit() && !m_session.isBusy());
+    }
     if (m_quickAutoTypeAction) {
         m_quickAutoTypeAction->setEnabled(unlocked && autoType()->isAvailable() && !m_session.isBusy());
     }
@@ -4747,7 +4767,7 @@ void ModernWindow::updateDetail()
             header->addWidget(autoTypeButton, 0, Qt::AlignTop);
         }
 
-        auto* editButton = new QPushButton(tr("Edit"), panel);
+        auto* editButton = new QPushButton(details.isTemplateDefinition ? tr("Edit template") : tr("Edit"), panel);
         editButton->setObjectName(QStringLiteral("viewEditButton"));
         editButton->setProperty("role", QStringLiteral("subtleAction"));
         editButton->setIcon(icons()->icon(QStringLiteral("entry-edit")));
@@ -4817,6 +4837,15 @@ void ModernWindow::updateDetail()
             connect(removePasskeyAction, &QAction::triggered, this, [this, id] { removePasskeyInteractive(id); });
         }
 #endif
+        if (!details.isTemplateDefinition && !details.recycled) {
+            moreMenu->addSeparator();
+            auto* saveAsTemplateAction =
+                moreMenu->addAction(icons()->icon(QStringLiteral("entry-new")), tr("Save as Template…"));
+            saveAsTemplateAction->setObjectName(QStringLiteral("actionSaveAsTemplate"));
+            saveAsTemplateAction->setEnabled(editable);
+            connect(
+                saveAsTemplateAction, &QAction::triggered, this, [this, id] { saveEntryAsTemplateInteractive(id); });
+        }
         moreMenu->addSeparator();
         const bool permanent = details.recycled || !m_session.recycleBinEnabled();
         auto* deleteAction =
@@ -5084,6 +5113,14 @@ void ModernWindow::updateDetail()
             auto* tmplHeader = new QHBoxLayout;
             tmplHeader->setContentsMargins(14, 10, 14, 10);
             tmplHeader->addWidget(label(tr("TEMPLATE FIELDS"), tmplDefCard, QStringLiteral("sectionHeader")), 1);
+            auto* editFieldsBtn = new QPushButton(tr("Edit fields"), tmplDefCard);
+            editFieldsBtn->setObjectName(QStringLiteral("viewEditTemplateFieldsButton"));
+            editFieldsBtn->setProperty("role", QStringLiteral("subtleAction"));
+            editFieldsBtn->setEnabled(editable && !details.recycled);
+            connect(editFieldsBtn, &QPushButton::clicked, this, [this, id] {
+                editTemplateInteractive(Tools::uuidToHex(id).toUpper());
+            });
+            tmplHeader->addWidget(editFieldsBtn);
             tmplDefLayout->addLayout(tmplHeader);
 
             if (details.templateSchemaFields.isEmpty()) {
@@ -5848,6 +5885,10 @@ void ModernWindow::startEditEntry(const QUuid& id, bool focusCustomFields)
 
     const auto details = m_session.details(id);
     if (details.groupId.isNull()) {
+        return;
+    }
+    if (details.isTemplateDefinition && !details.recycled) {
+        editTemplateInteractive(Tools::uuidToHex(id).toUpper());
         return;
     }
 
@@ -6656,6 +6697,13 @@ void ModernWindow::showEntryContextMenu(const QPoint& pos)
         connect(removePasskeyAction, &QAction::triggered, this, [this, id] { removePasskeyInteractive(id); });
     }
 #endif
+
+    if (!details.isTemplateDefinition && !details.recycled) {
+        auto* saveTemplateAction = menu->addAction(icons()->icon(QStringLiteral("entry-new")), tr("Save as Template…"));
+        saveTemplateAction->setObjectName(QStringLiteral("actionSaveAsTemplate"));
+        saveTemplateAction->setEnabled(editable);
+        connect(saveTemplateAction, &QAction::triggered, this, [this, id] { saveEntryAsTemplateInteractive(id); });
+    }
 
     if (details.recycled) {
         auto* restoreAction = menu->addAction(icons()->icon(QStringLiteral("entry-restore")), tr("Restore"));
@@ -7604,6 +7652,21 @@ void ModernWindow::showGroupContextMenu(const QPoint& pos)
         deleteAction->setEnabled(editable);
         connect(deleteAction, &QAction::triggered, this, [this, groupId] { deleteOrRecycleGroup(groupId); });
     } else {
+        if (group.isTemplatesGroup) {
+            auto* newTemplateAction = menu->addAction(icons()->icon(QStringLiteral("entry-new")), tr("New Template…"));
+            newTemplateAction->setObjectName(QStringLiteral("actionGroupNewTemplate"));
+            newTemplateAction->setEnabled(editable);
+            connect(newTemplateAction, &QAction::triggered, this, [this] { createTemplateInteractive(); });
+
+            auto* manageTemplatesAction =
+                menu->addAction(icons()->icon(QStringLiteral("entry-edit")), tr("Manage Templates…"));
+            manageTemplatesAction->setObjectName(QStringLiteral("actionGroupManageTemplates"));
+            manageTemplatesAction->setEnabled(editable);
+            connect(manageTemplatesAction, &QAction::triggered, this, &ModernWindow::openTemplateManager);
+
+            menu->addSeparator();
+        }
+
         auto* newSubAction = menu->addAction(icons()->icon(QStringLiteral("folder")), tr("New Subgroup…"));
         newSubAction->setObjectName(QStringLiteral("actionNewSubgroup"));
         newSubAction->setEnabled(editable);
@@ -7662,6 +7725,196 @@ void ModernWindow::showGroupContextMenu(const QPoint& pos)
         }
     }
     menu->popup(m_groups->viewport()->mapToGlobal(pos));
+}
+
+void ModernWindow::createTemplateInteractive(QWidget* dialogParent)
+{
+    if (!m_session.isUnlocked() || !m_session.canEdit() || m_session.isBusy() || !confirmDiscardDraft()) {
+        return;
+    }
+
+    VaultSession::TemplateDefinitionEdit initial;
+    initial.iconNumber = 0;
+    TemplateEditorDialog dlg(&m_session,
+                             initial,
+                             tr("New Template"),
+                             tr("Stored in your database's Templates group"),
+                             tr("Create Template"),
+                             dialogParent ? dialogParent : this);
+    const int rc = dlg.exec();
+    if (dlg.customIconsModified()) {
+        m_customIconCache.clear();
+        m_resolvedIconCache.clear();
+        updateSaveAction();
+    }
+    if (rc != QDialog::Accepted) {
+        return;
+    }
+
+    QString error;
+    const auto createdId = m_session.createTemplate(dlg.templateEdit(), &error);
+    if (createdId.isNull()) {
+        MessageBox::warning(this, tr("Unable to Create Template"), error);
+        return;
+    }
+
+    rebuildNewTemplateMenu();
+    refreshGroups();
+    updateEntries(m_currentEntryId);
+    updateDetail();
+    updateSaveAction();
+    if (config()->get(Config::AutoSaveAfterEveryChange).toBool()) {
+        scheduleAutoSave();
+    }
+    statusBar()->showMessage(tr("Created template \"%1\".").arg(dlg.templateEdit().name), 4000);
+}
+
+void ModernWindow::editTemplateInteractive(const QString& templateId, QWidget* dialogParent)
+{
+    if (!m_session.isUnlocked() || !m_session.canEdit() || m_session.isBusy() || !confirmDiscardDraft()) {
+        return;
+    }
+
+    const auto initial = m_session.templateDetails(templateId);
+    if (!initial) {
+        return;
+    }
+
+    std::optional<VaultSession::TemplateInfo> matched;
+    for (const auto& tmpl : m_session.templates()) {
+        if (tmpl.id == templateId || (!tmpl.entryUuid.isNull() && tmpl.entryUuid == QUuid(templateId))) {
+            matched = tmpl;
+            break;
+        }
+    }
+    if (!matched) {
+        return;
+    }
+
+    const QString heading =
+        matched->builtIn ? tr("Customize %1 Template").arg(matched->name) : tr("Edit %1").arg(matched->name);
+    const QString subtitle = matched->builtIn ? tr("Creates an editable copy inside your database's Templates group")
+                                              : tr("Updates all entries linked to this template");
+    TemplateEditorDialog dlg(
+        &m_session, *initial, heading, subtitle, tr("Save Template"), dialogParent ? dialogParent : this);
+    const int rc = dlg.exec();
+    if (dlg.customIconsModified()) {
+        m_customIconCache.clear();
+        m_resolvedIconCache.clear();
+        updateSaveAction();
+    }
+    if (rc != QDialog::Accepted) {
+        return;
+    }
+
+    QString error;
+    QUuid targetUuid = matched->entryUuid;
+    if (matched->builtIn || targetUuid.isNull()) {
+        targetUuid = m_session.materializeBuiltInTemplate(matched->id, &error);
+        if (targetUuid.isNull()) {
+            MessageBox::warning(this, tr("Unable to Customize Template"), error);
+            return;
+        }
+    }
+
+    if (!m_session.updateTemplate(targetUuid, dlg.templateEdit(), &error)) {
+        MessageBox::warning(this, tr("Unable to Update Template"), error);
+        return;
+    }
+
+    rebuildNewTemplateMenu();
+    refreshGroups();
+    updateEntries(m_currentEntryId);
+    updateDetail();
+    updateSaveAction();
+    if (config()->get(Config::AutoSaveAfterEveryChange).toBool()) {
+        scheduleAutoSave();
+    }
+    statusBar()->showMessage(tr("Updated template \"%1\".").arg(dlg.templateEdit().name), 4000);
+}
+
+void ModernWindow::saveEntryAsTemplateInteractive(const QUuid& entryId)
+{
+    if (!m_session.isUnlocked() || !m_session.canEdit() || m_session.isBusy() || entryId.isNull()
+        || !confirmDiscardDraft()) {
+        return;
+    }
+
+    const auto initial = m_session.templateEditFromEntry(entryId);
+    if (!initial) {
+        return;
+    }
+
+    TemplateEditorDialog dlg(&m_session,
+                             *initial,
+                             tr("Save as Template"),
+                             tr("Copies the entry's structure while omitting passwords, secrets, and notes"),
+                             tr("Create Template"),
+                             this);
+    const int rc = dlg.exec();
+    if (dlg.customIconsModified()) {
+        m_customIconCache.clear();
+        m_resolvedIconCache.clear();
+        updateSaveAction();
+    }
+    if (rc != QDialog::Accepted) {
+        return;
+    }
+
+    QString error;
+    const auto createdId = m_session.createTemplate(dlg.templateEdit(), &error);
+    if (createdId.isNull()) {
+        MessageBox::warning(this, tr("Unable to Save Template"), error);
+        return;
+    }
+
+    rebuildNewTemplateMenu();
+    refreshGroups();
+    updateEntries(m_currentEntryId);
+    updateDetail();
+    updateSaveAction();
+    if (config()->get(Config::AutoSaveAfterEveryChange).toBool()) {
+        scheduleAutoSave();
+    }
+    statusBar()->showMessage(tr("Saved template \"%1\".").arg(dlg.templateEdit().name), 4000);
+}
+
+void ModernWindow::openTemplateManager()
+{
+    if (!m_session.isUnlocked() || !m_session.canEdit() || m_session.isBusy() || !confirmDiscardDraft()) {
+        return;
+    }
+
+    TemplateManagerDialog dlg(&m_session, this);
+    bool changed = false;
+    QString requestedTemplateId;
+    connect(&dlg, &TemplateManagerDialog::templatesChanged, this, [&changed] { changed = true; });
+    connect(&dlg, &TemplateManagerDialog::useTemplateRequested, this, [&requestedTemplateId](const QString& id) {
+        requestedTemplateId = id;
+    });
+
+    dlg.exec();
+
+    if (dlg.customIconsModified()) {
+        m_customIconCache.clear();
+        m_resolvedIconCache.clear();
+        updateSaveAction();
+    }
+
+    if (changed) {
+        rebuildNewTemplateMenu();
+        refreshGroups();
+        updateEntries(m_currentEntryId);
+        updateDetail();
+        updateSaveAction();
+        if (config()->get(Config::AutoSaveAfterEveryChange).toBool()) {
+            scheduleAutoSave();
+        }
+    }
+
+    if (!requestedTemplateId.isEmpty()) {
+        startNewEntryWithTemplate(requestedTemplateId);
+    }
 }
 
 void ModernWindow::attachFileToEntry(const QUuid& id)
@@ -8043,6 +8296,20 @@ void ModernWindow::changeEvent(QEvent* event)
             lock();
         }
     }
+}
+
+bool ModernWindow::eventFilter(QObject* obj, QEvent* event)
+{
+    if (obj == m_syncBanner && event && m_syncBannerAutoHideMs > 0) {
+        if (event->type() == QEvent::Enter) {
+            m_syncBannerTimer.stop();
+            m_syncBanner->setProperty("autoHideActive", false);
+        } else if (event->type() == QEvent::Leave && m_syncBanner->isVisible()) {
+            m_syncBanner->setProperty("autoHideActive", true);
+            m_syncBannerTimer.start(std::min(m_syncBannerAutoHideMs, 5000));
+        }
+    }
+    return QMainWindow::eventFilter(obj, event);
 }
 
 void ModernWindow::resizeEvent(QResizeEvent* event)

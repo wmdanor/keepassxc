@@ -484,7 +484,22 @@ public:
     bool deleteGroupPermanently(const QUuid& groupId, QString* error);
     bool emptyRecycleBin(QString* error);
 
+    struct TemplateDefinitionEdit
+    {
+        QString name;
+        int iconNumber = 0;
+        std::optional<QUuid> iconUuid;
+        QString notes;
+        QList<TemplateField> fields;
+    };
+
     QList<TemplateInfo> templates() const;
+    std::optional<TemplateDefinitionEdit> templateDetails(const QString& templateId) const;
+    QUuid ensureTemplatesGroup(QString* error = nullptr);
+    QUuid createTemplate(const TemplateDefinitionEdit& edit, QString* error = nullptr);
+    bool updateTemplate(const QUuid& templateEntryId, const TemplateDefinitionEdit& edit, QString* error = nullptr);
+    QUuid materializeBuiltInTemplate(const QString& builtInTemplateId, QString* error = nullptr);
+    std::optional<TemplateDefinitionEdit> templateEditFromEntry(const QUuid& entryId) const;
     QUuid defaultCreateGroup(const QUuid& preferredGroup = {}) const;
     QString defaultUserName() const;
     QStringList tags() const;
