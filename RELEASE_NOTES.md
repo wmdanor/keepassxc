@@ -8,6 +8,33 @@ Upstream [`CHANGELOG.md`](CHANGELOG.md) is left untouched so rebases/merges from
 
 ---
 
+## 2.8.0-modern-gui.2 (2026-12-08)
+
+Branch: `feature/alternative-gui` (upstream `develop` base `2bc4c18`, 17 commits since [`2.8.0-modern-gui.1`](#280-modern-gui1-2026-12-06))
+
+### Highlights
+- **Phase 1 — Core Vault Parity:** Group CRUD (`+ Group`, context menu, Move/Restore/Recycle) & drag-and-drop entry moves, Recycle Bin restore/empty, Entry Templates (such as Credit Card) with empty-field hiding, file attachments (preview/save/attach) & entry history snapshots/restore, native `IconPickerDialog` (standard/custom icons + favicon download), entry expiry controls & expired badges/filters, native TOTP QR dialog + `otpauth://` URI paste/parsing, YubiKey challenge-response unlock, and Recent Databases list/submenu.
+- **Phase 2 — Desktop Integrations:** Frontend-agnostic `GuiFrontendHost` bridge, global Auto-Type shortcut & per-entry Auto-Type menu, full Browser Extension & Passkeys integration (including passkey detail card and `PasskeyImportDialog` without Classic `MainWindow`), System Tray support, SSH Agent lifecycle hooks, and external database auto-reload.
+- **Phase 3 — Power-User UX, KeeShare & Batch Operations:** KeeShare sync/pause/badges/tooltips, window geometry & 3-pane splitter state persistence (`Config::GUI_ModernSplitterState`), copy-on-double-click & hide/minimize/drop-to-background on copy, keyboard shortcuts (`Ctrl+B`, scoped `Ctrl+C`/`Return`/`F2`, `Ctrl+T`, `Ctrl+U`, `Ctrl+Shift+U`, `F3`, `F1`), `?` search syntax help popup, multi-select batch operations (Move, Recycle, Restore, Permanent Delete with reference resolution), and per-entry SSH key detail card (`Add to agent` / `Remove from agent`).
+- **Performance, Responsiveness & Unlock Fixes:** Cached password health (`summaryFast`), background async weak-password scanning, scaled/badged icon caching, lazy `PasswordGeneratorPanel`, debounced search/strength updates, QSS deduplication, non-blocking auto-save, custom word list support in the passphrase generator (#3), unlock-in-progress indicator & masked password retention (#2), and unlock card layout/word-wrapping/Dark-checkbox contrast fixes (#1).
+- **Workflow & Tooling:** Consolidated fork workflow onto the single `feature/alternative-gui` branch and added reusable project skills under `.agents/skills/` (including `keepassxc-local-build-install`).
+
+### Verification
+- `cmake --build build -j"$(nproc)"`: **0** compiler warnings.
+- `./scripts/dev/format.sh --check --base 2.8.0-modern-gui.1`: clean (exit `0`).
+- `./scripts/dev/test.sh all`:
+  - `unit`: **46/46** passed (100%).
+  - `gui` (Xvfb, excluding `testguifdosecrets`): **6/6** passed (`testcli`, `testgui`, `testguimodern` 25/25, `testguipixmaps`, `testguiattachments`, `testguibrowser`).
+  - `smoke`: **3/3** passed (`default_classic`, `config_modern`, `env_override_classic`).
+- Headless Light/Dark visual audit (`./scripts/dev/capture-modern.sh`): inspected unlock error, Light/Dark 3-pane vault, theme menu, and dark credit card views — zero clipping, horizontal scrollbar, or contrast issues.
+
+### Known Limitations
+- Experimental interface track: Classic remains the default when `GUI/Interface` is unset.
+- Application Settings and Database Settings intentionally reuse Classic dialogs via `ClassicBridge`.
+- Remaining native Modern GUI gaps: multi-database tabs (single active vault per window), Linux Secret Service (`FdoSecrets`), biometric Quick Unlock (Touch ID / Windows Hello), per-entry Auto-Type/SSH/Browser config editors inside `EntryEditorWidget`, and KeeShare per-group setup editing.
+
+---
+
 ## 2.8.0-modern-gui.1 (2026-12-06)
 
 Branch: `feature/alternative-gui` (originally stacked on [`2.8.0-ui-switcher.1`](#280-ui-switcher1-2026-12-06), now consolidated)
