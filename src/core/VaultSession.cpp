@@ -1024,6 +1024,12 @@ namespace
         } else if (edit.expiryTime && edit.expiryTime->isValid()) {
             entry.setExpiryTime(edit.expiryTime->toUTC());
         }
+        if (edit.autoTypeEnabled.has_value()) {
+            entry.setAutoTypeEnabled(*edit.autoTypeEnabled);
+        }
+        if (edit.defaultAutoTypeSequence.has_value()) {
+            entry.setDefaultAutoTypeSequence(*edit.defaultAutoTypeSequence);
+        }
     }
 
     VaultSession::EntryDetails
@@ -1041,6 +1047,11 @@ namespace
         if (result.expires) {
             result.expiryTime = entry.timeInfo().expiryTime().toLocalTime();
         }
+        result.autoTypeEnabled = entry.autoTypeEnabled();
+        result.groupAutoTypeEnabled =
+            displayGroup ? displayGroup->resolveAutoTypeEnabled() : entry.groupAutoTypeEnabled();
+        result.defaultAutoTypeSequence = entry.defaultAutoTypeSequence();
+        result.effectiveAutoTypeSequence = entry.effectiveAutoTypeSequence();
         result.tags = entry.tagList();
         const auto rawPassword = entry.password();
         const auto effectivePassword = EntryPlaceholders::matchReference(rawPassword).hasMatch()
@@ -1309,6 +1320,14 @@ QString VaultSession::filePath() const
 QSharedPointer<Database> VaultSession::legacyDatabase() const
 {
     return m_database;
+}
+
+Entry* VaultSession::legacyEntry(const QUuid& id) const
+{
+    if (!m_database || m_busy || id.isNull()) {
+        return nullptr;
+    }
+    return m_database->rootGroup()->findEntryByUuid(id, true);
 }
 
 QList<VaultSession::GroupItem> VaultSession::groups() const

@@ -32,6 +32,7 @@
 #include "core/Global.h"
 #include "core/Tools.h"
 #include "core/Totp.h"
+#include "gui/GuiFrontend.h"
 #include "gui/MainWindow.h"
 #include "gui/MessageBox.h"
 #include "gui/osutils/OSUtils.h"
@@ -49,6 +50,17 @@
 
 namespace
 {
+    QWidget* activeFrontendWindow()
+    {
+        if (auto* mw = getMainWindow()) {
+            return mw;
+        }
+        if (auto* host = GuiFrontendHost::activeHost()) {
+            return host->window();
+        }
+        return nullptr;
+    }
+
     // Basic Auto-Type placeholder associations
     const QHash<QString, Qt::Key> g_placeholderToKey = {{"tab", Qt::Key_Tab},
                                                         {"enter", Qt::Key_Enter},
@@ -294,8 +306,8 @@ void AutoType::executeAutoTypeActions(const Entry* entry,
     if (!error.isEmpty()) {
         auto errorMsg = tr("The requested Auto-Type sequence cannot be used due to an error:");
         errorMsg.append(QString("\n%1\n%2").arg(sequence, error));
-        if (getMainWindow()) {
-            MessageBox::critical(getMainWindow(), tr("Auto-Type Error"), errorMsg);
+        if (auto* parentWindow = activeFrontendWindow()) {
+            MessageBox::critical(parentWindow, tr("Auto-Type Error"), errorMsg);
         }
         qWarning() << errorMsg;
         emit autotypeFinished();
@@ -322,8 +334,10 @@ void AutoType::executeAutoTypeActions(const Entry* entry,
         macUtils()->raiseLastActiveWindow();
         m_platform->hideOwnWindow();
 #else
-        if (getMainWindow()) {
-            getMainWindow()->minimizeOrHide();
+        if (auto* mw = getMainWindow()) {
+            mw->minimizeOrHide();
+        } else if (auto* host = GuiFrontendHost::activeHost()) {
+            host->minimizeOrHide();
         }
 #endif
     } else {
@@ -363,8 +377,8 @@ void AutoType::executeAutoTypeActions(const Entry* entry,
             }
 
             if (!result.canRetry() || i == max_retries) {
-                if (getMainWindow()) {
-                    MessageBox::critical(getMainWindow(), tr("Auto-Type Error"), result.errorString());
+                if (auto* parentWindow = activeFrontendWindow()) {
+                    MessageBox::critical(parentWindow, tr("Auto-Type Error"), result.errorString());
                 }
                 failed = true;
                 break;
@@ -420,7 +434,7 @@ void AutoType::startGlobalAutoType(const QString& search)
     }
 
     // Never Auto-Type into KeePassXC itself
-    if (getMainWindow() && (qApp->activeWindow() || qApp->activeModalWidget())) {
+    if (activeFrontendWindow() && (qApp->activeWindow() || qApp->activeModalWidget())) {
         return;
     }
 
@@ -432,7 +446,7 @@ void AutoType::startGlobalAutoType(const QString& search)
     if (!accessibilityChecked) {
         if (macUtils()->enableAccessibility() && macUtils()->enableScreenRecording()) {
             accessibilityChecked = true;
-        } else if (getMainWindow()) {
+        } else if (activeFrontendWindow()) {
             // Does not have required permissions to Auto-Type, ignore the event
             MessageBox::information(
                 nullptr,
@@ -445,11 +459,18 @@ void AutoType::startGlobalAutoType(const QString& search)
     }
 
     m_windowState = WindowState::Normal;
-    if (getMainWindow()) {
-        if (getMainWindow()->isMinimized()) {
+    if (auto* mw = getMainWindow()) {
+        if (mw->isMinimized()) {
             m_windowState = WindowState::Minimized;
         }
-        if (getMainWindow()->isHidden()) {
+        if (mw->isHidden()) {
+            m_windowState = WindowState::Hidden;
+        }
+    } else if (auto* host = GuiFrontendHost::activeHost()) {
+        if (host->isMinimized()) {
+            m_windowState = WindowState::Minimized;
+        }
+        if (host->isHidden()) {
             m_windowState = WindowState::Hidden;
         }
     }
@@ -493,12 +514,19 @@ void AutoType::performGlobalAutoType(const QList<QSharedPointer<Database>>& dbLi
         qWarning() << "Auto-Type: Window title was empty from the operating system";
     }
 
+    auto* mainWindow = getMainWindow();
+    auto* frontendHost = mainWindow ? nullptr : GuiFrontendHost::activeHost();
+
     // Show the selection dialog if we always ask, have multiple matches, no matches, or the window title was empty
-    if (getMainWindow()
+    if ((mainWindow || frontendHost)
         && (config()->get(Config::Security_AutoTypeAsk).toBool() || matchList.size() > 1 || matchList.isEmpty()
             || m_windowTitleForGlobal.isEmpty())) {
         // Close any open modal windows that would interfere with the process
-        getMainWindow()->closeModalWindow();
+        if (mainWindow) {
+            mainWindow->closeModalWindow();
+        } else if (frontendHost) {
+            frontendHost->closeModalWindow();
+        }
 
         auto* selectDialog = new AutoTypeSelectDialog();
         selectDialog->setMatches(matchList, dbList, m_lastMatch);
@@ -507,7 +535,11 @@ void AutoType::performGlobalAutoType(const QList<QSharedPointer<Database>>& dbLi
             selectDialog->setSearchString(search);
         }
 
-        connect(getMainWindow(), &MainWindow::databaseLocked, selectDialog, &AutoTypeSelectDialog::reject);
+        if (mainWindow) {
+            connect(mainWindow, &MainWindow::databaseLocked, selectDialog, &AutoTypeSelectDialog::reject);
+        } else if (frontendHost) {
+            connect(frontendHost, &GuiFrontendHost::databaseLocked, selectDialog, &AutoTypeSelectDialog::reject);
+        }
         connect(
             selectDialog,
             &AutoTypeSelectDialog::matchActivated,
@@ -546,11 +578,17 @@ void AutoType::performGlobalAutoType(const QList<QSharedPointer<Database>>& dbLi
 void AutoType::restoreWindowState()
 {
 #ifdef Q_OS_MACOS
-    if (getMainWindow()) {
+    if (auto* mw = getMainWindow()) {
         if (m_windowState == WindowState::Minimized) {
-            getMainWindow()->showMinimized();
+            mw->showMinimized();
         } else if (m_windowState == WindowState::Hidden) {
-            getMainWindow()->hideWindow();
+            mw->hideWindow();
+        }
+    } else if (auto* host = GuiFrontendHost::activeHost()) {
+        if (m_windowState == WindowState::Minimized) {
+            host->showMinimized();
+        } else if (m_windowState == WindowState::Hidden) {
+            host->hideWindow();
         }
     }
 #endif

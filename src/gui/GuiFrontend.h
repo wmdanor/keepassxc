@@ -18,6 +18,9 @@
 #ifndef KEEPASSXC_GUIFRONTEND_H
 #define KEEPASSXC_GUIFRONTEND_H
 
+#include <QList>
+#include <QObject>
+#include <QSharedPointer>
 #include <QString>
 #include <QStringList>
 #include <QVector>
@@ -25,6 +28,7 @@
 #include <functional>
 #include <memory>
 
+class Database;
 class QWidget;
 
 struct GuiFrontendLaunchOptions
@@ -59,6 +63,67 @@ public:
     static QString resolveId();
     static bool isOverriddenByEnv();
     static void persistId(const QString& id);
+};
+
+class GuiFrontendHost : public QObject
+{
+    Q_OBJECT
+
+public:
+    struct Callbacks
+    {
+        std::function<QWidget*()> window;
+        std::function<bool()> isMinimized;
+        std::function<bool()> isHidden;
+        std::function<bool()> isMinimizedToSystemTray;
+        std::function<void()> bringToFront;
+        std::function<void()> minimizeOrHide;
+        std::function<void()> showMinimized;
+        std::function<void()> hideWindow;
+        std::function<void()> lowerWindow;
+        std::function<void()> closeModalWindow;
+        std::function<bool()> isDatabaseOpened;
+        std::function<QSharedPointer<Database>()> activeDatabase;
+        std::function<QList<QSharedPointer<Database>>()> openDatabases;
+        std::function<void()> lockDatabase;
+        std::function<void()> notifyDatabaseMutated;
+    };
+
+    explicit GuiFrontendHost(Callbacks callbacks, QObject* parent = nullptr);
+    ~GuiFrontendHost() override;
+
+    static GuiFrontendHost* activeHost();
+    static void setActiveHost(GuiFrontendHost* host);
+
+    QWidget* window() const;
+    bool isMinimized() const;
+    bool isHidden() const;
+    bool isMinimizedToSystemTray() const;
+    void bringToFront();
+    void minimizeOrHide();
+    void showMinimized();
+    void hideWindow();
+    void lowerWindow();
+    void closeModalWindow();
+    bool isDatabaseOpened() const;
+    QSharedPointer<Database> activeDatabase() const;
+    QList<QSharedPointer<Database>> openDatabases() const;
+    void lockDatabase();
+    void notifyDatabaseMutated();
+
+    void emitDatabaseUnlocked();
+    void emitDatabaseLocked();
+    void emitActiveDatabaseChanged();
+    void emitDatabaseUnlockFinished(bool accepted);
+
+signals:
+    void databaseUnlocked();
+    void databaseLocked();
+    void activeDatabaseChanged();
+    void databaseUnlockFinished(bool accepted);
+
+private:
+    Callbacks m_callbacks;
 };
 
 #endif // KEEPASSXC_GUIFRONTEND_H

@@ -31,6 +31,7 @@
 #include <optional>
 
 class EntryEditorWidget;
+class GuiFrontendHost;
 class InactivityTimer;
 class QAction;
 class QActionGroup;
@@ -81,6 +82,10 @@ private:
     void buildThemeMenu();
     void applyThemeStyles();
     void applySettingsChanges();
+    void registerGlobalAutoTypeShortcut();
+    void performGlobalAutoType(const QString& search);
+    void performEntryAutoType(const QUuid& id, const QString& sequence = {});
+    void populateAutoTypeMenu(QMenu* menu, const QUuid& id, const VaultSession::EntryDetails& details);
     void updateActionIcons();
     void updateThemeMenu();
     QPixmap resolveIcon(int iconNumber, const QUuid& iconUuid, bool expired, IconSize size = IconSize::Default);
@@ -168,9 +173,13 @@ private:
     bool m_pollingHardwareKeys = false;
     bool m_showingTouchPrompt = false;
     bool m_unlocking = false;
+    bool m_wasUnlocked = false;
+    bool m_pendingGlobalAutoType = false;
+    QString m_pendingGlobalAutoTypeSearch;
     std::optional<YubiKeySlot> m_rememberedYubiKeySlot;
     QHash<QUuid, QPixmap> m_customIconCache;
 
+    GuiFrontendHost* m_frontendHost = nullptr;
     InactivityTimer* m_inactivityTimer = nullptr;
     QPointer<EntryEditorWidget> m_editor;
     QPointer<QDialog> m_generatorDialog;

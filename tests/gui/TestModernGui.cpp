@@ -15,9 +15,12 @@
  *  along with this program.  If not, see <http://www.gnu.org/licenses/>.
  */
 
+#include "autotype/AutoType.h"
+#include "autotype/AutoTypeSelectDialog.h"
 #include "config-keepassx-tests.h"
 #include "core/Config.h"
 #include "core/Database.h"
+#include "core/EntryAttributes.h"
 #include "core/Group.h"
 #include "core/Metadata.h"
 #include "core/Totp.h"
@@ -261,6 +264,7 @@ private slots:
     void testUnlockRecentDatabasesAndHardwareKeyUi();
     void testUnlockErrorLayoutAndBusyState();
     void testPassphraseCustomWordList();
+    void testAutoTypeActionsAndGlobalTrigger();
 
 private:
     QString createDisposableVault(const QString& filename, QUuid* entryUuid = nullptr);
@@ -1997,6 +2001,135 @@ void TestModernGui::testPassphraseCustomWordList()
     QVERIFY(preview->text().contains(QStringLiteral("gword"), Qt::CaseInsensitive));
 
     dialog->close();
+}
+
+void TestModernGui::testAutoTypeActionsAndGlobalTrigger()
+{
+    auto* host = GuiFrontendHost::activeHost();
+    QVERIFY(host);
+    QCOMPARE(host->window(), m_window.get());
+    QVERIFY(!host->isDatabaseOpened());
+    QVERIFY(host->activeDatabase().isNull());
+    QVERIFY(host->openDatabases().isEmpty());
+
+    const auto path = createDisposableVault(QStringLiteral("autotype-gui.kdbx"));
+    m_window->openDatabase(path);
+
+    auto* pages = m_window->findChild<QStackedWidget*>();
+    auto* statusLabel = m_window->findChild<QLabel*>(QStringLiteral("unlockStatusLabel"));
+    QVERIFY(pages && statusLabel);
+    QCOMPARE(pages->currentIndex(), 0);
+
+    if (autoType()->isAvailable()) {
+        emit autoType() -> globalAutoTypeTriggered(QStringLiteral("Example"));
+        QTRY_VERIFY(statusLabel->isVisible());
+        QVERIFY(statusLabel->text().contains(QStringLiteral("Auto-Type")));
+
+        QLineEdit* pwEdit = nullptr;
+        for (auto* edit : m_window->findChildren<QLineEdit*>()) {
+            if (edit->echoMode() == QLineEdit::Password && edit->objectName().isEmpty()) {
+                pwEdit = edit;
+                break;
+            }
+        }
+        QVERIFY(pwEdit);
+        pwEdit->setText(QStringLiteral("disposable"));
+        QTest::keyClick(pwEdit, Qt::Key_Return);
+        QTRY_COMPARE(pages->currentIndex(), 1);
+
+        QPointer<AutoTypeSelectDialog> selectDlg;
+        QTRY_VERIFY([&] {
+            for (auto* top : QApplication::topLevelWidgets()) {
+                if (auto* dlg = qobject_cast<AutoTypeSelectDialog*>(top); dlg && dlg->isVisible()) {
+                    selectDlg = dlg;
+                    return true;
+                }
+            }
+            return false;
+        }());
+        auto* dlgSearch = selectDlg->findChild<QLineEdit*>(QStringLiteral("search"));
+        QVERIFY(dlgSearch);
+        QCOMPARE(dlgSearch->text(), QStringLiteral("Example"));
+        selectDlg->reject();
+        QApplication::processEvents();
+    } else {
+        m_window->openDatabase(path, QStringLiteral("disposable"));
+        QTRY_COMPARE(pages->currentIndex(), 1);
+    }
+
+    QVERIFY(host->isDatabaseOpened());
+    QVERIFY(host->activeDatabase());
+    QCOMPARE(host->openDatabases().size(), 1);
+
+    if (autoType()->isAvailable()) {
+        auto* autoTypeBtn = m_window->findChild<QPushButton*>(QStringLiteral("detailAutoTypeButton"));
+        QVERIFY(autoTypeBtn);
+        QVERIFY(autoTypeBtn->isEnabled());
+        QVERIFY(autoTypeBtn->menu());
+        auto* defaultAction = autoTypeBtn->menu()->findChild<QAction*>(QStringLiteral("actionAutoTypeDefault"));
+        auto* userAction = autoTypeBtn->menu()->findChild<QAction*>(QStringLiteral("actionAutoTypeUsername"));
+        auto* passAction = autoTypeBtn->menu()->findChild<QAction*>(QStringLiteral("actionAutoTypePassword"));
+        auto* urlAction = autoTypeBtn->menu()->findChild<QAction*>(QStringLiteral("actionAutoTypeUrl"));
+        QVERIFY(defaultAction && userAction && passAction && urlAction);
+        QVERIFY(defaultAction->isEnabled());
+        QVERIFY(userAction->isEnabled());
+        QVERIFY(passAction->isEnabled());
+        QVERIFY(urlAction->isEnabled());
+
+        m_window->findChild<QPushButton*>(QStringLiteral("viewEditButton"))->click();
+        QTRY_VERIFY(m_window->findChild<EntryEditorWidget*>() != nullptr);
+        auto* editor = m_window->findChild<EntryEditorWidget*>();
+        auto* autoTypeCheck = editor->findChild<QCheckBox*>(QStringLiteral("editorAutoTypeEnabled"));
+        auto* autoTypeSeq = editor->findChild<QLineEdit*>(QStringLiteral("editorAutoTypeSequence"));
+        auto* saveBtn = editor->findChild<QPushButton*>(QStringLiteral("editorSave"));
+        auto* errLabel = editor->findChild<QLabel*>(QStringLiteral("editorError"));
+        QVERIFY(autoTypeCheck && autoTypeSeq && saveBtn && errLabel);
+        QVERIFY(autoTypeCheck->isChecked());
+
+        // Invalid Auto-Type sequence must be rejected inside editor
+        autoTypeSeq->setFocus();
+        QTest::keyClicks(autoTypeSeq, QStringLiteral("{INVALID"));
+        saveBtn->click();
+        QTRY_VERIFY(errLabel->isVisible());
+        QVERIFY(errLabel->text().contains(QStringLiteral("Invalid Auto-Type sequence")));
+        QVERIFY(m_window->findChild<EntryEditorWidget*>() != nullptr);
+
+        // Replace with valid sequence and save
+        autoTypeSeq->selectAll();
+        QTest::keyClick(autoTypeSeq, Qt::Key_Backspace);
+        QTest::keyClicks(autoTypeSeq, QStringLiteral("{USERNAME}{TAB}{PASSWORD}"));
+        saveBtn->click();
+        QTRY_VERIFY(m_window->findChild<EntryEditorWidget*>() == nullptr);
+
+        QTRY_VERIFY([&] {
+            auto* btn = m_window->findChild<QPushButton*>(QStringLiteral("detailAutoTypeButton"));
+            if (!btn || !btn->menu()) {
+                return false;
+            }
+            auto* act = btn->menu()->findChild<QAction*>(QStringLiteral("actionAutoTypeDefault"));
+            return act && act->text().contains(QStringLiteral("{USERNAME}{TAB}{PASSWORD}"));
+        }());
+
+        // Ctrl+V in search box must paste text cleanly without triggering Auto-Type
+        auto* searchEdit = m_window->findChild<QLineEdit*>(QStringLiteral("searchLineEdit"));
+        QVERIFY(searchEdit);
+        QApplication::clipboard()->setText(QStringLiteral("pasted-search"));
+        searchEdit->clear();
+        searchEdit->setFocus();
+        QTest::keyClick(searchEdit, Qt::Key_V, Qt::ControlModifier);
+        QCOMPARE(searchEdit->text(), QStringLiteral("pasted-search"));
+        searchEdit->clear();
+
+        // Disabling Auto-Type on entry disables detailAutoTypeButton
+        m_window->findChild<QPushButton*>(QStringLiteral("viewEditButton"))->click();
+        QTRY_VERIFY(m_window->findChild<EntryEditorWidget*>() != nullptr);
+        auto* disableCheck = m_window->findChild<QCheckBox*>(QStringLiteral("editorAutoTypeEnabled"));
+        QVERIFY(disableCheck);
+        disableCheck->click();
+        m_window->findChild<QPushButton*>(QStringLiteral("editorSave"))->click();
+        QTRY_VERIFY(m_window->findChild<EntryEditorWidget*>() == nullptr);
+        QTRY_VERIFY(!m_window->findChild<QPushButton*>(QStringLiteral("detailAutoTypeButton"))->isEnabled());
+    }
 }
 
 #include "TestModernGui.moc"

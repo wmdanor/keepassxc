@@ -31,6 +31,7 @@
 
 class ChallengeResponseKey;
 class Database;
+class Entry;
 
 class VaultSession : public QObject
 {
@@ -230,6 +231,10 @@ public:
         bool expires = false;
         bool expired = false;
         QDateTime expiryTime;
+        bool autoTypeEnabled = true;
+        bool groupAutoTypeEnabled = true;
+        QString defaultAutoTypeSequence;
+        QString effectiveAutoTypeSequence;
     };
 
     struct TagItem
@@ -299,6 +304,8 @@ public:
         std::optional<QUuid> groupId;
         std::optional<bool> expires;
         std::optional<QDateTime> expiryTime;
+        std::optional<bool> autoTypeEnabled;
+        std::optional<QString> defaultAutoTypeSequence;
         QMap<QString, QByteArray> attachmentsToAdd;
         QStringList attachmentsToRemove;
     };
@@ -353,6 +360,7 @@ public:
 
     /// Internal bridge returning the live Database for staged Classic dialogs.
     QSharedPointer<Database> legacyDatabase() const;
+    Entry* legacyEntry(const QUuid& id) const;
 
     QList<GroupItem> groups() const;
     GroupItem groupDetails(const QUuid& groupId) const;

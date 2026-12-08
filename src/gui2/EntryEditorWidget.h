@@ -125,6 +125,9 @@ private:
                 const QUuid& initialIconUuid,
                 bool initialExpires,
                 const QDateTime& initialExpiryTime,
+                bool initialAutoTypeEnabled,
+                const QString& initialAutoTypeSequence,
+                const QString& effectiveAutoTypeSequence,
                 bool autoSave);
     void addStandardRow(QFormLayout* form, const VaultSession::Field& field);
     void rebuildTemplateFields();
@@ -142,6 +145,7 @@ private:
     bool m_templateChanged = false;
     bool m_iconChanged = false;
     bool m_expiryChanged = false;
+    bool m_autoTypeChanged = false;
     bool m_hasLoginValues = false;
     int m_iconNumber = 0;
     QUuid m_iconUuid;
@@ -196,6 +200,8 @@ private:
 
     QCheckBox* m_expiresCheck = nullptr;
     QDateTimeEdit* m_expiryDateTime = nullptr;
+    QCheckBox* m_autoTypeEnabled = nullptr;
+    QLineEdit* m_autoTypeSequence = nullptr;
     QLineEdit* m_tagsEdit = nullptr;
     QList<QPushButton*> m_tagButtons;
     CustomFieldsEditor* m_customFields = nullptr;

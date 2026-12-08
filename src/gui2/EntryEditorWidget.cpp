@@ -280,6 +280,9 @@ EntryEditorWidget::EntryEditorWidget(const VaultSession::EntryDetails& details,
            details.iconUuid,
            details.expires,
            details.expiryTime,
+           details.autoTypeEnabled,
+           details.defaultAutoTypeSequence,
+           details.effectiveAutoTypeSequence,
            autoSave);
 }
 
@@ -324,6 +327,9 @@ EntryEditorWidget::EntryEditorWidget(const QUuid& targetGroupId,
            initialIconUuid,
            false,
            {},
+           true,
+           {},
+           QStringLiteral("{USERNAME}{TAB}{PASSWORD}{ENTER}"),
            autoSave);
 }
 
@@ -344,6 +350,9 @@ void EntryEditorWidget::initUi(const QString& heading,
                                const QUuid& initialIconUuid,
                                bool initialExpires,
                                const QDateTime& initialExpiryTime,
+                               bool initialAutoTypeEnabled,
+                               const QString& initialAutoTypeSequence,
+                               const QString& effectiveAutoTypeSequence,
                                bool autoSave)
 {
     m_iconNumber = initialIconNumber;
@@ -768,6 +777,47 @@ void EntryEditorWidget::initUi(const QString& heading,
     attachmentsCardLayout->addWidget(m_attachmentsListHost);
     rebuildAttachmentsUi();
     body->addWidget(attachmentsCard);
+
+    auto* autoTypeCard = new QFrame(panel);
+    autoTypeCard->setObjectName(QStringLiteral("fieldCard"));
+    auto* autoTypeCardLayout = new QVBoxLayout(autoTypeCard);
+    autoTypeCardLayout->setContentsMargins(14, 12, 14, 14);
+    autoTypeCardLayout->setSpacing(8);
+    autoTypeCardLayout->addWidget(makeLabel(tr("AUTO-TYPE"), autoTypeCard, QStringLiteral("sectionHeader")));
+
+    m_autoTypeEnabled = new QCheckBox(tr("Enable Auto-Type for this entry"), autoTypeCard);
+    m_autoTypeEnabled->setObjectName(QStringLiteral("editorAutoTypeEnabled"));
+    m_autoTypeEnabled->setChecked(initialAutoTypeEnabled);
+    autoTypeCardLayout->addWidget(m_autoTypeEnabled);
+
+    auto* autoTypeFormHost = new QWidget(autoTypeCard);
+    auto* autoTypeForm = new QFormLayout(autoTypeFormHost);
+    autoTypeForm->setContentsMargins(0, 0, 0, 0);
+    autoTypeForm->setHorizontalSpacing(14);
+    autoTypeForm->setVerticalSpacing(8);
+
+    m_autoTypeSequence = new QLineEdit(initialAutoTypeSequence, autoTypeFormHost);
+    m_autoTypeSequence->setObjectName(QStringLiteral("editorAutoTypeSequence"));
+    m_autoTypeSequence->setFont(QFontDatabase::systemFont(QFontDatabase::FixedFont));
+    m_autoTypeSequence->setPlaceholderText(effectiveAutoTypeSequence.isEmpty()
+                                               ? tr("Inherit default")
+                                               : tr("Inherit default (%1)").arg(effectiveAutoTypeSequence));
+    m_autoTypeSequence->setEnabled(initialAutoTypeEnabled);
+    autoTypeForm->addRow(makeLabel(tr("Sequence"), autoTypeFormHost, QStringLiteral("fieldLabel")), m_autoTypeSequence);
+    autoTypeCardLayout->addWidget(autoTypeFormHost);
+    body->addWidget(autoTypeCard);
+
+    connect(m_autoTypeEnabled, &QCheckBox::toggled, this, [this](bool checked) {
+        if (m_autoTypeSequence) {
+            m_autoTypeSequence->setEnabled(checked);
+        }
+        m_autoTypeChanged = true;
+        markDirty();
+    });
+    connect(m_autoTypeSequence, &QLineEdit::textEdited, this, [this] {
+        m_autoTypeChanged = true;
+        markDirty();
+    });
 
     body->addStretch();
 
@@ -1506,6 +1556,17 @@ VaultSession::EntryEdit EntryEditorWidget::buildEdit() const
         edit.expires = expires;
         if (expires && m_expiryDateTime) {
             edit.expiryTime = m_expiryDateTime->dateTime().toUTC();
+        }
+    }
+    if (m_autoTypeChanged
+        || (m_isNew
+            && ((m_autoTypeEnabled && !m_autoTypeEnabled->isChecked())
+                || (m_autoTypeSequence && !m_autoTypeSequence->text().trimmed().isEmpty())))) {
+        if (m_autoTypeEnabled) {
+            edit.autoTypeEnabled = m_autoTypeEnabled->isChecked();
+        }
+        if (m_autoTypeSequence) {
+            edit.defaultAutoTypeSequence = m_autoTypeSequence->text().trimmed();
         }
     }
     edit.attachmentsToAdd = m_stagedAttachmentsAdd;

@@ -74,6 +74,7 @@ private slots:
     void testMetadataIconsExpiryAndTotpUri();
     void testChallengeResponseUnlock();
     void testPassphraseCustomWordList();
+    void testAutoTypeMetadataAndEdit();
 
 private:
     QTemporaryDir m_dir;
@@ -1565,6 +1566,80 @@ void TestVaultSession::testPassphraseCustomWordList()
     QVERIFY(!VaultSession::removeCustomWordList(QStringLiteral("eff_large.wordlist"), &error));
     QVERIFY2(VaultSession::removeCustomWordList(importedValue, &error), qPrintable(error));
     importedValue.clear();
+}
+
+void TestVaultSession::testAutoTypeMetadataAndEdit()
+{
+    const auto path = m_dir.filePath(QStringLiteral("autotype-meta.kdbx"));
+    QUuid rootId;
+    QUuid subGroupId;
+    {
+        Database db;
+        QVERIFY(db.setKey(m_key));
+        rootId = db.rootGroup()->uuid();
+
+        auto* disabledGroup = new Group();
+        disabledGroup->setUuid(QUuid::createUuid());
+        disabledGroup->setName(QStringLiteral("NoAutoType"));
+        disabledGroup->setParent(db.rootGroup());
+        disabledGroup->setAutoTypeEnabled(Group::Disable);
+        subGroupId = disabledGroup->uuid();
+
+        QString err;
+        QVERIFY2(db.saveAs(path, Database::Atomic, {}, &err), qPrintable(err));
+    }
+
+    VaultSession session;
+    QVERIFY(!session.legacyEntry(QUuid::createUuid()));
+
+    QString error;
+    QVERIFY2(session.unlock(path, QStringLiteral("disposable"), {}, &error), qPrintable(error));
+
+    VaultSession::EntryEdit createEdit;
+    createEdit.standardFields.insert(EntryAttributes::TitleKey, QStringLiteral("AutoType Entry"));
+    createEdit.standardFields.insert(EntryAttributes::UserNameKey, QStringLiteral("alice"));
+    createEdit.standardFields.insert(EntryAttributes::PasswordKey, QStringLiteral("s3cret"));
+    const auto entryId = session.createEntry(rootId, createEdit, &error);
+    QVERIFY2(!entryId.isNull(), qPrintable(error));
+
+    QCOMPARE(session.legacyEntry(entryId)->uuid(), entryId);
+    QVERIFY(!session.legacyEntry(QUuid()));
+
+    auto details = session.details(entryId);
+    QVERIFY(details.autoTypeEnabled);
+    QVERIFY(details.groupAutoTypeEnabled);
+    QVERIFY(details.defaultAutoTypeSequence.isEmpty());
+    QCOMPARE(details.effectiveAutoTypeSequence, QStringLiteral("{USERNAME}{TAB}{PASSWORD}{ENTER}"));
+
+    VaultSession::EntryEdit updateEdit;
+    updateEdit.autoTypeEnabled = true;
+    updateEdit.defaultAutoTypeSequence = QStringLiteral("{USERNAME}{TAB}{TOTP}{ENTER}");
+    QVERIFY2(session.updateEntry(entryId, updateEdit, &error), qPrintable(error));
+    QVERIFY2(session.save(&error), qPrintable(error));
+    session.lock();
+    QVERIFY(!session.legacyEntry(entryId));
+
+    QVERIFY2(session.unlock(path, QStringLiteral("disposable"), {}, &error), qPrintable(error));
+    details = session.details(entryId);
+    QVERIFY(details.autoTypeEnabled);
+    QVERIFY(details.groupAutoTypeEnabled);
+    QCOMPARE(details.defaultAutoTypeSequence, QStringLiteral("{USERNAME}{TAB}{TOTP}{ENTER}"));
+    QCOMPARE(details.effectiveAutoTypeSequence, QStringLiteral("{USERNAME}{TAB}{TOTP}{ENTER}"));
+
+    VaultSession::EntryEdit disableEdit;
+    disableEdit.autoTypeEnabled = false;
+    QVERIFY2(session.updateEntry(entryId, disableEdit, &error), qPrintable(error));
+    details = session.details(entryId);
+    QVERIFY(!details.autoTypeEnabled);
+    QCOMPARE(details.defaultAutoTypeSequence, QStringLiteral("{USERNAME}{TAB}{TOTP}{ENTER}"));
+    QVERIFY(details.effectiveAutoTypeSequence.isEmpty());
+
+    VaultSession::EntryEdit subEdit;
+    subEdit.standardFields.insert(EntryAttributes::TitleKey, QStringLiteral("Disabled Group Entry"));
+    const auto subEntryId = session.createEntry(subGroupId, subEdit, &error);
+    QVERIFY2(!subEntryId.isNull(), qPrintable(error));
+    const auto subDetails = session.details(subEntryId);
+    QVERIFY(!subDetails.groupAutoTypeEnabled);
 }
 
 #include "TestVaultSession.moc"

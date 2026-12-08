@@ -18,12 +18,20 @@
 #include "GuiFrontend.h"
 
 #include "core/Config.h"
+#include "core/Database.h"
 
 #include <QCoreApplication>
+#include <QPointer>
 #include <QWidget>
 
 namespace
 {
+    QPointer<GuiFrontendHost>& activeHostStorage()
+    {
+        static QPointer<GuiFrontendHost> host;
+        return host;
+    }
+
     QString normalizeId(const QString& id)
     {
         return id.trimmed().toLower();
@@ -154,4 +162,138 @@ void GuiFrontendRegistry::persistId(const QString& id)
         config()->sync();
     }
     qunsetenv("KEEPASSXC_GUI");
+}
+
+GuiFrontendHost::GuiFrontendHost(Callbacks callbacks, QObject* parent)
+    : QObject(parent)
+    , m_callbacks(std::move(callbacks))
+{
+}
+
+GuiFrontendHost::~GuiFrontendHost()
+{
+    if (activeHostStorage() == this) {
+        activeHostStorage() = nullptr;
+    }
+}
+
+GuiFrontendHost* GuiFrontendHost::activeHost()
+{
+    return activeHostStorage();
+}
+
+void GuiFrontendHost::setActiveHost(GuiFrontendHost* host)
+{
+    activeHostStorage() = host;
+}
+
+QWidget* GuiFrontendHost::window() const
+{
+    return m_callbacks.window ? m_callbacks.window() : nullptr;
+}
+
+bool GuiFrontendHost::isMinimized() const
+{
+    return m_callbacks.isMinimized ? m_callbacks.isMinimized() : false;
+}
+
+bool GuiFrontendHost::isHidden() const
+{
+    return m_callbacks.isHidden ? m_callbacks.isHidden() : false;
+}
+
+bool GuiFrontendHost::isMinimizedToSystemTray() const
+{
+    return m_callbacks.isMinimizedToSystemTray ? m_callbacks.isMinimizedToSystemTray() : false;
+}
+
+void GuiFrontendHost::bringToFront()
+{
+    if (m_callbacks.bringToFront) {
+        m_callbacks.bringToFront();
+    }
+}
+
+void GuiFrontendHost::minimizeOrHide()
+{
+    if (m_callbacks.minimizeOrHide) {
+        m_callbacks.minimizeOrHide();
+    }
+}
+
+void GuiFrontendHost::showMinimized()
+{
+    if (m_callbacks.showMinimized) {
+        m_callbacks.showMinimized();
+    }
+}
+
+void GuiFrontendHost::hideWindow()
+{
+    if (m_callbacks.hideWindow) {
+        m_callbacks.hideWindow();
+    }
+}
+
+void GuiFrontendHost::lowerWindow()
+{
+    if (m_callbacks.lowerWindow) {
+        m_callbacks.lowerWindow();
+    }
+}
+
+void GuiFrontendHost::closeModalWindow()
+{
+    if (m_callbacks.closeModalWindow) {
+        m_callbacks.closeModalWindow();
+    }
+}
+
+bool GuiFrontendHost::isDatabaseOpened() const
+{
+    return m_callbacks.isDatabaseOpened ? m_callbacks.isDatabaseOpened() : false;
+}
+
+QSharedPointer<Database> GuiFrontendHost::activeDatabase() const
+{
+    return m_callbacks.activeDatabase ? m_callbacks.activeDatabase() : QSharedPointer<Database>{};
+}
+
+QList<QSharedPointer<Database>> GuiFrontendHost::openDatabases() const
+{
+    return m_callbacks.openDatabases ? m_callbacks.openDatabases() : QList<QSharedPointer<Database>>{};
+}
+
+void GuiFrontendHost::lockDatabase()
+{
+    if (m_callbacks.lockDatabase) {
+        m_callbacks.lockDatabase();
+    }
+}
+
+void GuiFrontendHost::notifyDatabaseMutated()
+{
+    if (m_callbacks.notifyDatabaseMutated) {
+        m_callbacks.notifyDatabaseMutated();
+    }
+}
+
+void GuiFrontendHost::emitDatabaseUnlocked()
+{
+    emit databaseUnlocked();
+}
+
+void GuiFrontendHost::emitDatabaseLocked()
+{
+    emit databaseLocked();
+}
+
+void GuiFrontendHost::emitActiveDatabaseChanged()
+{
+    emit activeDatabaseChanged();
+}
+
+void GuiFrontendHost::emitDatabaseUnlockFinished(bool accepted)
+{
+    emit databaseUnlockFinished(accepted);
 }

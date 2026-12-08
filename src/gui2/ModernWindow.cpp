@@ -23,8 +23,10 @@
 #include "ModernFrontend.h"
 #include "ModernTheme.h"
 #include "PasswordGeneratorPanel.h"
+#include "autotype/AutoType.h"
 #include "core/Config.h"
 #include "core/Database.h"
+#include "core/Entry.h"
 #include "core/EntryAttributes.h"
 #include "core/Group.h"
 #include "core/InactivityTimer.h"
@@ -578,6 +580,41 @@ ModernWindow::ModernWindow(bool allowScreenCapture)
     connect(kpxcApp, &Application::applicationActivated, this, &ModernWindow::bringToFront);
     connect(kpxcApp, &Application::quitSignalReceived, this, &QWidget::close);
 
+    GuiFrontendHost::Callbacks hostCallbacks;
+    hostCallbacks.window = [this]() -> QWidget* { return this; };
+    hostCallbacks.isMinimized = [this]() { return QMainWindow::isMinimized(); };
+    hostCallbacks.isHidden = [this]() { return QMainWindow::isHidden(); };
+    hostCallbacks.isMinimizedToSystemTray = []() { return false; };
+    hostCallbacks.bringToFront = [this]() { bringToFront(); };
+    hostCallbacks.minimizeOrHide = [this]() { showMinimized(); };
+    hostCallbacks.showMinimized = [this]() { showMinimized(); };
+    hostCallbacks.hideWindow = [this]() { showMinimized(); };
+    hostCallbacks.lowerWindow = [this]() { lower(); };
+    hostCallbacks.closeModalWindow = []() {
+        if (qApp->modalWindow()) {
+            qApp->modalWindow()->close();
+        }
+    };
+    hostCallbacks.isDatabaseOpened = [this]() { return m_session.isUnlocked(); };
+    hostCallbacks.activeDatabase = [this]() { return m_session.legacyDatabase(); };
+    hostCallbacks.openDatabases = [this]() {
+        QList<QSharedPointer<Database>> list;
+        if (m_session.isUnlocked()) {
+            if (auto db = m_session.legacyDatabase()) {
+                list.append(db);
+            }
+        }
+        return list;
+    };
+    hostCallbacks.lockDatabase = [this]() { lock(); };
+    hostCallbacks.notifyDatabaseMutated = []() {};
+
+    m_frontendHost = new GuiFrontendHost(std::move(hostCallbacks), this);
+    GuiFrontendHost::setActiveHost(m_frontendHost);
+
+    connect(autoType(), &AutoType::globalAutoTypeTriggered, this, &ModernWindow::performGlobalAutoType);
+    registerGlobalAutoTypeShortcut();
+
     connect(qApp, &QGuiApplication::focusWindowChanged, this, [this, allowScreenCapture](QWindow* window) {
         if (!osUtils->setPreventScreenCapture(window, !allowScreenCapture) && !allowScreenCapture) {
             statusBar()->showMessage(tr("Failed to block screen capture."));
@@ -835,6 +872,7 @@ void ModernWindow::applySettingsChanges()
             m_inactivityTimer->deactivate();
         }
     }
+    registerGlobalAutoTypeShortcut();
     kpxcApp->applyFontSize();
     updateThemeMenu();
     applyThemeStyles();
@@ -845,6 +883,143 @@ void ModernWindow::applySettingsChanges()
         refreshGroups();
         updateEntries(m_currentEntryId);
     }
+}
+
+void ModernWindow::registerGlobalAutoTypeShortcut()
+{
+    if (!autoType()->isAvailable()) {
+        return;
+    }
+    const auto key = static_cast<Qt::Key>(config()->get(Config::GlobalAutoTypeKey).toInt());
+    const auto modifiers = static_cast<Qt::KeyboardModifiers>(config()->get(Config::GlobalAutoTypeModifiers).toInt());
+    if (key > 0 && modifiers > 0) {
+        autoType()->registerGlobalShortcut(key, modifiers);
+    } else {
+        autoType()->unregisterGlobalShortcut();
+    }
+}
+
+void ModernWindow::performGlobalAutoType(const QString& search)
+{
+    if (!autoType()->isAvailable() || m_session.isBusy() || m_unlocking) {
+        return;
+    }
+    if (m_session.isUnlocked()) {
+        if (auto db = m_session.legacyDatabase()) {
+            autoType()->performGlobalAutoType({db}, search);
+        }
+        return;
+    }
+    if (!m_path.isEmpty()) {
+        m_pendingGlobalAutoType = true;
+        m_pendingGlobalAutoTypeSearch = search;
+        bringToFront();
+        setUnlockStatus(tr("Unlock database to perform Auto-Type…"), false);
+        if (m_password) {
+            m_password->setFocus();
+            m_password->selectAll();
+        }
+    }
+}
+
+void ModernWindow::performEntryAutoType(const QUuid& id, const QString& sequence)
+{
+    if (!m_session.isUnlocked() || m_session.isBusy() || m_editor || id.isNull() || !autoType()->isAvailable()) {
+        return;
+    }
+    auto* entry = m_session.legacyEntry(id);
+    if (!entry || !entry->autoTypeEnabled() || !entry->groupAutoTypeEnabled()) {
+        return;
+    }
+
+    const bool shouldAsk = config()->get(Config::Security_AutoTypeAsk).toBool();
+    const bool skipMainWindowConfirmation = config()->get(Config::Security_AutoTypeSkipMainWindowConfirmation).toBool();
+    if (shouldAsk && !skipMainWindowConfirmation) {
+        QScopedValueRollback<bool> confirming(m_confirming, true);
+        if (MessageBox::question(
+                this, tr("Confirm Auto-Type"), tr("Perform Auto-Type into the previously active window?"))
+            != MessageBox::Yes) {
+            return;
+        }
+    }
+
+    if (sequence.isEmpty()) {
+        autoType()->performAutoType(entry);
+    } else {
+        autoType()->performAutoTypeWithSequence(entry, sequence);
+    }
+}
+
+void ModernWindow::populateAutoTypeMenu(QMenu* menu, const QUuid& id, const VaultSession::EntryDetails& details)
+{
+    if (!menu) {
+        return;
+    }
+    const bool entryEnabled = details.autoTypeEnabled && details.groupAutoTypeEnabled;
+    const auto autoTypeIcon = icons()->icon(QStringLiteral("auto-type"));
+
+    const auto seqText = details.effectiveAutoTypeSequence.isEmpty()
+                             ? tr("Default sequence")
+                             : tr("Default (%1)").arg(details.effectiveAutoTypeSequence);
+    auto* defaultAction = menu->addAction(autoTypeIcon, seqText);
+    defaultAction->setObjectName(QStringLiteral("actionAutoTypeDefault"));
+    defaultAction->setShortcut(QKeySequence(Qt::CTRL | Qt::Key_V));
+    defaultAction->setShortcutContext(Qt::WidgetShortcut);
+    defaultAction->setEnabled(entryEnabled);
+    connect(defaultAction, &QAction::triggered, this, [this, id] { performEntryAutoType(id); });
+
+    menu->addSeparator();
+
+    const bool hasUser = fieldHasValue(details, EntryAttributes::UserNameKey);
+    auto* userAction = menu->addAction(autoTypeIcon, tr("Username"));
+    userAction->setObjectName(QStringLiteral("actionAutoTypeUsername"));
+    userAction->setEnabled(entryEnabled && hasUser);
+    connect(
+        userAction, &QAction::triggered, this, [this, id] { performEntryAutoType(id, QStringLiteral("{USERNAME}")); });
+
+    auto* userEnterAction = menu->addAction(autoTypeIcon, tr("Username + Enter"));
+    userEnterAction->setObjectName(QStringLiteral("actionAutoTypeUsernameEnter"));
+    userEnterAction->setEnabled(entryEnabled && hasUser);
+    connect(userEnterAction, &QAction::triggered, this, [this, id] {
+        performEntryAutoType(id, QStringLiteral("{USERNAME}{ENTER}"));
+    });
+
+    const bool hasPass = fieldHasValue(details, EntryAttributes::PasswordKey);
+    auto* passAction = menu->addAction(autoTypeIcon, tr("Password"));
+    passAction->setObjectName(QStringLiteral("actionAutoTypePassword"));
+    passAction->setShortcut(QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_V));
+    passAction->setShortcutContext(Qt::WidgetShortcut);
+    passAction->setEnabled(entryEnabled && hasPass);
+    connect(
+        passAction, &QAction::triggered, this, [this, id] { performEntryAutoType(id, QStringLiteral("{PASSWORD}")); });
+
+    auto* passEnterAction = menu->addAction(autoTypeIcon, tr("Password + Enter"));
+    passEnterAction->setObjectName(QStringLiteral("actionAutoTypePasswordEnter"));
+    passEnterAction->setEnabled(entryEnabled && hasPass);
+    connect(passEnterAction, &QAction::triggered, this, [this, id] {
+        performEntryAutoType(id, QStringLiteral("{PASSWORD}{ENTER}"));
+    });
+
+    if (details.totp.valid) {
+        auto* totpAction = menu->addAction(autoTypeIcon, tr("One-time password (TOTP)"));
+        totpAction->setObjectName(QStringLiteral("actionAutoTypeTotp"));
+        totpAction->setEnabled(entryEnabled);
+        connect(
+            totpAction, &QAction::triggered, this, [this, id] { performEntryAutoType(id, QStringLiteral("{TOTP}")); });
+    }
+
+    const bool hasUrl = fieldHasValue(details, EntryAttributes::URLKey);
+    auto* urlAction = menu->addAction(autoTypeIcon, tr("URL"));
+    urlAction->setObjectName(QStringLiteral("actionAutoTypeUrl"));
+    urlAction->setEnabled(entryEnabled && hasUrl);
+    connect(urlAction, &QAction::triggered, this, [this, id] { performEntryAutoType(id, QStringLiteral("{URL}")); });
+
+    auto* urlEnterAction = menu->addAction(autoTypeIcon, tr("URL + Enter"));
+    urlEnterAction->setObjectName(QStringLiteral("actionAutoTypeUrlEnter"));
+    urlEnterAction->setEnabled(entryEnabled && hasUrl);
+    connect(urlEnterAction, &QAction::triggered, this, [this, id] {
+        performEntryAutoType(id, QStringLiteral("{URL}{ENTER}"));
+    });
 }
 
 void ModernWindow::updateThemeMenu()
@@ -1322,6 +1497,26 @@ QWidget* ModernWindow::createVaultPage()
         }
     });
 
+    const auto bindAutoTypeShortcuts = [this](QWidget* scopeWidget) {
+        auto* defaultShortcut = new QShortcut(QKeySequence(Qt::CTRL | Qt::Key_V), scopeWidget);
+        defaultShortcut->setContext(Qt::WidgetWithChildrenShortcut);
+        connect(defaultShortcut, &QShortcut::activated, this, [this] {
+            if (!m_editor && !m_currentEntryId.isNull()) {
+                performEntryAutoType(m_currentEntryId);
+            }
+        });
+
+        auto* passwordShortcut = new QShortcut(QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_V), scopeWidget);
+        passwordShortcut->setContext(Qt::WidgetWithChildrenShortcut);
+        connect(passwordShortcut, &QShortcut::activated, this, [this] {
+            if (!m_editor && !m_currentEntryId.isNull()) {
+                performEntryAutoType(m_currentEntryId, QStringLiteral("{PASSWORD}"));
+            }
+        });
+    };
+    bindAutoTypeShortcuts(m_entries);
+    bindAutoTypeShortcuts(m_detail);
+
     return splitter;
 }
 
@@ -1681,6 +1876,8 @@ void ModernWindow::openDatabase(const QString& path, const QString& password, co
     delete m_dbSettingsDialog;
     delete m_reportsDialog;
     delete m_totpQrDialog;
+    m_pendingGlobalAutoType = false;
+    m_pendingGlobalAutoTypeSearch.clear();
     m_session.lock();
     m_path = absolutePath;
     recordRecentDatabase(m_path);
@@ -1777,10 +1974,25 @@ void ModernWindow::unlock(const QString& password)
         }
         config()->set(Config::LastChallengeResponse, lastChallengeResponse);
     }
+
+    if (m_pendingGlobalAutoType) {
+        const auto search = m_pendingGlobalAutoTypeSearch;
+        m_pendingGlobalAutoType = false;
+        m_pendingGlobalAutoTypeSearch.clear();
+        QTimer::singleShot(0, this, [this, search] {
+            if (m_session.isUnlocked()) {
+                if (auto db = m_session.legacyDatabase()) {
+                    autoType()->performGlobalAutoType({db}, search);
+                }
+            }
+        });
+    }
 }
 
 void ModernWindow::lock()
 {
+    m_pendingGlobalAutoType = false;
+    m_pendingGlobalAutoTypeSearch.clear();
     if (m_generatorDialog) {
         if (auto* panel = m_generatorDialog->findChild<PasswordGeneratorPanel*>()) {
             panel->clearSecrets();
@@ -2526,6 +2738,17 @@ void ModernWindow::updateSession(bool unlocked)
     } else if (selected) {
         m_password->setFocus();
     }
+
+    if (m_frontendHost) {
+        if (unlocked && !m_wasUnlocked) {
+            m_frontendHost->emitDatabaseUnlocked();
+            m_frontendHost->emitActiveDatabaseChanged();
+        } else if (!unlocked && m_wasUnlocked) {
+            m_frontendHost->emitDatabaseLocked();
+            m_frontendHost->emitActiveDatabaseChanged();
+        }
+    }
+    m_wasUnlocked = unlocked;
 }
 
 void ModernWindow::updateEntries(const QUuid& selectEntryId)
@@ -2651,6 +2874,23 @@ void ModernWindow::updateDetail()
             restoreButton->setEnabled(editable);
             header->addWidget(restoreButton, 0, Qt::AlignTop);
             connect(restoreButton, &QPushButton::clicked, this, [this, id] { restoreEntry(id); });
+        }
+
+        if (!details.isTemplateDefinition && !details.recycled && autoType()->isAvailable()) {
+            auto* autoTypeButton = new QPushButton(tr("Auto-Type"), panel);
+            autoTypeButton->setObjectName(QStringLiteral("detailAutoTypeButton"));
+            autoTypeButton->setProperty("role", QStringLiteral("subtleAction"));
+            autoTypeButton->setProperty("hasMenu", true);
+            autoTypeButton->setIcon(icons()->icon(QStringLiteral("auto-type")));
+            const bool canAutoType = details.autoTypeEnabled && details.groupAutoTypeEnabled;
+            autoTypeButton->setEnabled(canAutoType);
+            autoTypeButton->setToolTip(canAutoType ? tr("Auto-Type")
+                                                   : tr("Auto-Type is disabled for this entry or group"));
+            auto* autoTypeMenu = new QMenu(autoTypeButton);
+            autoTypeMenu->setObjectName(QStringLiteral("detailAutoTypeMenu"));
+            populateAutoTypeMenu(autoTypeMenu, id, details);
+            autoTypeButton->setMenu(autoTypeMenu);
+            header->addWidget(autoTypeButton, 0, Qt::AlignTop);
         }
 
         auto* editButton = new QPushButton(tr("Edit"), panel);
@@ -3526,6 +3766,27 @@ bool ModernWindow::commitEdit()
     }
 
     const auto edit = m_editor->buildEdit();
+    if (edit.defaultAutoTypeSequence.has_value() && !edit.defaultAutoTypeSequence->isEmpty()) {
+        Entry tempEntry;
+        const Entry* validationEntry = m_editor->isNewEntry() ? nullptr : m_session.legacyEntry(m_editingEntryId);
+        if (!validationEntry) {
+            for (auto it = edit.standardFields.cbegin(); it != edit.standardFields.cend(); ++it) {
+                tempEntry.attributes()->set(it.key(), it.value(), false);
+            }
+            for (const auto& cf : edit.customFields) {
+                if (cf.value) {
+                    tempEntry.attributes()->set(cf.key, *cf.value, cf.protect);
+                }
+            }
+            validationEntry = &tempEntry;
+        }
+        QString syntaxError;
+        if (!AutoType::verifyAutoTypeSyntax(*edit.defaultAutoTypeSequence, validationEntry, syntaxError)) {
+            m_editor->setError(tr("Invalid Auto-Type sequence: %1").arg(syntaxError));
+            return false;
+        }
+    }
+
     QString error;
     if (m_editor->isNewEntry()) {
         const auto targetGroup =
@@ -3854,6 +4115,14 @@ void ModernWindow::showEntryContextMenu(const QPoint& pos)
     if (fieldHasValue(details, EntryAttributes::URLKey)) {
         auto* openUrl = menu->addAction(icons()->icon(QStringLiteral("web")), tr("Open URL"));
         connect(openUrl, &QAction::triggered, this, [this, id] { openEntryUrl(id); });
+    }
+
+    if (autoType()->isAvailable() && !details.isTemplateDefinition && !details.recycled) {
+        auto* autoTypeMenu = menu->addMenu(icons()->icon(QStringLiteral("auto-type")), tr("Auto-Type"));
+        autoTypeMenu->setObjectName(QStringLiteral("menuEntryAutoType"));
+        const bool canAutoType = details.autoTypeEnabled && details.groupAutoTypeEnabled;
+        autoTypeMenu->setEnabled(canAutoType);
+        populateAutoTypeMenu(autoTypeMenu, id, details);
     }
 
     menu->addSeparator();
@@ -4945,6 +5214,8 @@ void ModernWindow::closeEvent(QCloseEvent* event)
         event->ignore();
         return;
     }
+    m_pendingGlobalAutoType = false;
+    m_pendingGlobalAutoTypeSearch.clear();
     saveLastDatabase();
     if (m_generatorDialog) {
         if (auto* panel = m_generatorDialog->findChild<PasswordGeneratorPanel*>()) {
