@@ -2426,6 +2426,165 @@ bool VaultSession::deleteEntryPermanently(const QUuid& id, ReferenceHandling ref
     return true;
 }
 
+int VaultSession::moveEntries(const QList<QUuid>& entryIds, const QUuid& targetGroupId, QString* error)
+{
+    if (!canEdit() || m_busy || !m_database) {
+        setError(error, tr("The entry cannot be moved."));
+        return 0;
+    }
+    auto* target = m_database->rootGroup()->findGroupByUuid(targetGroupId);
+    if (!target || target->isRecycled()) {
+        setError(error, tr("Target group is unavailable."));
+        return 0;
+    }
+
+    QSet<QUuid> seen;
+    int moved = 0;
+    for (const auto& id : entryIds) {
+        if (id.isNull() || seen.contains(id)) {
+            continue;
+        }
+        seen.insert(id);
+        auto* entry = m_database->rootGroup()->findEntryByUuid(id);
+        if (!entry || entry->isRecycled()) {
+            continue;
+        }
+        if (entry->group() != target) {
+            entry->setGroup(target);
+            ++moved;
+        }
+    }
+    if (moved > 0) {
+        m_database->updateTagList();
+        m_database->markAsModified();
+    }
+    return moved;
+}
+
+int VaultSession::recycleEntries(const QList<QUuid>& entryIds, QString* error)
+{
+    if (!canEdit() || m_busy || !m_database) {
+        setError(error, tr("The entry cannot be moved to the Recycle Bin."));
+        return 0;
+    }
+    if (!recycleBinEnabled()) {
+        setError(error, tr("Recycle Bin is disabled for this database."));
+        return 0;
+    }
+
+    QSet<QUuid> seen;
+    QList<Entry*> targets;
+    for (const auto& id : entryIds) {
+        if (id.isNull() || seen.contains(id)) {
+            continue;
+        }
+        seen.insert(id);
+        auto* entry = m_database->rootGroup()->findEntryByUuid(id);
+        if (entry && !entry->isRecycled()) {
+            targets.append(entry);
+        }
+    }
+    for (auto* entry : targets) {
+        m_database->recycleEntry(entry);
+    }
+    if (!targets.isEmpty()) {
+        m_database->updateTagList();
+    }
+    return targets.size();
+}
+
+int VaultSession::restoreEntries(const QList<QUuid>& entryIds, QString* error)
+{
+    if (!canEdit() || m_busy || !m_database) {
+        setError(error, tr("Only entries in the Recycle Bin can be restored."));
+        return 0;
+    }
+
+    QSet<QUuid> seen;
+    QList<Entry*> targets;
+    for (const auto& id : entryIds) {
+        if (id.isNull() || seen.contains(id)) {
+            continue;
+        }
+        seen.insert(id);
+        auto* entry = m_database->rootGroup()->findEntryByUuid(id);
+        if (entry && entry->isRecycled()) {
+            targets.append(entry);
+        }
+    }
+    for (auto* entry : targets) {
+        auto* target = entry->previousParentGroup();
+        if (!target || target->isRecycled()) {
+            target = m_database->rootGroup();
+        }
+        entry->setGroup(target, false);
+        entry->setPreviousParentGroup(nullptr);
+    }
+    if (!targets.isEmpty()) {
+        m_database->updateTagList();
+    }
+    return targets.size();
+}
+
+int VaultSession::deleteEntriesPermanently(const QList<QUuid>& entryIds, ReferenceHandling references, QString* error)
+{
+    if (!canEdit() || m_busy || !m_database) {
+        setError(error, tr("The entry is unavailable for deletion."));
+        return 0;
+    }
+
+    QSet<QUuid> seen;
+    QList<Entry*> targets;
+    QSet<Entry*> deleteSet;
+    for (const auto& id : entryIds) {
+        if (id.isNull() || seen.contains(id)) {
+            continue;
+        }
+        seen.insert(id);
+        auto* entry = m_database->rootGroup()->findEntryByUuid(id);
+        if (entry) {
+            targets.append(entry);
+            deleteSet.insert(entry);
+        }
+    }
+    if (targets.isEmpty()) {
+        return 0;
+    }
+
+    if (references == ReferenceHandling::Overwrite) {
+        for (auto* entry : targets) {
+            auto referencing = m_database->rootGroup()->referencesRecursive(entry);
+            for (auto* ref : referencing) {
+                if (!deleteSet.contains(ref)) {
+                    ref->beginUpdate();
+                    ref->replaceReferencesWithValues(entry);
+                    ref->endUpdate();
+                }
+            }
+        }
+    }
+
+    for (auto* entry : targets) {
+        m_strengthCache.remove(entry->uuid());
+        delete entry;
+    }
+    m_database->updateTagList();
+    return targets.size();
+}
+
+bool VaultSession::anyEntryHasReferences(const QList<QUuid>& entryIds) const
+{
+    if (!m_database || m_busy) {
+        return false;
+    }
+    for (const auto& id : entryIds) {
+        if (!id.isNull() && referenceCount(id) > 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
 bool VaultSession::save(QString* error)
 {
     if (!canEdit() || m_busy) {

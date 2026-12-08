@@ -438,6 +438,13 @@ public:
     bool recycleEntry(const QUuid& entry, QString* error);
     bool restoreEntry(const QUuid& entry, QString* error);
     bool deleteEntryPermanently(const QUuid& entry, ReferenceHandling references, QString* error);
+    int moveEntries(const QList<QUuid>& entryIds, const QUuid& targetGroupId, QString* error = nullptr);
+    int recycleEntries(const QList<QUuid>& entryIds, QString* error = nullptr);
+    int restoreEntries(const QList<QUuid>& entryIds, QString* error = nullptr);
+    int deleteEntriesPermanently(const QList<QUuid>& entryIds,
+                                 ReferenceHandling references = ReferenceHandling::Keep,
+                                 QString* error = nullptr);
+    bool anyEntryHasReferences(const QList<QUuid>& entryIds) const;
     enum class ReloadStatus
     {
         Reloaded,

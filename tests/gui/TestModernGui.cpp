@@ -56,6 +56,7 @@
 #include "keys/PasswordKey.h"
 #include "mock/MockClock.h"
 #ifdef KPXC_FEATURE_SSHAGENT
+#include "sshagent/KeeAgentSettings.h"
 #include "sshagent/SSHAgent.h"
 #endif
 #include "util/TemporaryFile.h"
@@ -284,6 +285,7 @@ private slots:
     void testExternalReloadAndSshAgentAndTrayBehavior();
     void testAsyncWeakCountAndResponsiveInteractions();
     void testPhase3ShortcutsGeometryAndKeeShare();
+    void testBatchSelectionAndPerEntrySshKeyCard();
 
 private:
     QString createDisposableVault(const QString& filename, QUuid* entryUuid = nullptr);
@@ -2654,6 +2656,181 @@ void TestModernGui::testPhase3ShortcutsGeometryAndKeeShare()
     QCOMPARE(secondSplitter->saveState(), persistedSplitter);
     m_window->openDatabase(path, QStringLiteral("disposable"));
     QTRY_COMPARE(m_window->findChild<QListWidget*>(QStringLiteral("entryList"))->count(), 1);
+}
+
+void TestModernGui::testBatchSelectionAndPerEntrySshKeyCard()
+{
+    const auto path = m_dir.filePath(QStringLiteral("batch-ssh.kdbx"));
+    {
+        Database db;
+        QVERIFY(db.setKey(m_key));
+
+        auto* targetGroup = new Group;
+        targetGroup->setUuid(QUuid::createUuid());
+        targetGroup->setName(QStringLiteral("Target"));
+        targetGroup->setParent(db.rootGroup());
+
+        auto* alpha = new Entry;
+        alpha->setUuid(QUuid::createUuid());
+        alpha->setTitle(QStringLiteral("Alpha"));
+        alpha->setUsername(QStringLiteral("alpha@example.com"));
+        alpha->setPassword(QStringLiteral("AlphaPass!123"));
+        alpha->setGroup(db.rootGroup());
+
+        auto* beta = new Entry;
+        beta->setUuid(QUuid::createUuid());
+        beta->setTitle(QStringLiteral("Beta"));
+        beta->setUsername(QStringLiteral("beta@example.com"));
+        beta->setPassword(QStringLiteral("BetaPass!123"));
+        beta->setGroup(db.rootGroup());
+
+        auto* zetaSsh = new Entry;
+        zetaSsh->setUuid(QUuid::createUuid());
+        zetaSsh->setTitle(QStringLiteral("Zeta SSH"));
+        zetaSsh->setUsername(QStringLiteral("ssh@example.com"));
+        zetaSsh->setPassword(QStringLiteral("SshPass!123"));
+        zetaSsh->setGroup(db.rootGroup());
+#ifdef KPXC_FEATURE_SSHAGENT
+        KeeAgentSettings sshSettings;
+        sshSettings.setAllowUseOfSshKey(true);
+        sshSettings.setAddAtDatabaseOpen(true);
+        sshSettings.setRemoveAtDatabaseClose(true);
+        sshSettings.setSelectedType(QStringLiteral("file"));
+        sshSettings.setFileName(QStringLiteral("/tmp/test_id_ed25519"));
+        sshSettings.toEntry(zetaSsh);
+#endif
+
+        QString err;
+        QVERIFY2(db.saveAs(path, Database::Atomic, {}, &err), qPrintable(err));
+    }
+
+    m_window->openDatabase(path, QStringLiteral("disposable"));
+    auto* pages = m_window->findChild<QStackedWidget*>();
+    auto* groups = m_window->findChild<QTreeWidget*>(QStringLiteral("groupTree"));
+    auto* entries = m_window->findChild<QListWidget*>(QStringLiteral("entryList"));
+    QVERIFY(pages && groups && entries);
+    QTRY_COMPARE(pages->currentIndex(), 1);
+    QTRY_COMPARE(entries->count(), 3);
+
+    auto selectTitles = [&](const QStringList& titles) {
+        entries->clearSelection();
+        entries->setCurrentRow(-1);
+        for (int i = 0; i < entries->count(); ++i) {
+            auto* item = entries->item(i);
+            if (titles.contains(item->text())) {
+                item->setSelected(true);
+            }
+        }
+    };
+
+    // 1. Multi-select shows batchSelectionCard and batch Move -> Target moves both entries
+    selectTitles({QStringLiteral("Alpha"), QStringLiteral("Beta")});
+    QTRY_VERIFY(m_window->findChild<QFrame*>(QStringLiteral("batchSelectionCard")) != nullptr);
+    auto* moveBtn = m_window->findChild<QPushButton*>(QStringLiteral("batchMoveButton"));
+    auto* deleteBtn = m_window->findChild<QPushButton*>(QStringLiteral("batchDeleteButton"));
+    auto* clearBtn = m_window->findChild<QPushButton*>(QStringLiteral("batchClearSelectionButton"));
+    QVERIFY(moveBtn && deleteBtn && clearBtn);
+    QVERIFY(moveBtn->menu() != nullptr);
+
+    QMetaObject::invokeMethod(moveBtn->menu(), "aboutToShow", Qt::DirectConnection);
+    QAction* targetAction = nullptr;
+    for (auto* act : moveBtn->menu()->actions()) {
+        const QString cleanText = act->text().remove(QLatin1Char('&'));
+        if (cleanText == QLatin1String("Target") || cleanText.endsWith(QLatin1String(" / Target"))
+            || cleanText.endsWith(QLatin1String("/Target"))) {
+            targetAction = act;
+            break;
+        }
+    }
+    QVERIFY(targetAction != nullptr);
+    targetAction->trigger();
+
+    QTreeWidgetItem* targetSidebar = nullptr;
+    QTreeWidgetItemIterator itTarget(groups);
+    while (*itTarget) {
+        if ((*itTarget)->text(0) == QLatin1String("Target")) {
+            targetSidebar = *itTarget;
+            break;
+        }
+        ++itTarget;
+    }
+    QVERIFY(targetSidebar);
+    groups->setCurrentItem(targetSidebar);
+    QTRY_COMPARE(entries->count(), 2);
+
+    // 2. Batch delete in Target moves both to Recycle Bin (NoConfirmMoveEntryToRecycleBin=true)
+    selectTitles({QStringLiteral("Alpha"), QStringLiteral("Beta")});
+    QTRY_VERIFY(m_window->findChild<QFrame*>(QStringLiteral("batchSelectionCard")) != nullptr);
+    deleteBtn = m_window->findChild<QPushButton*>(QStringLiteral("batchDeleteButton"));
+    QVERIFY(deleteBtn);
+    deleteBtn->click();
+    QTRY_COMPARE(entries->count(), 0);
+
+    // 3. Recycle Bin multi-select reveals batchRestoreButton and restores both to Target
+    QTreeWidgetItem* recycleSidebar = nullptr;
+    QTRY_VERIFY([&] {
+        recycleSidebar = findSidebarItem(groups, QStringLiteral("Recycle Bin"));
+        return recycleSidebar != nullptr;
+    }());
+    groups->setCurrentItem(recycleSidebar);
+    QTRY_COMPARE(entries->count(), 2);
+
+    selectTitles({QStringLiteral("Alpha"), QStringLiteral("Beta")});
+    QTRY_VERIFY(m_window->findChild<QFrame*>(QStringLiteral("batchSelectionCard")) != nullptr);
+    auto* restoreBtn = m_window->findChild<QPushButton*>(QStringLiteral("batchRestoreButton"));
+    QVERIFY(restoreBtn);
+    QVERIFY(restoreBtn->isVisible() && restoreBtn->isEnabled());
+    restoreBtn->click();
+    QTRY_COMPARE(entries->count(), 0);
+
+    targetSidebar = findSidebarItem(groups, QStringLiteral("Target"));
+    QVERIFY(targetSidebar);
+    groups->setCurrentItem(targetSidebar);
+    QTRY_COMPARE(entries->count(), 2);
+
+    // 4. Switch to All Items and test batchClearSelectionButton
+    auto* allItems = findSidebarItem(groups, QStringLiteral("All Items"));
+    QVERIFY(allItems);
+    groups->setCurrentItem(allItems);
+    QTRY_COMPARE(entries->count(), 3);
+
+    selectTitles({QStringLiteral("Alpha"), QStringLiteral("Beta")});
+    QTRY_VERIFY(m_window->findChild<QFrame*>(QStringLiteral("batchSelectionCard")) != nullptr);
+    clearBtn = m_window->findChild<QPushButton*>(QStringLiteral("batchClearSelectionButton"));
+    QVERIFY(clearBtn);
+    clearBtn->click();
+    QTRY_VERIFY(entries->selectedItems().isEmpty());
+    QTRY_VERIFY(m_window->findChild<QFrame*>(QStringLiteral("batchSelectionCard")) == nullptr);
+
+#ifdef KPXC_FEATURE_SSHAGENT
+    // 5. Selecting Zeta SSH renders detailSshKeyCard with live SSHAgent enabled state
+    const bool oldSshEnabled = sshAgent()->isEnabled();
+    const auto restoreSsh = qScopeGuard([&] { sshAgent()->setEnabled(oldSshEnabled); });
+
+    sshAgent()->setEnabled(false);
+    for (int i = 0; i < entries->count(); ++i) {
+        auto* item = entries->item(i);
+        if (item->text() == QLatin1String("Zeta SSH")) {
+            item->setSelected(true);
+            entries->setCurrentItem(item);
+            break;
+        }
+    }
+
+    QTRY_VERIFY(m_window->findChild<QFrame*>(QStringLiteral("detailSshKeyCard")) != nullptr);
+    QTRY_VERIFY([&] {
+        auto* addBtn = m_window->findChild<QPushButton*>(QStringLiteral("detailSshAddButton"));
+        auto* removeBtn = m_window->findChild<QPushButton*>(QStringLiteral("detailSshRemoveButton"));
+        return addBtn && removeBtn && !addBtn->isEnabled() && !removeBtn->isEnabled();
+    }());
+
+    sshAgent()->setEnabled(true);
+    QTRY_VERIFY([&] {
+        auto* addBtn = m_window->findChild<QPushButton*>(QStringLiteral("detailSshAddButton"));
+        auto* removeBtn = m_window->findChild<QPushButton*>(QStringLiteral("detailSshRemoveButton"));
+        return addBtn && removeBtn && addBtn->isEnabled() && removeBtn->isEnabled();
+    }());
+#endif
 }
 
 #include "TestModernGui.moc"

@@ -280,7 +280,7 @@ namespace ModernTheme
                 height: 0px;
                 width: 0px;
             }
-            QFrame#fieldCard {
+            QFrame#fieldCard, QFrame#batchSelectionCard, QFrame#detailSshKeyCard {
                 background: %8;
                 border: 1px solid %7;
                 border-radius: 10px;

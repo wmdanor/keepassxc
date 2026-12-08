@@ -110,6 +110,8 @@ private:
 #endif
 #ifdef KPXC_FEATURE_SSHAGENT
     void clearSshAgent();
+    void addEntryToSshAgent(const QUuid& id);
+    void removeEntryFromSshAgent(const QUuid& id);
 #endif
     void updateActionIcons();
     void updateThemeMenu();
@@ -146,6 +148,8 @@ private:
     void selectSidebarItem(VaultSession::SmartFilter smart, const QUuid& groupId = {}, const QString& tag = {});
     void onGroupChanged(QTreeWidgetItem* current, QTreeWidgetItem* previous);
     void onEntryChanged(QListWidgetItem* current, QListWidgetItem* previous);
+    void onEntrySelectionChanged();
+    QList<QUuid> selectedEntryIds() const;
     void updateSearchPlaceholder();
     void toggleSearchHelp();
     void copySecretToClipboard(const QString& text, const QString& statusMessage = {});
@@ -165,11 +169,15 @@ private:
     void cancelEdit(bool force = false);
     void duplicateEntry(const QUuid& id);
     void restoreEntry(const QUuid& id);
+    void restoreEntries(const QList<QUuid>& entryIds);
     void deleteOrRecycleEntry(const QUuid& id);
+    void deleteOrRecycleSelectedEntries();
     void openEntryUrl(const QUuid& id);
     void showTotpQrDialog(const QUuid& id);
     void moveEntryToGroup(const QUuid& entryId, const QUuid& targetGroupId);
+    void moveEntriesToGroup(const QList<QUuid>& entryIds, const QUuid& targetGroupId);
     void populateMoveEntryMenu(QMenu* menu, const QUuid& entryId, const QUuid& currentGroupId);
+    void populateMoveEntriesMenu(QMenu* menu, const QList<QUuid>& entryIds, const QUuid& commonGroupId = {});
     void showEntryContextMenu(const QPoint& pos);
 
     void attachFileToEntry(const QUuid& id);
@@ -223,6 +231,7 @@ private:
     quint64 m_healthScanGeneration = 0;
     QTimer m_searchDebounceTimer;
     bool m_autoSavePending = false;
+    bool m_detailShowingMulti = false;
 
     GuiFrontendHost* m_frontendHost = nullptr;
     QPointer<Database> m_connectedDatabase;

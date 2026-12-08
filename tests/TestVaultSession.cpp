@@ -79,6 +79,7 @@ private slots:
     void testPasskeyMetadata();
     void testReloadFromDisk();
     void testPasswordStrengthCacheAndAsyncSnapshot();
+    void testBatchEntryOperations();
 
 private:
     QTemporaryDir m_dir;
@@ -1856,6 +1857,70 @@ void TestVaultSession::testPasswordStrengthCacheAndAsyncSnapshot()
     weakComplete = true;
     session.summaryFast(&weakComplete);
     QVERIFY(!weakComplete);
+}
+
+void TestVaultSession::testBatchEntryOperations()
+{
+    const auto path = m_dir.filePath(QStringLiteral("batch-ops.kdbx"));
+    {
+        Database db;
+        QVERIFY(db.setKey(m_key));
+        QString err;
+        QVERIFY2(db.saveAs(path, Database::Atomic, {}, &err), qPrintable(err));
+    }
+
+    VaultSession session;
+    QString error;
+    QVERIFY2(session.unlock(path, QStringLiteral("disposable"), {}, &error), qPrintable(error));
+
+    const auto rootId = session.defaultCreateGroup();
+    const auto workId = session.createGroup(rootId, {QStringLiteral("Work"), {}, {}, {}}, &error);
+    QVERIFY(!workId.isNull());
+
+    const auto makeEdit = [](const QString& title, const QString& pw) {
+        VaultSession::EntryEdit edit;
+        edit.standardFields.insert(EntryAttributes::TitleKey, title);
+        edit.standardFields.insert(EntryAttributes::PasswordKey, pw);
+        return edit;
+    };
+
+    const auto e1 =
+        session.createEntry(rootId, makeEdit(QStringLiteral("Entry 1"), QStringLiteral("FirstSecret!1")), &error);
+    const auto e2 =
+        session.createEntry(rootId, makeEdit(QStringLiteral("Entry 2"), QStringLiteral("SecondSecret!2")), &error);
+    const auto e3 =
+        session.createEntry(rootId, makeEdit(QStringLiteral("Entry 3"), QStringLiteral("ThirdSecret!3")), &error);
+    const auto refId = session.createEntry(
+        rootId,
+        makeEdit(QStringLiteral("Referencer"), QStringLiteral("{REF:P@I:%1}").arg(Tools::uuidToHex(e1).toUpper())),
+        &error);
+    QVERIFY(!e1.isNull() && !e2.isNull() && !e3.isNull() && !refId.isNull());
+
+    // 1. Batch move deduplicating repeated IDs
+    QCOMPARE(session.moveEntries({e1, e2, e1}, workId, &error), 2);
+    QCOMPARE(session.details(e1).groupId, workId);
+    QCOMPARE(session.details(e2).groupId, workId);
+    QCOMPARE(session.details(e3).groupId, rootId);
+
+    // 2. Batch recycle and restore
+    QCOMPARE(session.recycleEntries({e1, e2}, &error), 2);
+    QVERIFY(session.details(e1).recycled);
+    QVERIFY(session.details(e2).recycled);
+    QVERIFY(!session.details(e3).recycled);
+
+    QCOMPARE(session.restoreEntries({e1, e2}, &error), 2);
+    QVERIFY(!session.details(e1).recycled);
+    QVERIFY(!session.details(e2).recycled);
+    QCOMPARE(session.details(e1).groupId, workId);
+    QCOMPARE(session.details(e2).groupId, workId);
+
+    // 3. Batch reference detection & Overwrite permanent delete
+    QVERIFY(session.anyEntryHasReferences({e1, e2}));
+    QVERIFY(!session.anyEntryHasReferences({e2, e3}));
+    QCOMPARE(session.deleteEntriesPermanently({e1, e2}, VaultSession::ReferenceHandling::Overwrite, &error), 2);
+    QVERIFY(!session.legacyEntry(e1));
+    QVERIFY(!session.legacyEntry(e2));
+    QCOMPARE(session.fieldValue(refId, EntryAttributes::PasswordKey), QStringLiteral("FirstSecret!1"));
 }
 
 #include "TestVaultSession.moc"

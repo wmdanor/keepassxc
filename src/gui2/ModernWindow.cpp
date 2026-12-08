@@ -49,6 +49,8 @@
 #include "keys/ChallengeResponseKey.h"
 #include "qrcode/QrCode.h"
 #ifdef KPXC_FEATURE_SSHAGENT
+#include "sshagent/KeeAgentSettings.h"
+#include "sshagent/OpenSSHKey.h"
 #include "sshagent/SSHAgent.h"
 #endif
 
@@ -709,6 +711,9 @@ ModernWindow::ModernWindow(bool allowScreenCapture)
         if (m_clearSshAgentAction) {
             m_clearSshAgentAction->setVisible(enabled);
             m_clearSshAgentAction->setEnabled(enabled);
+        }
+        if (m_session.isUnlocked() && !m_editor && !m_detailShowingMulti && !m_currentEntryId.isNull()) {
+            updateDetail();
         }
     });
 #endif
@@ -1480,6 +1485,59 @@ void ModernWindow::clearSshAgent()
         statusBar()->showMessage(sshAgent()->errorString(), 6000);
     }
 }
+
+void ModernWindow::addEntryToSshAgent(const QUuid& id)
+{
+    if (!sshAgent()->isEnabled() || !m_session.isUnlocked() || m_session.isBusy() || id.isNull()) {
+        return;
+    }
+    const auto* rawEntry = m_session.legacyEntry(id);
+    const auto db = m_session.legacyDatabase();
+    if (!rawEntry || !db) {
+        return;
+    }
+    KeeAgentSettings settings;
+    if (!settings.fromEntry(rawEntry) || !settings.keyConfigured()) {
+        statusBar()->showMessage(tr("This entry has no SSH key configured."), 4000);
+        return;
+    }
+    OpenSSHKey key;
+    if (settings.toOpenSSHKey(rawEntry, key, true)) {
+        if (sshAgent()->addIdentity(key, settings, db->uuid())) {
+            statusBar()->showMessage(tr("Added SSH key to agent."), 3000);
+        } else {
+            statusBar()->showMessage(sshAgent()->errorString(), 6000);
+        }
+    } else {
+        statusBar()->showMessage(settings.errorString(), 6000);
+    }
+}
+
+void ModernWindow::removeEntryFromSshAgent(const QUuid& id)
+{
+    if (!sshAgent()->isEnabled() || !m_session.isUnlocked() || m_session.isBusy() || id.isNull()) {
+        return;
+    }
+    const auto* rawEntry = m_session.legacyEntry(id);
+    if (!rawEntry || !rawEntry->database()) {
+        return;
+    }
+    KeeAgentSettings settings;
+    if (!settings.fromEntry(rawEntry) || !settings.keyConfigured()) {
+        statusBar()->showMessage(tr("This entry has no SSH key configured."), 4000);
+        return;
+    }
+    OpenSSHKey key;
+    if (settings.toOpenSSHKey(rawEntry, key, false)) {
+        if (sshAgent()->removeIdentity(key)) {
+            statusBar()->showMessage(tr("Removed SSH key from agent."), 3000);
+        } else {
+            statusBar()->showMessage(sshAgent()->errorString(), 6000);
+        }
+    } else {
+        statusBar()->showMessage(settings.errorString(), 6000);
+    }
+}
 #endif
 
 void ModernWindow::updateThemeMenu()
@@ -1922,6 +1980,7 @@ QWidget* ModernWindow::createVaultPage()
     m_entries = new EntryDragListWidget(listPane);
     m_entries->setObjectName(QStringLiteral("entryList"));
     m_entries->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    m_entries->setSelectionMode(QAbstractItemView::ExtendedSelection);
     m_entries->setContextMenuPolicy(Qt::CustomContextMenu);
     m_entries->setMouseTracking(true);
     m_entries->setEditTriggers(QAbstractItemView::NoEditTriggers);
@@ -1983,6 +2042,7 @@ QWidget* ModernWindow::createVaultPage()
     connect(m_sortCombo, qOverload<int>(&QComboBox::currentIndexChanged), this, [this] { updateEntries(); });
     connect(m_searchHelpButton, &QToolButton::clicked, this, &ModernWindow::toggleSearchHelp);
     connect(m_entries, &QListWidget::currentItemChanged, this, &ModernWindow::onEntryChanged);
+    connect(m_entries, &QListWidget::itemSelectionChanged, this, &ModernWindow::onEntrySelectionChanged);
     connect(m_entries, &QListWidget::itemDoubleClicked, this, [this](QListWidgetItem* item) {
         if (!item || m_editor || !m_session.isUnlocked() || m_session.isBusy()) {
             return;
@@ -2110,8 +2170,8 @@ QWidget* ModernWindow::createVaultPage()
     auto* deleteShortcut = new QShortcut(QKeySequence(Qt::Key_Delete), m_entries);
     deleteShortcut->setContext(Qt::WidgetShortcut);
     connect(deleteShortcut, &QShortcut::activated, this, [this] {
-        if (!m_editor && !m_currentEntryId.isNull()) {
-            deleteOrRecycleEntry(m_currentEntryId);
+        if (!m_editor && !selectedEntryIds().isEmpty()) {
+            deleteOrRecycleSelectedEntries();
         }
     });
 
@@ -3384,6 +3444,44 @@ void ModernWindow::onEntryChanged(QListWidgetItem* current, QListWidgetItem* pre
     updateDetail();
 }
 
+QList<QUuid> ModernWindow::selectedEntryIds() const
+{
+    QList<QUuid> ids;
+    if (!m_entries) {
+        return ids;
+    }
+    for (int i = 0; i < m_entries->count(); ++i) {
+        const auto* item = m_entries->item(i);
+        if (item && item->isSelected()) {
+            const auto id = item->data(Qt::UserRole).toUuid();
+            if (!id.isNull()) {
+                ids.append(id);
+            }
+        }
+    }
+    return ids;
+}
+
+void ModernWindow::onEntrySelectionChanged()
+{
+    if (m_editor || !m_session.isUnlocked()) {
+        return;
+    }
+    const auto sel = selectedEntryIds();
+    if (sel.size() > 1) {
+        if (m_entries && m_entries->currentItem()) {
+            m_currentEntryId = m_entries->currentItem()->data(Qt::UserRole).toUuid();
+        }
+        updateDetail();
+    } else if (m_detailShowingMulti || (sel.isEmpty() && !m_currentEntryId.isNull())) {
+        m_currentEntryId = sel.size() == 1 ? sel.first() : QUuid();
+        updateDetail();
+    } else if (sel.size() == 1 && sel.first() != m_currentEntryId) {
+        m_currentEntryId = sel.first();
+        updateDetail();
+    }
+}
+
 void ModernWindow::updateSearchPlaceholder()
 {
     if (!m_search) {
@@ -3705,8 +3803,116 @@ void ModernWindow::updateDetail()
     layout->setContentsMargins(18, 8, 12, 16);
     layout->setSpacing(12);
 
+    const auto selectedIds = selectedEntryIds();
+    m_detailShowingMulti = (selectedIds.size() > 1);
     auto* item = m_entries->currentItem();
-    if (item) {
+    if (selectedIds.size() > 1) {
+        const bool editable = m_session.canEdit() && !m_session.isBusy();
+        bool allRecycled = true;
+        bool anyRecycled = false;
+        QUuid commonGroupId;
+        bool firstGroup = true;
+        QStringList previewTitles;
+
+        for (int i = 0; i < selectedIds.size(); ++i) {
+            const auto& entryId = selectedIds.at(i);
+            const auto* raw = m_session.legacyEntry(entryId);
+            const bool rec = raw && raw->isRecycled();
+            allRecycled &= rec;
+            anyRecycled |= rec;
+            const auto gId = raw && raw->group() ? raw->group()->uuid() : QUuid();
+            if (firstGroup) {
+                commonGroupId = gId;
+                firstGroup = false;
+            } else if (commonGroupId != gId) {
+                commonGroupId = QUuid();
+            }
+            if (i < 4) {
+                const auto title = raw ? raw->title().trimmed() : QString();
+                previewTitles.append(title.isEmpty() ? tr("Untitled entry") : title);
+            }
+        }
+
+        auto* batchCard = new QFrame(panel);
+        batchCard->setObjectName(QStringLiteral("batchSelectionCard"));
+        auto* batchLayout = new QVBoxLayout(batchCard);
+        batchLayout->setContentsMargins(18, 16, 18, 16);
+        batchLayout->setSpacing(12);
+
+        auto* topRow = new QHBoxLayout;
+        topRow->setSpacing(8);
+        topRow->addWidget(
+            wrapLabel(tr("%n entries selected", "", selectedIds.size()), batchCard, QStringLiteral("paneTitle")), 1);
+
+        auto* clearBtn = new QPushButton(tr("Clear selection"), batchCard);
+        clearBtn->setObjectName(QStringLiteral("batchClearSelectionButton"));
+        clearBtn->setProperty("role", QStringLiteral("subtleAction"));
+        topRow->addWidget(clearBtn, 0, Qt::AlignTop);
+        connect(clearBtn, &QPushButton::clicked, this, [this] {
+            if (m_entries) {
+                const QSignalBlocker b(m_entries);
+                m_entries->clearSelection();
+                m_entries->setCurrentItem(nullptr);
+            }
+            m_currentEntryId = QUuid();
+            updateDetail();
+        });
+        batchLayout->addLayout(topRow);
+
+        auto* previewList = new QVBoxLayout;
+        previewList->setSpacing(4);
+        for (const auto& t : previewTitles) {
+            previewList->addWidget(wrapLabel(QStringLiteral("• %1").arg(t), batchCard, QStringLiteral("fieldValue")));
+        }
+        if (selectedIds.size() > 4) {
+            previewList->addWidget(
+                wrapLabel(tr("… and %n more", "", selectedIds.size() - 4), batchCard, QStringLiteral("infoText")));
+        }
+        batchLayout->addLayout(previewList);
+
+        auto* actionRow = new QHBoxLayout;
+        actionRow->setSpacing(8);
+
+        auto* moveBtn = new QPushButton(tr("Move to Group"), batchCard);
+        moveBtn->setObjectName(QStringLiteral("batchMoveButton"));
+        moveBtn->setProperty("role", QStringLiteral("subtleAction"));
+        moveBtn->setProperty("hasMenu", true);
+        moveBtn->setIcon(icons()->icon(QStringLiteral("folder")));
+        moveBtn->setEnabled(editable && !anyRecycled);
+        auto* moveMenu = new QMenu(moveBtn);
+        if (editable && !anyRecycled) {
+            connect(moveMenu, &QMenu::aboutToShow, this, [this, moveMenu, selectedIds, commonGroupId] {
+                if (moveMenu->isEmpty()) {
+                    populateMoveEntriesMenu(moveMenu, selectedIds, commonGroupId);
+                }
+            });
+        }
+        moveBtn->setMenu(moveMenu);
+        actionRow->addWidget(moveBtn);
+
+        if (allRecycled) {
+            auto* restoreBtn = new QPushButton(tr("Restore"), batchCard);
+            restoreBtn->setObjectName(QStringLiteral("batchRestoreButton"));
+            restoreBtn->setProperty("role", QStringLiteral("subtleAction"));
+            restoreBtn->setIcon(icons()->icon(QStringLiteral("entry-restore")));
+            restoreBtn->setEnabled(editable);
+            actionRow->addWidget(restoreBtn);
+            connect(restoreBtn, &QPushButton::clicked, this, [this, selectedIds] { restoreEntries(selectedIds); });
+        }
+
+        const bool permanent = allRecycled || !m_session.recycleBinEnabled();
+        auto* deleteBtn = new QPushButton(permanent ? tr("Delete permanently…") : tr("Move to Recycle Bin"), batchCard);
+        deleteBtn->setObjectName(QStringLiteral("batchDeleteButton"));
+        deleteBtn->setProperty("role", QStringLiteral("dangerAction"));
+        deleteBtn->setIcon(icons()->icon(permanent ? QStringLiteral("trash") : QStringLiteral("entry-delete")));
+        deleteBtn->setEnabled(editable);
+        actionRow->addWidget(deleteBtn);
+        connect(deleteBtn, &QPushButton::clicked, this, [this] { deleteOrRecycleSelectedEntries(); });
+
+        actionRow->addStretch();
+        batchLayout->addLayout(actionRow);
+        layout->addWidget(batchCard);
+    } else if (item && !m_currentEntryId.isNull()) {
         const auto id = item->data(Qt::UserRole).toUuid();
         const auto details = m_session.details(id);
         const auto editable = m_session.canEdit() && !m_session.isBusy();
@@ -4547,6 +4753,114 @@ void ModernWindow::updateDetail()
             layout->addWidget(histFrame);
         }
 
+#ifdef KPXC_FEATURE_SSHAGENT
+        if (const auto* rawEntry = m_session.legacyEntry(id); rawEntry && rawEntry->database()) {
+            KeeAgentSettings sshSettings;
+            if (sshSettings.fromEntry(rawEntry) && (sshSettings.keyConfigured() || sshSettings.allowUseOfSshKey())) {
+                auto* sshCard = new QFrame(panel);
+                sshCard->setObjectName(QStringLiteral("detailSshKeyCard"));
+                auto* sshLayout = new QVBoxLayout(sshCard);
+                sshLayout->setContentsMargins(0, 0, 0, 0);
+                sshLayout->setSpacing(0);
+
+                auto* sshHeader = new QHBoxLayout;
+                sshHeader->setContentsMargins(14, 10, 14, 10);
+                sshHeader->setSpacing(8);
+                sshHeader->addWidget(label(tr("SSH KEY"), sshCard, QStringLiteral("sectionHeader")), 1);
+
+                const bool agentEnabled = sshAgent()->isEnabled();
+                const bool canOperateKey = agentEnabled && sshSettings.keyConfigured();
+
+                auto* addBtn = new QPushButton(tr("Add to Agent"), sshCard);
+                addBtn->setObjectName(QStringLiteral("detailSshAddButton"));
+                addBtn->setProperty("role", QStringLiteral("subtleAction"));
+                addBtn->setEnabled(canOperateKey);
+                sshHeader->addWidget(addBtn);
+                connect(addBtn, &QPushButton::clicked, this, [this, id] { addEntryToSshAgent(id); });
+
+                auto* removeBtn = new QPushButton(tr("Remove from Agent"), sshCard);
+                removeBtn->setObjectName(QStringLiteral("detailSshRemoveButton"));
+                removeBtn->setProperty("role", QStringLiteral("subtleAction"));
+                removeBtn->setEnabled(canOperateKey);
+                sshHeader->addWidget(removeBtn);
+                connect(removeBtn, &QPushButton::clicked, this, [this, id] { removeEntryFromSshAgent(id); });
+
+                sshLayout->addLayout(sshHeader);
+                sshLayout->addWidget(makeDivider(sshCard));
+
+                auto* body = new QVBoxLayout;
+                body->setContentsMargins(14, 10, 14, 10);
+                body->setSpacing(6);
+
+                QString sourceText;
+                if (sshSettings.selectedType() == QLatin1String("attachment")
+                    && !sshSettings.attachmentName().isEmpty()) {
+                    sourceText = tr("Attachment · %1").arg(sshSettings.attachmentName());
+                } else if (!sshSettings.fileName().isEmpty()) {
+                    sourceText = tr("External file · %1").arg(sshSettings.fileName());
+                } else {
+                    sourceText = tr("SSH agent settings configured");
+                }
+                body->addWidget(label(tr("Key Source"), sshCard, QStringLiteral("fieldLabel")));
+                body->addWidget(wrapLabel(sourceText, sshCard, QStringLiteral("fieldValue")));
+
+                OpenSSHKey openSshKey;
+                if (sshSettings.keyConfigured() && sshSettings.toOpenSSHKey(rawEntry, openSshKey, false)) {
+                    const auto fp = openSshKey.fingerprint();
+                    const auto comment = openSshKey.comment();
+                    const auto typeName = openSshKey.type();
+                    if (!fp.isEmpty()) {
+                        body->addWidget(label(tr("Fingerprint"), sshCard, QStringLiteral("fieldLabel")));
+                        const auto fpLine = typeName.isEmpty() ? fp : QStringLiteral("%1 · %2").arg(typeName, fp);
+                        auto* fpLabel = wrapLabel(fpLine, sshCard, QStringLiteral("fieldValue"));
+                        fpLabel->setFont(QFontDatabase::systemFont(QFontDatabase::FixedFont));
+                        fpLabel->setTextInteractionFlags(Qt::TextSelectableByMouse);
+                        body->addWidget(fpLabel);
+                    }
+                    if (!comment.isEmpty()) {
+                        body->addWidget(
+                            wrapLabel(tr("Comment · %1").arg(comment), sshCard, QStringLiteral("infoText")));
+                    }
+                }
+
+                if (sshSettings.addAtDatabaseOpen() || sshSettings.removeAtDatabaseClose()
+                    || sshSettings.useConfirmConstraintWhenAdding()) {
+                    auto* pillsRow = new QHBoxLayout;
+                    pillsRow->setSpacing(6);
+                    if (sshSettings.addAtDatabaseOpen()) {
+                        auto* p = label(tr("Add at unlock"), sshCard);
+                        p->setObjectName(QStringLiteral("badgePill"));
+                        p->setWordWrap(false);
+                        pillsRow->addWidget(p);
+                    }
+                    if (sshSettings.removeAtDatabaseClose()) {
+                        auto* p = label(tr("Remove at lock"), sshCard);
+                        p->setObjectName(QStringLiteral("badgePill"));
+                        p->setWordWrap(false);
+                        pillsRow->addWidget(p);
+                    }
+                    if (sshSettings.useConfirmConstraintWhenAdding()) {
+                        auto* p = label(tr("Confirm on use"), sshCard);
+                        p->setObjectName(QStringLiteral("badgePill"));
+                        p->setWordWrap(false);
+                        pillsRow->addWidget(p);
+                    }
+                    pillsRow->addStretch();
+                    body->addLayout(pillsRow);
+                }
+
+                if (!agentEnabled) {
+                    body->addWidget(wrapLabel(tr("SSH Agent integration is disabled in Application Settings."),
+                                              sshCard,
+                                              QStringLiteral("infoText")));
+                }
+
+                sshLayout->addLayout(body);
+                layout->addWidget(sshCard);
+            }
+        }
+#endif
+
         // Footer metadata
         if (details.creationTime.isValid() && details.lastModificationTime.isValid()) {
             const auto locale = QLocale::system();
@@ -4887,6 +5201,31 @@ void ModernWindow::restoreEntry(const QUuid& id)
     }
 }
 
+void ModernWindow::restoreEntries(const QList<QUuid>& entryIds)
+{
+    if (!m_session.canEdit() || m_session.isBusy() || entryIds.isEmpty()) {
+        return;
+    }
+    if (!confirmDiscardDraft()) {
+        return;
+    }
+    QString error;
+    const int restored = m_session.restoreEntries(entryIds, &error);
+    if (restored <= 0) {
+        if (!error.isEmpty()) {
+            statusBar()->showMessage(error, 5000);
+        }
+        return;
+    }
+    refreshGroups();
+    updateEntries();
+    updateSaveAction();
+    statusBar()->showMessage(tr("Restored %n entry(s).", "", restored), 3000);
+    if (config()->get(Config::AutoSaveAfterEveryChange).toBool()) {
+        scheduleAutoSave();
+    }
+}
+
 void ModernWindow::deleteOrRecycleEntry(const QUuid& id)
 {
     if (!m_session.canEdit() || m_session.isBusy() || id.isNull()) {
@@ -4977,6 +5316,120 @@ void ModernWindow::deleteOrRecycleEntry(const QUuid& id)
     }
 }
 
+void ModernWindow::deleteOrRecycleSelectedEntries()
+{
+    const auto selectedIds = selectedEntryIds();
+    if (selectedIds.isEmpty()) {
+        return;
+    }
+    if (selectedIds.size() == 1) {
+        deleteOrRecycleEntry(selectedIds.first());
+        return;
+    }
+    if (!m_session.canEdit() || m_session.isBusy() || !confirmDiscardDraft()) {
+        return;
+    }
+
+    QList<QUuid> activeIds;
+    QList<QUuid> recycledIds;
+    for (const auto& id : selectedIds) {
+        if (const auto* raw = m_session.legacyEntry(id)) {
+            if (raw->isRecycled()) {
+                recycledIds.append(id);
+            } else {
+                activeIds.append(id);
+            }
+        }
+    }
+
+    const bool recycleSupported = m_session.recycleBinEnabled();
+    const bool allPermanent = !recycleSupported || activeIds.isEmpty();
+    QList<QUuid> permanentIds = !recycleSupported ? selectedIds : recycledIds;
+    QList<QUuid> recycleIds = recycleSupported ? activeIds : QList<QUuid>{};
+
+    QString error;
+    if (!allPermanent && permanentIds.isEmpty()) {
+        if (!config()->get(Config::Security_NoConfirmMoveEntryToRecycleBin).toBool()) {
+            QScopedValueRollback<bool> confirming(m_confirming, true);
+            const auto choice =
+                QMessageBox::question(this,
+                                      tr("Move to Recycle Bin"),
+                                      tr("Move %n selected entry(s) to the Recycle Bin?", "", recycleIds.size()),
+                                      QMessageBox::Yes | QMessageBox::Cancel,
+                                      QMessageBox::Yes);
+            if (choice != QMessageBox::Yes) {
+                return;
+            }
+        }
+        const int moved = m_session.recycleEntries(recycleIds, &error);
+        if (moved <= 0) {
+            if (!error.isEmpty()) {
+                statusBar()->showMessage(error, 5000);
+            }
+            return;
+        }
+        statusBar()->showMessage(tr("Moved %n entry(s) to Recycle Bin.", "", moved), 3000);
+    } else {
+        auto handling = VaultSession::ReferenceHandling::Keep;
+        const bool hasRefs = m_session.anyEntryHasReferences(permanentIds);
+        {
+            QScopedValueRollback<bool> confirming(m_confirming, true);
+            if (hasRefs) {
+                QMessageBox box(QMessageBox::Warning,
+                                tr("Delete permanently"),
+                                tr("Permanently delete %n selected entry(s)?\n\nOne or more entries are referenced by "
+                                   "other entries.",
+                                   "",
+                                   selectedIds.size()),
+                                QMessageBox::Cancel,
+                                this);
+                auto* overwriteButton = box.addButton(tr("Overwrite references & delete"), QMessageBox::AcceptRole);
+                auto* keepButton = box.addButton(tr("Delete anyway"), QMessageBox::DestructiveRole);
+                box.setDefaultButton(QMessageBox::Cancel);
+                box.exec();
+                if (box.clickedButton() == overwriteButton) {
+                    handling = VaultSession::ReferenceHandling::Overwrite;
+                } else if (box.clickedButton() == keepButton) {
+                    handling = VaultSession::ReferenceHandling::Keep;
+                } else {
+                    return;
+                }
+            } else {
+                const auto choice = QMessageBox::question(
+                    this,
+                    tr("Delete permanently"),
+                    tr("Permanently delete %n selected entry(s)? This cannot be undone.", "", selectedIds.size()),
+                    QMessageBox::Yes | QMessageBox::Cancel,
+                    QMessageBox::Cancel);
+                if (choice != QMessageBox::Yes) {
+                    return;
+                }
+            }
+        }
+        int affected = 0;
+        if (!permanentIds.isEmpty()) {
+            affected += m_session.deleteEntriesPermanently(permanentIds, handling, &error);
+        }
+        if (!recycleIds.isEmpty()) {
+            affected += m_session.recycleEntries(recycleIds, &error);
+        }
+        if (affected <= 0) {
+            if (!error.isEmpty()) {
+                statusBar()->showMessage(error, 5000);
+            }
+            return;
+        }
+        statusBar()->showMessage(tr("Updated %n entry(s).", "", affected), 3000);
+    }
+
+    refreshGroups();
+    updateEntries();
+    updateSaveAction();
+    if (config()->get(Config::AutoSaveAfterEveryChange).toBool()) {
+        scheduleAutoSave();
+    }
+}
+
 void ModernWindow::openEntryUrl(const QUuid& id)
 {
     if (!m_session.isUnlocked() || m_session.isBusy() || id.isNull()) {
@@ -5020,9 +5473,37 @@ void ModernWindow::moveEntryToGroup(const QUuid& entryId, const QUuid& targetGro
     }
 }
 
+void ModernWindow::moveEntriesToGroup(const QList<QUuid>& entryIds, const QUuid& targetGroupId)
+{
+    if (!m_session.isUnlocked() || !m_session.canEdit() || m_session.isBusy() || entryIds.isEmpty()
+        || targetGroupId.isNull() || !confirmDiscardDraft()) {
+        return;
+    }
+    QString error;
+    const int moved = m_session.moveEntries(entryIds, targetGroupId, &error);
+    if (moved <= 0) {
+        if (!error.isEmpty()) {
+            statusBar()->showMessage(error, 5000);
+        }
+        return;
+    }
+    refreshGroups();
+    updateEntries(m_currentEntryId);
+    updateSaveAction();
+    statusBar()->showMessage(tr("Moved %n entry(s).", "", moved), 3000);
+    if (config()->get(Config::AutoSaveAfterEveryChange).toBool()) {
+        scheduleAutoSave();
+    }
+}
+
 void ModernWindow::populateMoveEntryMenu(QMenu* menu, const QUuid& entryId, const QUuid& currentGroupId)
 {
-    if (!menu) {
+    populateMoveEntriesMenu(menu, {entryId}, currentGroupId);
+}
+
+void ModernWindow::populateMoveEntriesMenu(QMenu* menu, const QList<QUuid>& entryIds, const QUuid& commonGroupId)
+{
+    if (!menu || entryIds.isEmpty()) {
         return;
     }
     QHash<QUuid, QString> pathById;
@@ -5036,9 +5517,13 @@ void ModernWindow::populateMoveEntryMenu(QMenu* menu, const QUuid& entryId, cons
 
         const auto icon = resolveIcon(group.iconNumber, group.iconUuid, false, IconSize::Default);
         auto* action = menu->addAction(QIcon(icon), fullPath);
-        action->setEnabled(group.id != currentGroupId);
-        connect(action, &QAction::triggered, this, [this, entryId, groupId = group.id] {
-            moveEntryToGroup(entryId, groupId);
+        action->setEnabled(group.id != commonGroupId);
+        connect(action, &QAction::triggered, this, [this, entryIds, groupId = group.id] {
+            if (entryIds.size() == 1) {
+                moveEntryToGroup(entryIds.first(), groupId);
+            } else {
+                moveEntriesToGroup(entryIds, groupId);
+            }
         });
     }
 }
@@ -5049,6 +5534,59 @@ void ModernWindow::showEntryContextMenu(const QPoint& pos)
     if (!item || !m_session.isUnlocked() || m_session.isBusy()) {
         return;
     }
+
+    const auto clickedId = item->data(Qt::UserRole).toUuid();
+    auto selectedIds = selectedEntryIds();
+    if (selectedIds.size() > 1 && selectedIds.contains(clickedId)) {
+        const auto editable = m_session.canEdit();
+        bool allRecycled = true;
+        bool anyRecycled = false;
+        for (const auto& entryId : selectedIds) {
+            const auto* raw = m_session.legacyEntry(entryId);
+            const bool rec = raw && raw->isRecycled();
+            allRecycled &= rec;
+            anyRecycled |= rec;
+        }
+
+        auto* menu = new QMenu(m_entries);
+        menu->setObjectName(QStringLiteral("entryContextMenu"));
+        menu->setAttribute(Qt::WA_DeleteOnClose);
+
+        auto* headerAction = menu->addAction(tr("%n entries selected", "", selectedIds.size()));
+        headerAction->setEnabled(false);
+        menu->addSeparator();
+
+        auto* moveMenu = menu->addMenu(icons()->icon(QStringLiteral("folder")),
+                                       tr("Move %n entry(s) to Group", "", selectedIds.size()));
+        moveMenu->setObjectName(QStringLiteral("batchMoveGroupMenu"));
+        moveMenu->setEnabled(editable && !anyRecycled);
+        if (editable && !anyRecycled) {
+            connect(moveMenu, &QMenu::aboutToShow, this, [this, moveMenu, selectedIds] {
+                if (moveMenu->isEmpty()) {
+                    populateMoveEntriesMenu(moveMenu, selectedIds);
+                }
+            });
+        }
+
+        if (allRecycled) {
+            auto* restoreAction = menu->addAction(icons()->icon(QStringLiteral("entry-restore")),
+                                                  tr("Restore %n entry(s)", "", selectedIds.size()));
+            restoreAction->setEnabled(editable);
+            connect(restoreAction, &QAction::triggered, this, [this, selectedIds] { restoreEntries(selectedIds); });
+        }
+
+        const bool permanent = allRecycled || !m_session.recycleBinEnabled();
+        auto* deleteAction =
+            menu->addAction(icons()->icon(permanent ? QStringLiteral("trash") : QStringLiteral("entry-delete")),
+                            permanent ? tr("Delete %n entry(s) permanently…", "", selectedIds.size())
+                                      : tr("Move %n entry(s) to Recycle Bin", "", selectedIds.size()));
+        deleteAction->setEnabled(editable);
+        connect(deleteAction, &QAction::triggered, this, [this] { deleteOrRecycleSelectedEntries(); });
+
+        menu->popup(m_entries->viewport()->mapToGlobal(pos));
+        return;
+    }
+
     if (item != m_entries->currentItem()) {
         m_entries->setCurrentItem(item);
         if (m_entries->currentItem() != item) {
@@ -5056,7 +5594,7 @@ void ModernWindow::showEntryContextMenu(const QPoint& pos)
         }
     }
 
-    const auto id = item->data(Qt::UserRole).toUuid();
+    const auto id = clickedId;
     const auto details = m_session.details(id);
     const auto editable = m_session.canEdit();
 
