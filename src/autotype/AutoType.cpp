@@ -528,44 +528,93 @@ void AutoType::performGlobalAutoType(const QList<QSharedPointer<Database>>& dbLi
             frontendHost->closeModalWindow();
         }
 
-        auto* selectDialog = new AutoTypeSelectDialog();
-        selectDialog->setMatches(matchList, dbList, m_lastMatch);
+        if (mainWindow || !frontendHost || !frontendHost->hasAutoTypeDialogFactory()) {
+            auto* selectDialog = new AutoTypeSelectDialog();
+            selectDialog->setMatches(matchList, dbList, m_lastMatch);
 
-        if (!search.isEmpty()) {
-            selectDialog->setSearchString(search);
-        }
+            if (!search.isEmpty()) {
+                selectDialog->setSearchString(search);
+            }
 
-        if (mainWindow) {
-            connect(mainWindow, &MainWindow::databaseLocked, selectDialog, &AutoTypeSelectDialog::reject);
-        } else if (frontendHost) {
-            connect(frontendHost, &GuiFrontendHost::databaseLocked, selectDialog, &AutoTypeSelectDialog::reject);
-        }
-        connect(
-            selectDialog,
-            &AutoTypeSelectDialog::matchActivated,
-            this,
-            [this](const AutoTypeMatch& match, bool virtualMode) {
-                m_lastMatch = match;
-                m_lastMatchRetypeTimer.start(config()->get(Config::GlobalAutoTypeRetypeTime).toInt() * 1000);
-                executeAutoTypeActions(match.first,
-                                       match.second,
-                                       m_windowForGlobal,
-                                       virtualMode ? AutoTypeExecutor::Mode::VIRTUAL : AutoTypeExecutor::Mode::NORMAL);
-            },
-            Qt::QueuedConnection);
-        connect(selectDialog, &QDialog::rejected, this, [this] {
-            restoreWindowState();
-            emit autotypeFinished();
-        });
+            if (mainWindow) {
+                connect(mainWindow, &MainWindow::databaseLocked, selectDialog, &AutoTypeSelectDialog::reject);
+            } else if (frontendHost) {
+                connect(frontendHost, &GuiFrontendHost::databaseLocked, selectDialog, &AutoTypeSelectDialog::reject);
+            }
+            connect(
+                selectDialog,
+                &AutoTypeSelectDialog::matchActivated,
+                this,
+                [this](const AutoTypeMatch& match, bool virtualMode) {
+                    m_lastMatch = match;
+                    m_lastMatchRetypeTimer.start(config()->get(Config::GlobalAutoTypeRetypeTime).toInt() * 1000);
+                    executeAutoTypeActions(match.first,
+                                           match.second,
+                                           m_windowForGlobal,
+                                           virtualMode ? AutoTypeExecutor::Mode::VIRTUAL
+                                                       : AutoTypeExecutor::Mode::NORMAL);
+                },
+                Qt::QueuedConnection);
+            connect(selectDialog, &QDialog::rejected, this, [this] {
+                restoreWindowState();
+                emit autotypeFinished();
+            });
 
 #ifdef Q_OS_MACOS
-        m_platform->raiseOwnWindow();
-        Tools::wait(50);
+            m_platform->raiseOwnWindow();
+            Tools::wait(50);
 #endif
-        selectDialog->show();
-        selectDialog->raise();
-        selectDialog->activateWindow();
-        m_platform->prepareAutoType();
+            selectDialog->show();
+            selectDialog->raise();
+            selectDialog->activateWindow();
+            m_platform->prepareAutoType();
+        } else {
+            QList<QPair<Entry*, QString>> rawMatches;
+            rawMatches.reserve(matchList.size());
+            for (const auto& match : asConst(matchList)) {
+                rawMatches.append({match.first.data(), match.second});
+            }
+            const QPair<Entry*, QString> rawLastMatch{m_lastMatch.first.data(), m_lastMatch.second};
+            auto* customDialog = frontendHost->createAutoTypeDialog(
+                rawMatches,
+                dbList,
+                rawLastMatch,
+                m_windowTitleForGlobal,
+                search,
+                [this](const QPair<Entry*, QString>& selected, bool virtualMode) {
+                    const AutoTypeMatch match(selected.first, selected.second);
+                    m_lastMatch = match;
+                    m_lastMatchRetypeTimer.start(config()->get(Config::GlobalAutoTypeRetypeTime).toInt() * 1000);
+                    QMetaObject::invokeMethod(
+                        this,
+                        [this, match, virtualMode] {
+                            executeAutoTypeActions(match.first,
+                                                   match.second,
+                                                   m_windowForGlobal,
+                                                   virtualMode ? AutoTypeExecutor::Mode::VIRTUAL
+                                                               : AutoTypeExecutor::Mode::NORMAL);
+                        },
+                        Qt::QueuedConnection);
+                });
+            if (customDialog) {
+                connect(frontendHost, &GuiFrontendHost::databaseLocked, customDialog, &QDialog::reject);
+                connect(customDialog, &QDialog::rejected, this, [this] {
+                    restoreWindowState();
+                    emit autotypeFinished();
+                });
+
+#ifdef Q_OS_MACOS
+                m_platform->raiseOwnWindow();
+                Tools::wait(50);
+#endif
+                customDialog->show();
+                customDialog->raise();
+                customDialog->activateWindow();
+                m_platform->prepareAutoType();
+            } else {
+                emit autotypeFinished();
+            }
+        }
     } else if (!matchList.isEmpty()) {
         // Only one match and not asking, do it!
         executeAutoTypeActions(matchList.first().first, matchList.first().second, m_windowForGlobal);

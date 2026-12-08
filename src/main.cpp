@@ -54,6 +54,37 @@ Q_IMPORT_PLUGIN(QXcbIntegrationPlugin)
 #include <windows.h>
 #endif
 
+namespace
+{
+    QString sanitizeAppId(const QString& candidate)
+    {
+        const QString trimmed = candidate.trimmed();
+        if (trimmed.isEmpty()) {
+            return QStringLiteral("org.keepassxc.KeePassXC");
+        }
+        for (const QChar ch : trimmed) {
+            if (!ch.isLetterOrNumber() && ch != QLatin1Char('.') && ch != QLatin1Char('_') && ch != QLatin1Char('-')) {
+                return QStringLiteral("org.keepassxc.KeePassXC");
+            }
+        }
+        return trimmed;
+    }
+
+    QString earlyAppId(int argc, char** argv)
+    {
+        for (int i = 1; i < argc; ++i) {
+            const QString arg = QString::fromLocal8Bit(argv[i]);
+            if (arg == QLatin1String("--app-id") && i + 1 < argc) {
+                return sanitizeAppId(QString::fromLocal8Bit(argv[i + 1]));
+            }
+            if (arg.startsWith(QLatin1String("--app-id="))) {
+                return sanitizeAppId(arg.mid(9));
+            }
+        }
+        return sanitizeAppId(qEnvironmentVariable("KEEPASSXC_APP_ID"));
+    }
+} // namespace
+
 int main(int argc, char** argv)
 {
     QT_REQUIRE_VERSION(argc, argv, QT_VERSION_STR)
@@ -66,9 +97,11 @@ int main(int argc, char** argv)
     qputenv("OPENSSL_ENGINES", "::");
 #endif
 
+    const QString appId = earlyAppId(argc, argv);
+
     QApplication::setAttribute(Qt::AA_EnableHighDpiScaling);
     QGuiApplication::setAttribute(Qt::AA_UseHighDpiPixmaps);
-    QGuiApplication::setDesktopFileName("org.keepassxc.KeePassXC");
+    QGuiApplication::setDesktopFileName(appId);
 #if defined(Q_OS_WIN)
     QGuiApplication::setHighDpiScaleFactorRoundingPolicy(Qt::HighDpiScaleFactorRoundingPolicy::PassThrough);
 #endif
@@ -77,7 +110,7 @@ int main(int argc, char** argv)
     // QStandardPaths::writableLocation(QDesktopServices::DataLocation)
     Application::setApplicationName("KeePassXC");
     Application::setApplicationVersion(KEEPASSXC_VERSION);
-    app.setProperty("KPXC_QUALIFIED_APPNAME", "org.keepassxc.KeePassXC");
+    app.setProperty("KPXC_QUALIFIED_APPNAME", appId);
 
     // HACK: Prevent long-running threads from deadlocking the program with only 1 CPU
     // See https://github.com/keepassxreboot/keepassxc/issues/10391
@@ -95,6 +128,8 @@ int main(int argc, char** argv)
     QCommandLineOption configOption("config", QObject::tr("path to a custom config file"), "config");
     QCommandLineOption localConfigOption(
         "localconfig", QObject::tr("path to a custom local config file"), "localconfig");
+    QCommandLineOption appIdOption(
+        "app-id", QObject::tr("desktop application ID for single-instance and OS integration"), "app-id");
     QCommandLineOption lockOption("lock", QObject::tr("lock all open databases"));
     QCommandLineOption keyfileOption("keyfile", QObject::tr("key file of the database"), "keyfile");
     QCommandLineOption pwstdinOption("pw-stdin", QObject::tr("read password of the database from stdin"));
@@ -107,6 +142,7 @@ int main(int argc, char** argv)
     QCommandLineOption debugInfoOption(QStringList() << "debug-info", QObject::tr("Displays debugging information."));
     parser.addOption(configOption);
     parser.addOption(localConfigOption);
+    parser.addOption(appIdOption);
     parser.addOption(lockOption);
     parser.addOption(keyfileOption);
     parser.addOption(pwstdinOption);
@@ -266,6 +302,9 @@ int main(int argc, char** argv)
         }
         if (parser.isSet(localConfigOption)) {
             restartArgs << QStringLiteral("--localconfig") << parser.value(localConfigOption);
+        }
+        if (parser.isSet(appIdOption)) {
+            restartArgs << QStringLiteral("--app-id") << sanitizeAppId(parser.value(appIdOption));
         }
         if (parser.isSet(allowScreenCaptureOption)) {
             restartArgs << QStringLiteral("--allow-screencapture");

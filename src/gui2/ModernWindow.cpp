@@ -17,6 +17,7 @@
 
 #include "ModernWindow.h"
 
+#include "AutoTypeQuickDialog.h"
 #include "ClassicBridge.h"
 #include "EntryEditorWidget.h"
 #include "IconPickerDialog.h"
@@ -671,6 +672,17 @@ ModernWindow::ModernWindow(bool allowScreenCapture)
     };
     hostCallbacks.lockDatabase = [this]() { lock(); };
     hostCallbacks.notifyDatabaseMutated = [this]() { scheduleExternalMutationRefresh(); };
+    hostCallbacks.createAutoTypeDialog =
+        [](const QList<QPair<Entry*, QString>>& matches,
+           const QList<QSharedPointer<Database>>& dbs,
+           const QPair<Entry*, QString>& lastMatch,
+           const QString& windowTitle,
+           const QString& search,
+           std::function<void(const QPair<Entry*, QString>&, bool)> onMatchActivated) -> QDialog* {
+        auto* dialog = new AutoTypeQuickDialog();
+        dialog->setMatches(matches, dbs, lastMatch, windowTitle, search, std::move(onMatchActivated));
+        return dialog;
+    };
 
     m_frontendHost = new GuiFrontendHost(std::move(hostCallbacks), this);
     GuiFrontendHost::setActiveHost(m_frontendHost);
@@ -802,6 +814,9 @@ void ModernWindow::buildVaultMenu()
     m_changeKeyAction->setObjectName(QStringLiteral("actionChangeMasterKey"));
     m_reportsAction = m_vaultMenu->addAction(tr("Database Reports…"), this, &ModernWindow::openDatabaseReports);
     m_reportsAction->setObjectName(QStringLiteral("actionDatabaseReports"));
+    m_quickAutoTypeAction = m_vaultMenu->addAction(tr("Quick Auto-Type…"), this, [this] { performGlobalAutoType({}); });
+    m_quickAutoTypeAction->setObjectName(QStringLiteral("actionQuickAutoType"));
+    m_quickAutoTypeAction->setVisible(autoType()->isAvailable());
 
     m_exportMenu = m_vaultMenu->addMenu(tr("Export"));
     auto* exportCsvAction = m_exportMenu->addAction(tr("CSV file…"), this, &ModernWindow::exportCsv);
@@ -1623,6 +1638,9 @@ void ModernWindow::updateActionIcons()
     }
     if (m_reportsAction) {
         m_reportsAction->setIcon(icons()->icon(QStringLiteral("reports")));
+    }
+    if (m_quickAutoTypeAction) {
+        m_quickAutoTypeAction->setIcon(icons()->icon(QStringLiteral("auto-type")));
     }
     if (m_exportMenu) {
         m_exportMenu->setIcon(icons()->icon(QStringLiteral("document-export")));
@@ -3635,6 +3653,9 @@ void ModernWindow::updateSession(bool unlocked)
     }
     if (m_reportsAction) {
         m_reportsAction->setEnabled(unlocked);
+    }
+    if (m_quickAutoTypeAction) {
+        m_quickAutoTypeAction->setEnabled(unlocked && autoType()->isAvailable() && !m_session.isBusy());
     }
     if (m_exportMenu) {
         m_exportMenu->setEnabled(unlocked);

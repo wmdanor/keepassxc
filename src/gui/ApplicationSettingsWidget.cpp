@@ -22,6 +22,7 @@
 #include "ui_ApplicationSettingsWidgetSecurity.h"
 #include <QDesktopServices>
 #include <QDir>
+#include <QGuiApplication>
 #include <QLabel>
 #include <QPushButton>
 #include <QToolTip>
@@ -483,8 +484,22 @@ void ApplicationSettingsWidget::loadSettings()
         m_globalAutoTypeKey = static_cast<Qt::Key>(config()->get(Config::GlobalAutoTypeKey).toInt());
         m_globalAutoTypeModifiers =
             static_cast<Qt::KeyboardModifiers>(config()->get(Config::GlobalAutoTypeModifiers).toInt());
-        if (!osUtils->externalGlobalShortcutsConfigurator() && m_globalAutoTypeKey > 0
-            && m_globalAutoTypeModifiers > 0) {
+        if (osUtils->externalGlobalShortcutsConfigurator()) {
+            const QString desc = osUtils->globalShortcutDescription(QStringLiteral("autotype"));
+            if (!desc.isEmpty()) {
+                m_generalUi->autoTypeShortcutConfigureLabel->setText(desc);
+            } else if (config()->get(Config::GUI_XDPGlobalShortcutsConfigured).toBool()) {
+                m_generalUi->autoTypeShortcutConfigureLabel->setText(tr("Configured in OS Settings"));
+            } else {
+                m_generalUi->autoTypeShortcutConfigureLabel->setText(tr("None"));
+            }
+            const QString appId = QGuiApplication::desktopFileName().isEmpty()
+                                      ? QStringLiteral("org.keepassxc.KeePassXC")
+                                      : QGuiApplication::desktopFileName();
+            const QString appIdTip = tr("Managed by desktop portal (App ID: %1)").arg(appId);
+            m_generalUi->autoTypeShortcutConfigureLabel->setToolTip(appIdTip);
+            m_generalUi->autoTypeShortcutConfigureButton->setToolTip(appIdTip);
+        } else if (m_globalAutoTypeKey > 0 && m_globalAutoTypeModifiers > 0) {
             m_generalUi->autoTypeShortcutWidget->setShortcut(m_globalAutoTypeKey, m_globalAutoTypeModifiers);
         }
         m_generalUi->autoTypeRetypeTimeSpinBox->setValue(config()->get(Config::GlobalAutoTypeRetypeTime).toInt());

@@ -59,6 +59,7 @@ public:
     quint64 getProcessStartTime() const;
 
     bool externalGlobalShortcutsConfigurator() override;
+    QString globalShortcutDescription(const QString& name) const override;
     bool isWayland() const;
 
     GlobalShortcutsPortal* globalShortcutsPortal();

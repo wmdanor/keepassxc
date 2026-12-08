@@ -18,11 +18,13 @@
 #include "GlobalShortcutsPortal.h"
 
 #include "core/Config.h"
+#include "gui/GuiFrontend.h"
 #include "gui/MainWindow.h"
 #include "gui/MessageBox.h"
 #include "xdp_globalshortcuts.h"
 
 #include <QDebug>
+#include <QGuiApplication>
 #include <QTimer>
 
 Q_GLOBAL_STATIC_WITH_ARGS(OrgFreedesktopPortalGlobalShortcutsInterface,
@@ -74,7 +76,9 @@ GlobalShortcutsPortal::GlobalShortcutsPortal(QObject* parent)
                     return;
                 }
                 for (const auto& [id, map] : shortcuts) {
-                    emit globalShortcutChanged(id, map.value(QStringLiteral("trigger_description")).toString());
+                    const QString desc = map.value(QStringLiteral("trigger_description")).toString();
+                    m_shortcutDescriptions.insert(id, desc);
+                    emit globalShortcutChanged(id, desc);
                 }
             });
 
@@ -86,10 +90,19 @@ bool GlobalShortcutsPortal::isAvailable() const
     return s_shortcutsInterface->version() > 0;
 }
 
+QString GlobalShortcutsPortal::shortcutDescription(const QString& name) const
+{
+    return m_shortcutDescriptions.value(name);
+}
+
 void GlobalShortcutsPortal::configureShortcuts()
 {
+    auto* parentWidget = getMainWindow()
+                             ? static_cast<QWidget*>(getMainWindow())
+                             : (GuiFrontendHost::activeHost() ? GuiFrontendHost::activeHost()->window() : nullptr);
+
     if (!isAvailable() || !hasSession()) {
-        MessageBox::warning(getMainWindow(),
+        MessageBox::warning(parentWidget,
                             tr("KeePassXC - Global Shortcuts"),
                             tr("The XDG Desktop Portal for global shortcuts is not available on this system."));
         return;
@@ -122,11 +135,14 @@ void GlobalShortcutsPortal::configureShortcuts()
         }
 
         // Portal v1 (e.g. GNOME): no reconfiguration API, direct the user to system settings
-        MessageBox::information(getMainWindow(),
-                                tr("KeePassXC - Global Shortcuts"),
-                                tr("Global Auto-Type shortcut is already configured. "
-                                   "To change it, open your system settings and navigate to the "
-                                   "keyboard or application shortcuts section."));
+        const QString appId = QGuiApplication::desktopFileName().isEmpty() ? QStringLiteral("org.keepassxc.KeePassXC")
+                                                                           : QGuiApplication::desktopFileName();
+        MessageBox::information(
+            parentWidget,
+            tr("KeePassXC - Global Shortcuts"),
+            tr("Global Auto-Type shortcut is managed by your desktop portal (%1). "
+               "To change it, open your system settings and navigate to keyboard or application shortcuts.")
+                .arg(appId));
         return;
     }
 
@@ -207,7 +223,9 @@ void GlobalShortcutsPortal::bindShortcutsToCurrentSession()
         auto existing = qdbus_cast<XdpShortcuts>(listResults.value("shortcuts"));
         if (!existing.isEmpty()) {
             for (const auto& [id, map] : existing) {
-                emit globalShortcutChanged(id, map.value(QStringLiteral("trigger_description")).toString());
+                const QString desc = map.value(QStringLiteral("trigger_description")).toString();
+                m_shortcutDescriptions.insert(id, desc);
+                emit globalShortcutChanged(id, desc);
             }
         }
 
@@ -240,7 +258,9 @@ void GlobalShortcutsPortal::callBindShortcuts()
             auto bound = qdbus_cast<XdpShortcuts>(bindResults.value("shortcuts"));
             if (!bound.isEmpty()) {
                 for (const auto& [id, map] : bound) {
-                    emit globalShortcutChanged(id, map.value(QStringLiteral("trigger_description")).toString());
+                    const QString desc = map.value(QStringLiteral("trigger_description")).toString();
+                    m_shortcutDescriptions.insert(id, desc);
+                    emit globalShortcutChanged(id, desc);
                 }
             }
         }

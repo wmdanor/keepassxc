@@ -44,6 +44,7 @@
 #include "gui/remote/RemoteProcess.h"
 #include "gui/remote/RemoteSettings.h"
 #include "gui/reports/ReportsDialog.h"
+#include "gui2/AutoTypeQuickDialog.h"
 #include "gui2/ClassicBridge.h"
 #include "gui2/EntryEditorWidget.h"
 #include "gui2/IconPickerDialog.h"
@@ -286,6 +287,7 @@ private slots:
     void testAsyncWeakCountAndResponsiveInteractions();
     void testPhase3ShortcutsGeometryAndKeeShare();
     void testBatchSelectionAndPerEntrySshKeyCard();
+    void testModernAutoTypeQuickDialog();
 
 private:
     QString createDisposableVault(const QString& filename, QUuid* entryUuid = nullptr);
@@ -2097,17 +2099,17 @@ void TestModernGui::testAutoTypeActionsAndGlobalTrigger()
         QTest::keyClick(pwEdit, Qt::Key_Return);
         QTRY_COMPARE(pages->currentIndex(), 1);
 
-        QPointer<AutoTypeSelectDialog> selectDlg;
+        QPointer<AutoTypeQuickDialog> selectDlg;
         QTRY_VERIFY([&] {
             for (auto* top : QApplication::topLevelWidgets()) {
-                if (auto* dlg = qobject_cast<AutoTypeSelectDialog*>(top); dlg && dlg->isVisible()) {
+                if (auto* dlg = qobject_cast<AutoTypeQuickDialog*>(top); dlg && dlg->isVisible()) {
                     selectDlg = dlg;
                     return true;
                 }
             }
             return false;
         }());
-        auto* dlgSearch = selectDlg->findChild<QLineEdit*>(QStringLiteral("search"));
+        auto* dlgSearch = selectDlg->findChild<QLineEdit*>(QStringLiteral("autoTypeSearchInput"));
         QVERIFY(dlgSearch);
         QCOMPARE(dlgSearch->text(), QStringLiteral("Example"));
         selectDlg->reject();
@@ -2831,6 +2833,142 @@ void TestModernGui::testBatchSelectionAndPerEntrySshKeyCard()
         return addBtn && removeBtn && addBtn->isEnabled() && removeBtn->isEnabled();
     }());
 #endif
+}
+
+void TestModernGui::testModernAutoTypeQuickDialog()
+{
+    auto db = QSharedPointer<Database>::create();
+    QVERIFY(db->setKey(m_key));
+
+    auto* github = new Entry;
+    github->setUuid(QUuid::createUuid());
+    github->setTitle(QStringLiteral("GitHub Demo"));
+    github->setUsername(QStringLiteral("octocat"));
+    github->setPassword(QStringLiteral("OctoPass!99"));
+    github->setUrl(QStringLiteral("https://github.com"));
+    github->setTotp(Totp::createSettings(QStringLiteral("GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ")));
+    github->setGroup(db->rootGroup());
+
+    auto* mail = new Entry;
+    mail->setUuid(QUuid::createUuid());
+    mail->setTitle(QStringLiteral("Fastmail"));
+    mail->setUsername(QStringLiteral("alex@fastmail.test"));
+    mail->setPassword(QStringLiteral("FastPass!77"));
+    mail->setUrl(QStringLiteral("https://fastmail.test"));
+    mail->setGroup(db->rootGroup());
+
+    QList<QPair<Entry*, QString>> triggered;
+
+    // 1. Window-matched list + live auto-fallback to all unlocked entries + Enter to Auto-Type
+    {
+        auto* dlg = new AutoTypeQuickDialog();
+        dlg->setMatches({{github, github->effectiveAutoTypeSequence()}},
+                        {db},
+                        {},
+                        QStringLiteral("Firefox — GitHub"),
+                        {},
+                        [&](const QPair<Entry*, QString>& match, bool virtualMode) {
+                            Q_UNUSED(virtualMode);
+                            triggered.append(match);
+                        });
+        dlg->show();
+        dlg->activateWindow();
+        QVERIFY(QTest::qWaitForWindowActive(dlg));
+
+        auto* search = dlg->findChild<QLineEdit*>(QStringLiteral("autoTypeSearchInput"));
+        auto* allBtn = dlg->findChild<QPushButton*>(QStringLiteral("autoTypeAllEntriesButton"));
+        auto* list = dlg->findChild<QListWidget*>(QStringLiteral("autoTypeEntryList"));
+        auto* totpBtn = dlg->findChild<QPushButton*>(QStringLiteral("autoTypeTotpButton"));
+        auto* passBtn = dlg->findChild<QPushButton*>(QStringLiteral("autoTypePassButton"));
+        QVERIFY(search && allBtn && list && totpBtn && passBtn);
+
+        QCOMPARE(list->count(), 1);
+        QVERIFY(!allBtn->isChecked());
+        QVERIFY(totpBtn->isEnabled());
+
+        // Searching a non-matched entry automatically broadens scope to All entries
+        search->setFocus();
+        QTest::keyClicks(search, QStringLiteral("Fastmail"));
+        QTRY_VERIFY(allBtn->isChecked());
+        QTRY_COMPARE(list->count(), 1);
+        QVERIFY(!totpBtn->isEnabled());
+        QVERIFY(passBtn->isEnabled());
+
+        // Return invokes Auto-Type with selected entry
+        QTest::keyClick(search, Qt::Key_Return);
+        QTRY_COMPARE(triggered.size(), 1);
+        QCOMPARE(triggered.last().first, mail);
+    }
+
+    // 2. Ctrl+1 / Ctrl+2 / Ctrl+3 hotkeys invoke field-specific Auto-Type sequences
+    {
+        auto* dlg = new AutoTypeQuickDialog();
+        dlg->setMatches({{github, github->effectiveAutoTypeSequence()}, {mail, mail->effectiveAutoTypeSequence()}},
+                        {db},
+                        {},
+                        QStringLiteral("Browser"),
+                        {},
+                        [&](const QPair<Entry*, QString>& match, bool) { triggered.append(match); });
+        dlg->show();
+        dlg->activateWindow();
+        QVERIFY(QTest::qWaitForWindowActive(dlg));
+
+        auto* search = dlg->findChild<QLineEdit*>(QStringLiteral("autoTypeSearchInput"));
+        auto* list = dlg->findChild<QListWidget*>(QStringLiteral("autoTypeEntryList"));
+        QVERIFY(search && list);
+        QCOMPARE(list->count(), 2);
+        QCOMPARE(list->currentRow(), 0); // "Fastmail" (sorted A-Z)
+        QTest::keyClick(search, Qt::Key_Down);
+        QCOMPARE(list->currentRow(), 1); // "GitHub Demo"
+
+        QTest::keyClick(search, Qt::Key_1, Qt::ControlModifier);
+        QTRY_COMPARE(triggered.size(), 2);
+        QCOMPARE(triggered.last().first, github);
+        QCOMPARE(triggered.last().second, QStringLiteral("{USERNAME}"));
+    }
+
+    // 3. Copy button and Ctrl+C shortcut copy field to clipboard and close dialog
+    {
+        QApplication::clipboard()->clear();
+        auto* dlg = new AutoTypeQuickDialog();
+        dlg->setMatches({{github, github->effectiveAutoTypeSequence()}},
+                        {db},
+                        {},
+                        QStringLiteral("Browser"),
+                        {},
+                        [&](const QPair<Entry*, QString>& match, bool) { triggered.append(match); });
+        dlg->show();
+        dlg->activateWindow();
+        QVERIFY(QTest::qWaitForWindowActive(dlg));
+
+        auto* copyUserBtn = dlg->findChild<QPushButton*>(QStringLiteral("autoTypeCopyUserButton"));
+        QVERIFY(copyUserBtn && copyUserBtn->isEnabled());
+        QPointer<AutoTypeQuickDialog> dlgGuard(dlg);
+        copyUserBtn->click();
+        QTRY_COMPARE(QApplication::clipboard()->text(), QStringLiteral("octocat"));
+        QTRY_VERIFY(dlgGuard.isNull());
+    }
+
+    {
+        QApplication::clipboard()->clear();
+        auto* dlg = new AutoTypeQuickDialog();
+        dlg->setMatches({{github, github->effectiveAutoTypeSequence()}},
+                        {db},
+                        {},
+                        QStringLiteral("Browser"),
+                        {},
+                        [&](const QPair<Entry*, QString>& match, bool) { triggered.append(match); });
+        dlg->show();
+        dlg->activateWindow();
+        QVERIFY(QTest::qWaitForWindowActive(dlg));
+
+        auto* search = dlg->findChild<QLineEdit*>(QStringLiteral("autoTypeSearchInput"));
+        QVERIFY(search);
+        QPointer<AutoTypeQuickDialog> dlgGuard(dlg);
+        QTest::keyClick(search, Qt::Key_C, Qt::ControlModifier);
+        QTRY_COMPARE(QApplication::clipboard()->text(), QStringLiteral("OctoPass!99"));
+        QTRY_VERIFY(dlgGuard.isNull());
+    }
 }
 
 #include "TestModernGui.moc"

@@ -108,15 +108,17 @@ if [ ! -f "$CFG_DIR/keepassxc.ini" ]; then
     printf '[GUI]\nInterface=modern\n' > "$CFG_DIR/keepassxc.ini"
 fi
 
-# 5. CLI / desktop wrapper script
+# 5. CLI / desktop wrapper script (isolated app ID for OS shortcuts & single-instance IPC)
 cat > "$HOME/.local/bin/keepassxc-modern" <<EOF
 #!/usr/bin/env bash
+export KEEPASSXC_APP_ID="org.keepassxc.KeePassXC.Modern"
 exec "$PREFIX/bin/keepassxc" --config "$CFG_DIR/keepassxc.ini" --localconfig "$CFG_DIR/keepassxc-local.ini" "\$@"
 EOF
 chmod +x "$HOME/.local/bin/keepassxc-modern"
 
-# 6. Searchable desktop entry (absolute paths required by .desktop spec)
-cat > "$HOME/.local/share/applications/keepassxc-modern.desktop" <<EOF
+# 6. Searchable desktop entry matching KEEPASSXC_APP_ID (clean up legacy filename if present)
+rm -f "$HOME/.local/share/applications/keepassxc-modern.desktop"
+cat > "$HOME/.local/share/applications/org.keepassxc.KeePassXC.Modern.desktop" <<EOF
 [Desktop Entry]
 Name=KeePassXC Modern
 GenericName=Password Manager
@@ -124,7 +126,7 @@ Comment=KeePassXC with Modern Qt Widgets frontend (side-by-side local build)
 Exec=$HOME/.local/bin/keepassxc-modern %f
 TryExec=$HOME/.local/bin/keepassxc-modern
 Icon=$PREFIX/share/icons/hicolor/scalable/apps/keepassxc.svg
-StartupWMClass=keepassxc
+StartupWMClass=org.keepassxc.KeePassXC.Modern
 StartupNotify=true
 Terminal=false
 Type=Application
@@ -176,16 +178,17 @@ git -C "$HOME/src/keepassxc-modern" pull --ff-only origin feature/alternative-gu
 ### 4. Side-by-Side Usage Notes & Clean Uninstall
 
 - **Desktop launcher & PATH:** Launch **KeePassXC Modern** from your app launcher/search immediately; for terminal usage (`keepassxc-modern`), ensure `~/.local/bin` is on `$PATH`.
-- **Single-instance behavior:** Because both builds share KeePassXC's single-instance IPC socket, close standard KeePassXC before launching KeePassXC Modern so it doesn't forward to the running classic window.
+- **Single-instance & OS shortcut identity:** `keepassxc-modern` sets `KEEPASSXC_APP_ID=org.keepassxc.KeePassXC.Modern`, so it runs side-by-side with stock KeePassXC (`org.keepassxc.KeePassXC`) and appears as its own **KeePassXC Modern** entry in desktop OS shortcut settings.
 - **Sharing existing settings (optional):** To launch with your regular `~/.config/keepassxc` instead of the isolated Modern profile:
   ```bash
-  KEEPASSXC_GUI=modern "$HOME/.local/opt/keepassxc-modern/bin/keepassxc"
+  KEEPASSXC_GUI=modern KEEPASSXC_APP_ID=org.keepassxc.KeePassXC.Modern "$HOME/.local/opt/keepassxc-modern/bin/keepassxc"
   ```
 - **Browser extension note:** Only one KeePassXC binary path should own the browser native messaging manifest (`keepassxc-proxy`) at a time—toggle Browser Integration in whichever build you want extensions to talk to.
 - **Clean uninstall (leaves system KeePassXC untouched):**
   ```bash
   rm -rf "$HOME/.local/opt/keepassxc-modern" \
          "$HOME/.local/bin/keepassxc-modern" \
+         "$HOME/.local/share/applications/org.keepassxc.KeePassXC.Modern.desktop" \
          "$HOME/.local/share/applications/keepassxc-modern.desktop"
   update-desktop-database "$HOME/.local/share/applications" 2>/dev/null || true
   # Optional: also remove isolated Modern config dir:

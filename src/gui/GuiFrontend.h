@@ -20,6 +20,7 @@
 
 #include <QList>
 #include <QObject>
+#include <QPair>
 #include <QSharedPointer>
 #include <QString>
 #include <QStringList>
@@ -29,6 +30,8 @@
 #include <memory>
 
 class Database;
+class Entry;
+class QDialog;
 class QWidget;
 
 struct GuiFrontendLaunchOptions
@@ -87,6 +90,13 @@ public:
         std::function<QList<QSharedPointer<Database>>()> openDatabases;
         std::function<void()> lockDatabase;
         std::function<void()> notifyDatabaseMutated;
+        std::function<QDialog*(const QList<QPair<Entry*, QString>>& matches,
+                               const QList<QSharedPointer<Database>>& dbs,
+                               const QPair<Entry*, QString>& lastMatch,
+                               const QString& windowTitle,
+                               const QString& search,
+                               std::function<void(const QPair<Entry*, QString>&, bool)> onMatchActivated)>
+            createAutoTypeDialog;
     };
 
     explicit GuiFrontendHost(Callbacks callbacks, QObject* parent = nullptr);
@@ -110,6 +120,13 @@ public:
     QList<QSharedPointer<Database>> openDatabases() const;
     void lockDatabase();
     void notifyDatabaseMutated();
+    bool hasAutoTypeDialogFactory() const;
+    QDialog* createAutoTypeDialog(const QList<QPair<Entry*, QString>>& matches,
+                                  const QList<QSharedPointer<Database>>& dbs,
+                                  const QPair<Entry*, QString>& lastMatch,
+                                  const QString& windowTitle,
+                                  const QString& search,
+                                  std::function<void(const QPair<Entry*, QString>&, bool)> onMatchActivated);
 
     void emitDatabaseUnlocked();
     void emitDatabaseLocked();

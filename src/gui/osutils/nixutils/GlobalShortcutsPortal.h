@@ -20,6 +20,8 @@
 
 #include "gui/osutils/nixutils/DesktopPortal.h"
 
+#include <QHash>
+
 class GlobalShortcutsPortal : public DesktopPortal
 {
     Q_OBJECT
@@ -29,6 +31,7 @@ public:
 
     bool isAvailable() const;
     void configureShortcuts();
+    QString shortcutDescription(const QString& name) const;
 
 signals:
     void globalShortcutTriggered(const QString& name, const QString& search = {});
@@ -41,6 +44,8 @@ private:
     void createSession();
     void bindShortcutsToCurrentSession();
     void callBindShortcuts();
+
+    QHash<QString, QString> m_shortcutDescriptions;
 };
 
 #endif // KEEPASSXC_GLOBALSHORTCUTSPORTAL_H

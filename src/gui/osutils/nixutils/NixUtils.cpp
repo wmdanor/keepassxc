@@ -504,6 +504,11 @@ bool NixUtils::externalGlobalShortcutsConfigurator()
 #endif
 }
 
+QString NixUtils::globalShortcutDescription(const QString& name) const
+{
+    return m_globalShortcutsPortal ? m_globalShortcutsPortal->shortcutDescription(name) : QString();
+}
+
 bool NixUtils::isWayland() const
 {
     return QApplication::platformName() == QLatin1String("wayland");

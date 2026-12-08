@@ -283,6 +283,7 @@ private:
     QAction* m_dbSettingsAction = nullptr;
     QAction* m_changeKeyAction = nullptr;
     QAction* m_reportsAction = nullptr;
+    QAction* m_quickAutoTypeAction = nullptr;
     QAction* m_aboutAction = nullptr;
     QPushButton* m_generatorButton = nullptr;
     QPushButton* m_settingsButton = nullptr;

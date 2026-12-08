@@ -778,7 +778,95 @@ namespace ModernTheme
                                         c.accentText.name(),
                                         c.cardBg.name());
 
-        return baseCss + controlsCss + strengthCss + phase3Css;
+        const auto autoTypeCss = QStringLiteral(R"(
+            QDialog#modernAutoTypeDialog {
+                background: %1;
+            }
+            QFrame#autoTypeCard {
+                background: %2;
+                border: 1px solid %3;
+                border-radius: 10px;
+            }
+            QLabel#autoTypeWindowContextLabel {
+                color: %4;
+                font-size: 8.5pt;
+            }
+            QLineEdit#autoTypeSearchInput {
+                background: %5;
+                border: 1px solid %3;
+                border-radius: 8px;
+                padding: 8px 10px 8px 30px;
+                font-size: 10.5pt;
+                color: %6;
+            }
+            QLineEdit#autoTypeSearchInput:focus {
+                border: 1px solid %7;
+            }
+            QPushButton#autoTypeAllEntriesButton {
+                background: %8;
+                color: %9;
+                border: 1px solid %3;
+                border-radius: 8px;
+                padding: 7px 12px;
+                font-weight: 600;
+            }
+            QPushButton#autoTypeAllEntriesButton:checked {
+                background: %7;
+                color: %10;
+                border: 1px solid %7;
+            }
+            QListWidget#autoTypeEntryList {
+                background: %5;
+                border: 1px solid %3;
+                border-radius: 8px;
+                padding: 4px;
+                outline: none;
+            }
+            QFrame#autoTypeActionBar {
+                background: %5;
+                border: 1px solid %3;
+                border-radius: 8px;
+            }
+            QFrame#autoTypeActionBar QPushButton {
+                padding: 5px 10px;
+                border-radius: 6px;
+                font-size: 8.5pt;
+            }
+            QPushButton#autoTypePrimaryButton {
+                background: %7;
+                color: %10;
+                border: 1px solid %7;
+                border-radius: 6px;
+                padding: 6px 14px;
+                font-weight: 600;
+            }
+            QPushButton#autoTypePrimaryButton:hover {
+                background: %11;
+                border: 1px solid %11;
+            }
+            QPushButton#autoTypePrimaryButton:disabled {
+                background: %8;
+                color: %4;
+                border: 1px solid %3;
+            }
+            QLabel#autoTypeHintLabel {
+                color: %4;
+                font-size: 8pt;
+            }
+        )")
+                                     .arg(c.windowBg.name(),
+                                          c.cardBg.name(),
+                                          c.cardBorder.name(),
+                                          c.infoText.name(),
+                                          c.paneBg.name(),
+                                          c.primaryText.name(),
+                                          c.accent.name(),
+                                          c.pillBg.name(),
+                                          c.labelText.name(),
+                                          c.accentText.name(),
+                                          (c.dark ? c.accent.lighter(114) : c.accent.darker(108)).name());
+
+        return baseCss + controlsCss + strengthCss + phase3Css + autoTypeCss;
     }
 } // namespace ModernTheme
 

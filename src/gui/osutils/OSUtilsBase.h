@@ -81,6 +81,12 @@ public:
         return false;
     }
 
+    virtual QString globalShortcutDescription(const QString& name) const
+    {
+        Q_UNUSED(name)
+        return {};
+    }
+
 public slots:
     virtual void configureGlobalShortcut(const QString& name)
     {

@@ -278,6 +278,25 @@ void GuiFrontendHost::notifyDatabaseMutated()
     }
 }
 
+bool GuiFrontendHost::hasAutoTypeDialogFactory() const
+{
+    return static_cast<bool>(m_callbacks.createAutoTypeDialog);
+}
+
+QDialog*
+GuiFrontendHost::createAutoTypeDialog(const QList<QPair<Entry*, QString>>& matches,
+                                      const QList<QSharedPointer<Database>>& dbs,
+                                      const QPair<Entry*, QString>& lastMatch,
+                                      const QString& windowTitle,
+                                      const QString& search,
+                                      std::function<void(const QPair<Entry*, QString>&, bool)> onMatchActivated)
+{
+    if (!m_callbacks.createAutoTypeDialog) {
+        return nullptr;
+    }
+    return m_callbacks.createAutoTypeDialog(matches, dbs, lastMatch, windowTitle, search, std::move(onMatchActivated));
+}
+
 void GuiFrontendHost::emitDatabaseUnlocked()
 {
     emit databaseUnlocked();

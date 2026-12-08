@@ -71,6 +71,12 @@ Application::Application(int& argc, char** argv)
     if (!username.isEmpty()) {
         identifier += QChar('-') + username;
     }
+    const auto desktopName = QGuiApplication::desktopFileName().trimmed();
+    if (!desktopName.isEmpty() && desktopName != QLatin1String("org.keepassxc.KeePassXC")) {
+        auto appSuffix = desktopName;
+        appSuffix.replace(QRegularExpression(QStringLiteral("[^A-Za-z0-9._-]+")), QStringLiteral("_"));
+        identifier += QChar('-') + appSuffix;
+    }
 #ifdef QT_DEBUG
     // In DEBUG mode don’t interfere with Release instances
     identifier += QStringLiteral("-DEBUG");
