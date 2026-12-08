@@ -992,25 +992,25 @@ namespace ModernTheme
                 border: 1px solid %10;
             }
             QFrame#syncStatusBanner {
-                background: %6;
+                background: %1;
                 border: 1px solid %2;
-                border-radius: 8px;
+                border-radius: 10px;
                 padding: 0px;
             }
             QFrame#syncStatusBanner[bannerState="syncing"] {
-                background: %17;
+                background: %22;
                 border: 1px solid %7;
             }
             QFrame#syncStatusBanner[bannerState="success"] {
-                background: %11;
-                border: 1px solid %13;
+                background: %23;
+                border: 1px solid %24;
             }
             QFrame#syncStatusBanner[bannerState="error"] {
-                background: %18;
+                background: %25;
                 border: 1px solid %10;
             }
             QFrame#syncStatusBanner[bannerState="canceled"] {
-                background: %6;
+                background: %1;
                 border: 1px solid %2;
             }
             QLabel#syncBannerTitle {
@@ -1121,7 +1121,11 @@ namespace ModernTheme
                                       rgbaCss(c.dangerText, c.dark ? 0.20 : 0.11),
                                       rgbaCss(c.dangerText, c.dark ? 0.28 : 0.18),
                                       c.hoverBg.name(),
-                                      c.divider.name());
+                                      c.divider.name(),
+                                      blend(c.accent, c.cardBg, c.dark ? 0.24 : 0.13).name(),
+                                      blend(c.strengthGood, c.cardBg, c.dark ? 0.22 : 0.12).name(),
+                                      blend(c.strengthGood, c.cardBorder, 0.72).name(),
+                                      blend(c.dangerText, c.cardBg, c.dark ? 0.24 : 0.12).name());
 
         return baseCss + controlsCss + strengthCss + phase3Css + autoTypeCss + tabCss + clipboardCss + syncCss;
     }

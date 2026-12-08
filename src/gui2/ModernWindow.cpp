@@ -87,6 +87,7 @@
 #include <QFontDatabase>
 #include <QFormLayout>
 #include <QFrame>
+#include <QGraphicsDropShadowEffect>
 #include <QGridLayout>
 #include <QGuiApplication>
 #include <QHBoxLayout>
@@ -658,8 +659,14 @@ ModernWindow::ModernWindow(bool allowScreenCapture)
     m_syncBanner = new QFrame(m_body);
     m_syncBanner->setObjectName(QStringLiteral("syncStatusBanner"));
     m_syncBanner->setProperty("bannerState", QStringLiteral("syncing"));
+    m_syncBanner->setAutoFillBackground(false);
+    auto* bannerShadow = new QGraphicsDropShadowEffect(m_syncBanner);
+    bannerShadow->setBlurRadius(18);
+    bannerShadow->setOffset(0, 4);
+    bannerShadow->setColor(QColor(0, 0, 0, 85));
+    m_syncBanner->setGraphicsEffect(bannerShadow);
     auto* bannerLayout = new QHBoxLayout(m_syncBanner);
-    bannerLayout->setContentsMargins(12, 6, 10, 6);
+    bannerLayout->setContentsMargins(14, 8, 12, 8);
     bannerLayout->setSpacing(10);
 
     m_syncBannerTitle = new QLabel(m_syncBanner);
@@ -693,7 +700,6 @@ ModernWindow::ModernWindow(bool allowScreenCapture)
     bannerLayout->addWidget(m_syncBannerRetryButton);
     bannerLayout->addWidget(m_syncBannerDismissButton);
     m_syncBanner->setVisible(false);
-    layout->addWidget(m_syncBanner);
 
     m_pages = new QStackedWidget(m_body);
     m_pages->addWidget(createUnlockPage());
@@ -1341,6 +1347,15 @@ void ModernWindow::applyThemeStyles()
     }
     if (m_clipboardCountdownWidget && m_clipboardCountdownWidget->styleSheet() != stylesheet) {
         m_clipboardCountdownWidget->setStyleSheet(stylesheet);
+    }
+    if (m_syncBanner) {
+        if (auto* shadow = qobject_cast<QGraphicsDropShadowEffect*>(m_syncBanner->graphicsEffect())) {
+            const bool dark = ModernTheme::colors(palette()).dark;
+            shadow->setColor(QColor(0, 0, 0, dark ? 130 : 55));
+        }
+        if (m_syncBanner->isVisible()) {
+            repositionSyncBanner();
+        }
     }
 }
 
@@ -3338,6 +3353,7 @@ void ModernWindow::syncWithRemote(const QString& profileName)
                 }
                 if (m_syncBannerDetail) {
                     m_syncBannerDetail->setText(progress);
+                    repositionSyncBanner();
                 }
                 QApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
             });
@@ -3613,6 +3629,9 @@ void ModernWindow::updateSyncUi()
         m_syncButton->setProperty("syncState", stateStr);
         repolishWidget(m_syncButton);
     }
+    if (m_syncBanner && m_syncBanner->isVisible()) {
+        repositionSyncBanner();
+    }
 }
 
 void ModernWindow::showSyncBanner(const QString& state,
@@ -3641,6 +3660,7 @@ void ModernWindow::showSyncBanner(const QString& state,
     m_syncBannerDetailsButton->setVisible(hasExtraDetails);
     m_syncBannerDismissButton->setVisible(!showProgress);
     m_syncBanner->setVisible(true);
+    repositionSyncBanner();
     if (autoHideMs > 0) {
         m_syncBannerTimer.start(autoHideMs);
     }
@@ -3653,6 +3673,42 @@ void ModernWindow::hideSyncBanner()
     if (m_syncBanner) {
         m_syncBanner->setVisible(false);
     }
+}
+
+void ModernWindow::repositionSyncBanner()
+{
+    if (!m_syncBanner || !m_body || !m_syncBanner->isVisible()) {
+        return;
+    }
+
+    constexpr int Margin = 16;
+    const int availW = std::max(240, m_body->width() - Margin * 2);
+    const int maxW = std::min(availW, 640);
+
+    m_syncBanner->ensurePolished();
+    m_syncBanner->setMaximumWidth(maxW);
+    if (auto* bl = m_syncBanner->layout()) {
+        bl->activate();
+    }
+
+    const QSize hint = m_syncBanner->sizeHint();
+    const int targetW = std::min(maxW, std::max(280, hint.width()));
+    const int targetH = m_syncBanner->hasHeightForWidth()
+                            ? std::max(hint.height(), m_syncBanner->heightForWidth(targetW))
+                            : hint.height();
+    m_syncBanner->resize(targetW, targetH);
+
+    int x = m_body->width() - targetW - Margin;
+    int y = 48;
+    if (m_syncButton && m_syncButton->isVisible()) {
+        const QPoint btnCenterBottom =
+            m_syncButton->mapTo(m_body, QPoint(m_syncButton->width() / 2, m_syncButton->height()));
+        x = btnCenterBottom.x() - targetW / 2;
+        y = btnCenterBottom.y() + 8;
+    }
+    x = std::clamp(x, Margin, std::max(Margin, m_body->width() - targetW - Margin));
+    m_syncBanner->move(x, y);
+    m_syncBanner->raise();
 }
 
 void ModernWindow::showSyncErrorDetails()
@@ -7987,6 +8043,12 @@ void ModernWindow::changeEvent(QEvent* event)
             lock();
         }
     }
+}
+
+void ModernWindow::resizeEvent(QResizeEvent* event)
+{
+    QMainWindow::resizeEvent(event);
+    repositionSyncBanner();
 }
 
 void ModernWindow::closeEvent(QCloseEvent* event)

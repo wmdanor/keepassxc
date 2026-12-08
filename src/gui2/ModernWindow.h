@@ -80,6 +80,7 @@ public:
 protected:
     void changeEvent(QEvent* event) override;
     void closeEvent(QCloseEvent* event) override;
+    void resizeEvent(QResizeEvent* event) override;
 
 private:
     QWidget* createUnlockPage();
@@ -152,6 +153,7 @@ private:
                         const QString& fullError = {},
                         int autoHideMs = 0);
     void hideSyncBanner();
+    void repositionSyncBanner();
     void showSyncErrorDetails();
     void openGeneratorDialog();
     void openApplicationSettings();

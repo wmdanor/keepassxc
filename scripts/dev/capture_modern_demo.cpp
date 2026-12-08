@@ -470,6 +470,21 @@ int main(int argc, char* argv[])
                 shot.save(outDir + QStringLiteral("/modern_12_sync_menu_light.png"));
                 menu->close();
                 pumpUi(60);
+
+                RemoteHandler::setRemoteProcessFunc(
+                    [](QObject* parent) { return QScopedPointer<RemoteProcess>(new DemoFailRemoteProcess(parent)); });
+                QMetaObject::invokeMethod(menu, "aboutToShow", Qt::DirectConnection);
+                if (auto* act = menu->findChild<QAction*>(QStringLiteral("actionRemoteSync_Nextcloud"))) {
+                    act->trigger();
+                    pumpUi(120);
+                    rec.snap(&window, outDir + QStringLiteral("/modern_15_sync_toast_light.png"));
+                    if (auto* dismissBtn = window.findChild<QPushButton*>(QStringLiteral("syncBannerDismissButton"))) {
+                        dismissBtn->click();
+                        pumpUi(60);
+                    }
+                }
+                RemoteHandler::setRemoteProcessFunc(
+                    [](QObject* parent) { return QScopedPointer<RemoteProcess>(new RemoteProcess(parent)); });
             }
         }
         rec.record(&window, 10);

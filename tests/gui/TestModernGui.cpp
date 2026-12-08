@@ -4053,12 +4053,16 @@ void TestModernGui::testRemoteSyncStatusPersistenceAndBanner()
     QVERIFY(cardLastSync->text().contains(QStringLiteral("Never")));
     QVERIFY(cloudAction->text().contains(QStringLiteral("Never synced")));
 
-    // 2. Execute sync -> Synced just now + top success banner
+    // 2. Execute sync -> Synced just now + top floating success banner (no layout shift)
+    const QRect pagesGeomBefore = pages->geometry();
     cloudAction->trigger();
     QApplication::processEvents();
     QTRY_COMPARE(syncButton->property("syncState").toString(), QStringLiteral("synced"));
     QVERIFY(syncButton->text().contains(QStringLiteral("just now")));
     QVERIFY(banner->isVisible());
+    QCOMPARE(pages->geometry(), pagesGeomBefore);
+    QVERIFY(banner->geometry().left() >= 0);
+    QVERIFY(banner->geometry().right() < m_window->centralWidget()->width());
     QCOMPARE(banner->property("bannerState").toString(), QStringLiteral("success"));
     QVERIFY(bannerTitle->text().contains(QStringLiteral("Cloud")));
     QVERIFY(bannerDetail->text().contains(QStringLiteral("Today")));
@@ -4136,6 +4140,9 @@ void TestModernGui::testRemoteSyncStatusPersistenceAndBanner()
     QTRY_COMPARE(syncButton->property("syncState").toString(), QStringLiteral("error"));
     QCOMPARE(syncButton->text(), QStringLiteral("Sync failed"));
     QVERIFY(banner->isVisible());
+    QCOMPARE(pages->geometry(), pagesGeomBefore);
+    QVERIFY(banner->geometry().left() >= 0);
+    QVERIFY(banner->geometry().right() < m_window->centralWidget()->width());
     QCOMPARE(banner->property("bannerState").toString(), QStringLiteral("error"));
     QVERIFY(retryBtn->isVisible());
     QVERIFY(dismissBtn->isVisible());
@@ -4147,9 +4154,11 @@ void TestModernGui::testRemoteSyncStatusPersistenceAndBanner()
     QTRY_COMPARE(syncButton->property("syncState").toString(), QStringLiteral("synced"));
     QVERIFY(syncButton->text().contains(QStringLiteral("just now")));
     QCOMPARE(banner->property("bannerState").toString(), QStringLiteral("success"));
+    QCOMPARE(pages->geometry(), pagesGeomBefore);
 
     dismissBtn->click();
     QTRY_VERIFY(!banner->isVisible());
+    QCOMPARE(pages->geometry(), pagesGeomBefore);
 }
 
 #include "TestModernGui.moc"
