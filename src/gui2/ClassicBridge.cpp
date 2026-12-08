@@ -18,6 +18,9 @@
 #include "ClassicBridge.h"
 
 #include "config-keepassx.h"
+#ifdef KPXC_FEATURE_BROWSER
+#include "gui/passkeys/PasskeyImporter.h"
+#endif
 #include "core/Config.h"
 #include "core/Database.h"
 #include "core/Group.h"
@@ -487,6 +490,17 @@ namespace ClassicBridge
         }
         return true;
     }
+
+#ifdef KPXC_FEATURE_BROWSER
+    void importPasskey(QWidget* parent, QSharedPointer<Database> db, Entry* entry)
+    {
+        if (!db) {
+            return;
+        }
+        PasskeyImporter importer(parent);
+        importer.importPasskey(db, entry);
+    }
+#endif
 
     bool exportDatabaseCsv(QWidget* parent, const QSharedPointer<Database>& db, QString* error)
     {

@@ -168,6 +168,10 @@ private:
     bool commitEdit();
     void cancelEdit(bool force = false);
     void duplicateEntry(const QUuid& id);
+#ifdef KPXC_FEATURE_BROWSER
+    void importPasskeyInteractive(const QUuid& entryId = {});
+    void removePasskeyInteractive(const QUuid& entryId);
+#endif
     void restoreEntry(const QUuid& id);
     void restoreEntries(const QList<QUuid>& entryIds);
     void deleteOrRecycleEntry(const QUuid& id);
@@ -242,6 +246,9 @@ private:
     QPointer<QAction> m_trayLockAction;
     QPointer<QAction> m_quitAction;
     QPointer<QAction> m_clearSshAgentAction;
+#ifdef KPXC_FEATURE_BROWSER
+    QPointer<QAction> m_importPasskeyAction;
+#endif
     QPointer<EntryEditorWidget> m_editor;
     QPointer<QDialog> m_generatorDialog;
     QPointer<QDialog> m_appSettingsDialog;

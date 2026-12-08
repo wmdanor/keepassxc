@@ -232,6 +232,17 @@ public:
         QString credentialId;
     };
 
+    struct AutoTypeAssociationItem
+    {
+        QString window;
+        QString sequence;
+
+        bool operator==(const AutoTypeAssociationItem& other) const
+        {
+            return window == other.window && sequence == other.sequence;
+        }
+    };
+
     struct EntryDetails
     {
         QString templateName;
@@ -261,6 +272,12 @@ public:
         bool groupAutoTypeEnabled = true;
         QString defaultAutoTypeSequence;
         QString effectiveAutoTypeSequence;
+        QList<AutoTypeAssociationItem> autoTypeAssociations;
+        bool browserHideEntry = false;
+        bool browserSkipAutoSubmit = false;
+        bool browserOnlyHttpAuth = false;
+        bool browserNotHttpAuth = false;
+        QStringList browserAdditionalUrls;
     };
 
     struct TagItem
@@ -332,6 +349,14 @@ public:
         std::optional<QDateTime> expiryTime;
         std::optional<bool> autoTypeEnabled;
         std::optional<QString> defaultAutoTypeSequence;
+        bool updateAutoTypeAssociations = false;
+        QList<AutoTypeAssociationItem> autoTypeAssociations;
+        bool updateBrowserSettings = false;
+        bool browserHideEntry = false;
+        bool browserSkipAutoSubmit = false;
+        bool browserOnlyHttpAuth = false;
+        bool browserNotHttpAuth = false;
+        QStringList browserAdditionalUrls;
         QMap<QString, QByteArray> attachmentsToAdd;
         QStringList attachmentsToRemove;
     };
@@ -445,6 +470,7 @@ public:
                                  ReferenceHandling references = ReferenceHandling::Keep,
                                  QString* error = nullptr);
     bool anyEntryHasReferences(const QList<QUuid>& entryIds) const;
+    bool removePasskey(const QUuid& entryId, QString* error = nullptr);
     enum class ReloadStatus
     {
         Reloaded,

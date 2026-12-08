@@ -18,6 +18,8 @@
 #ifndef KEEPASSXC_CLASSICBRIDGE_H
 #define KEEPASSXC_CLASSICBRIDGE_H
 
+#include "config-keepassx.h"
+
 #include <QSharedPointer>
 #include <QString>
 #include <QStringList>
@@ -25,6 +27,7 @@
 #include <functional>
 
 class Database;
+class Entry;
 class QDialog;
 class QWidget;
 
@@ -73,6 +76,9 @@ namespace ClassicBridge
     bool exportDatabaseXml(QWidget* parent, const QSharedPointer<Database>& db, QString* error);
 
     QDialog* createAboutDialog(QWidget* parent);
+#ifdef KPXC_FEATURE_BROWSER
+    void importPasskey(QWidget* parent, QSharedPointer<Database> db, ::Entry* entry = nullptr);
+#endif
 } // namespace ClassicBridge
 
 #endif // KEEPASSXC_CLASSICBRIDGE_H

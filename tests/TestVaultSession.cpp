@@ -80,6 +80,7 @@ private slots:
     void testReloadFromDisk();
     void testPasswordStrengthCacheAndAsyncSnapshot();
     void testBatchEntryOperations();
+    void testEntryAdvancedSettings();
 
 private:
     QTemporaryDir m_dir;
@@ -1921,6 +1922,94 @@ void TestVaultSession::testBatchEntryOperations()
     QVERIFY(!session.legacyEntry(e1));
     QVERIFY(!session.legacyEntry(e2));
     QCOMPARE(session.fieldValue(refId, EntryAttributes::PasswordKey), QStringLiteral("FirstSecret!1"));
+}
+
+void TestVaultSession::testEntryAdvancedSettings()
+{
+    const auto path = m_dir.filePath(QStringLiteral("entry-advanced.kdbx"));
+    {
+        Database db;
+        QVERIFY(db.setKey(m_key));
+        QString err;
+        QVERIFY2(db.saveAs(path, Database::Atomic, {}, &err), qPrintable(err));
+    }
+
+    VaultSession session;
+    QString error;
+    QVERIFY2(session.unlock(path, QStringLiteral("disposable"), {}, &error), qPrintable(error));
+
+    const auto rootId = session.defaultCreateGroup();
+    VaultSession::EntryEdit edit;
+    edit.standardFields.insert(EntryAttributes::TitleKey, QStringLiteral("AdvEntry"));
+    edit.standardFields.insert(EntryAttributes::URLKey, QStringLiteral("https://example.com"));
+    edit.autoTypeEnabled = true;
+    edit.defaultAutoTypeSequence = QStringLiteral("{USERNAME}{TAB}{PASSWORD}{ENTER}");
+    edit.updateAutoTypeAssociations = true;
+    edit.autoTypeAssociations = QList<VaultSession::AutoTypeAssociationItem>{
+        {QStringLiteral("*Firefox*"), QStringLiteral("{USERNAME}{ENTER}")},
+        {QStringLiteral("*Chromium*"), QString()},
+    };
+    edit.updateBrowserSettings = true;
+    edit.browserHideEntry = true;
+    edit.browserSkipAutoSubmit = true;
+    edit.browserOnlyHttpAuth = false;
+    edit.browserNotHttpAuth = true;
+    edit.browserAdditionalUrls =
+        QStringList{QStringLiteral("https://login.example.com"), QStringLiteral("https://sso.example.org")};
+
+    const auto entryId = session.createEntry(rootId, edit, &error);
+    QVERIFY2(!entryId.isNull(), qPrintable(error));
+
+    const auto details = session.details(entryId);
+    QCOMPARE(details.autoTypeAssociations.size(), 2);
+    QCOMPARE(details.autoTypeAssociations.at(0).window, QStringLiteral("*Firefox*"));
+    QCOMPARE(details.autoTypeAssociations.at(0).sequence, QStringLiteral("{USERNAME}{ENTER}"));
+    QCOMPARE(details.autoTypeAssociations.at(1).window, QStringLiteral("*Chromium*"));
+    QCOMPARE(details.autoTypeAssociations.at(1).sequence, QString());
+
+    QVERIFY(details.browserHideEntry);
+    QVERIFY(details.browserSkipAutoSubmit);
+    QVERIFY(!details.browserOnlyHttpAuth);
+    QVERIFY(details.browserNotHttpAuth);
+    QCOMPARE(details.browserAdditionalUrls,
+             (QStringList{QStringLiteral("https://login.example.com"), QStringLiteral("https://sso.example.org")}));
+
+    for (const auto& field : details.fields) {
+        QVERIFY2(!field.key.startsWith(QStringLiteral("KP2A_URL")), qPrintable(field.key));
+    }
+
+    // Shrink additional URLs & clear one Auto-Type association
+    VaultSession::EntryEdit updateEdit;
+    updateEdit.updateAutoTypeAssociations = true;
+    updateEdit.autoTypeAssociations = QList<VaultSession::AutoTypeAssociationItem>{
+        {QStringLiteral("*Terminal*"), QStringLiteral("{PASSWORD}{ENTER}")},
+    };
+    updateEdit.updateBrowserSettings = true;
+    updateEdit.browserHideEntry = false;
+    updateEdit.browserAdditionalUrls = QStringList{QStringLiteral("https://only.example.net")};
+    QVERIFY2(session.updateEntry(entryId, updateEdit, &error), qPrintable(error));
+
+    const auto updated = session.details(entryId);
+    QCOMPARE(updated.autoTypeAssociations.size(), 1);
+    QCOMPARE(updated.autoTypeAssociations.at(0).window, QStringLiteral("*Terminal*"));
+    QVERIFY(!updated.browserHideEntry);
+    QCOMPARE(updated.browserAdditionalUrls, QStringList{QStringLiteral("https://only.example.net")});
+
+    // Inject passkey attributes and verify removePasskey() removes all KPEX_PASSKEY_* attributes
+    auto* rawEntry = session.legacyEntry(entryId);
+    QVERIFY(rawEntry);
+    rawEntry->attributes()->set(EntryAttributes::KPEX_PASSKEY_RELYING_PARTY, QStringLiteral("example.org"));
+    rawEntry->attributes()->set(EntryAttributes::KPEX_PASSKEY_USERNAME, QStringLiteral("alice@example.org"));
+    rawEntry->attributes()->set(EntryAttributes::KPEX_PASSKEY_CREDENTIAL_ID, QStringLiteral("cred-adv"), true);
+    rawEntry->attributes()->set(
+        EntryAttributes::KPEX_PASSKEY_PRIVATE_KEY_PEM, QStringLiteral("PRIVATE-KEY-SECRET"), true);
+    rawEntry->attributes()->set(EntryAttributes::KPEX_PASSKEY_USER_HANDLE, QStringLiteral("handle-adv"), true);
+    QVERIFY(session.details(entryId).passkey.present);
+
+    QVERIFY2(session.removePasskey(entryId, &error), qPrintable(error));
+    const auto afterPkRemove = session.details(entryId);
+    QVERIFY(!afterPkRemove.passkey.present);
+    QVERIFY(afterPkRemove.passkey.relyingParty.isEmpty());
 }
 
 #include "TestVaultSession.moc"

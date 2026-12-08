@@ -20,6 +20,7 @@
 #include "CustomFieldsEditor.h"
 #include "ModernTheme.h"
 #include "PasswordGeneratorPanel.h"
+#include "autotype/AutoType.h"
 #include "core/Clock.h"
 #include "core/EntryAttributes.h"
 #include "core/Tools.h"
@@ -41,10 +42,12 @@
 #include <QLabel>
 #include <QLayout>
 #include <QLineEdit>
+#include <QListWidget>
 #include <QLocale>
 #include <QPlainTextEdit>
 #include <QProgressBar>
 #include <QPushButton>
+#include <QRadioButton>
 #include <QRegularExpression>
 #include <QScrollArea>
 #include <QSet>
@@ -284,6 +287,12 @@ EntryEditorWidget::EntryEditorWidget(const VaultSession::EntryDetails& details,
            details.autoTypeEnabled,
            details.defaultAutoTypeSequence,
            details.effectiveAutoTypeSequence,
+           details.autoTypeAssociations,
+           details.browserHideEntry,
+           details.browserSkipAutoSubmit,
+           details.browserOnlyHttpAuth,
+           details.browserNotHttpAuth,
+           details.browserAdditionalUrls,
            autoSave);
 }
 
@@ -331,6 +340,12 @@ EntryEditorWidget::EntryEditorWidget(const QUuid& targetGroupId,
            true,
            {},
            QStringLiteral("{USERNAME}{TAB}{PASSWORD}{ENTER}"),
+           {},
+           false,
+           false,
+           false,
+           false,
+           {},
            autoSave);
 }
 
@@ -354,6 +369,12 @@ void EntryEditorWidget::initUi(const QString& heading,
                                bool initialAutoTypeEnabled,
                                const QString& initialAutoTypeSequence,
                                const QString& effectiveAutoTypeSequence,
+                               const QList<VaultSession::AutoTypeAssociationItem>& autoTypeAssociations,
+                               bool browserHideEntry,
+                               bool browserSkipAutoSubmit,
+                               bool browserOnlyHttpAuth,
+                               bool browserNotHttpAuth,
+                               const QStringList& browserAdditionalUrls,
                                bool autoSave)
 {
     m_iconNumber = initialIconNumber;
@@ -363,6 +384,8 @@ void EntryEditorWidget::initUi(const QString& heading,
     m_templates = templates;
     m_selectedTemplateId = initialTemplateId;
     m_existingAttachments = attachments;
+    m_autoTypeAssociations = autoTypeAssociations;
+    m_browserAdditionalUrls = browserAdditionalUrls;
 
     m_strengthTimer.setSingleShot(true);
     m_strengthTimer.setInterval(60);
@@ -788,7 +811,17 @@ void EntryEditorWidget::initUi(const QString& heading,
     auto* autoTypeCardLayout = new QVBoxLayout(autoTypeCard);
     autoTypeCardLayout->setContentsMargins(14, 12, 14, 14);
     autoTypeCardLayout->setSpacing(8);
-    autoTypeCardLayout->addWidget(makeLabel(tr("AUTO-TYPE"), autoTypeCard, QStringLiteral("sectionHeader")));
+
+    auto* autoTypeHeader = new QHBoxLayout;
+    autoTypeHeader->setSpacing(8);
+    autoTypeHeader->addWidget(makeLabel(tr("AUTO-TYPE"), autoTypeCard, QStringLiteral("sectionHeader")), 1);
+    m_autoTypeAssocToggle = new QPushButton(tr("Window Associations"), autoTypeCard);
+    m_autoTypeAssocToggle->setObjectName(QStringLiteral("editorAutoTypeAssocToggle"));
+    m_autoTypeAssocToggle->setProperty("role", QStringLiteral("subtleAction"));
+    m_autoTypeAssocToggle->setCheckable(true);
+    m_autoTypeAssocToggle->setChecked(!m_autoTypeAssociations.isEmpty());
+    autoTypeHeader->addWidget(m_autoTypeAssocToggle);
+    autoTypeCardLayout->addLayout(autoTypeHeader);
 
     m_autoTypeEnabled = new QCheckBox(tr("Enable Auto-Type for this entry"), autoTypeCard);
     m_autoTypeEnabled->setObjectName(QStringLiteral("editorAutoTypeEnabled"));
@@ -810,11 +843,77 @@ void EntryEditorWidget::initUi(const QString& heading,
     m_autoTypeSequence->setEnabled(initialAutoTypeEnabled);
     autoTypeForm->addRow(makeLabel(tr("Sequence"), autoTypeFormHost, QStringLiteral("fieldLabel")), m_autoTypeSequence);
     autoTypeCardLayout->addWidget(autoTypeFormHost);
+
+    m_autoTypeAssocContainer = new QWidget(autoTypeCard);
+    m_autoTypeAssocContainer->setObjectName(QStringLiteral("editorAutoTypeAssocContainer"));
+    m_autoTypeAssocContainer->setVisible(!m_autoTypeAssociations.isEmpty());
+    auto* assocLayout = new QVBoxLayout(m_autoTypeAssocContainer);
+    assocLayout->setContentsMargins(0, 6, 0, 0);
+    assocLayout->setSpacing(6);
+
+    assocLayout->addWidget(makeLabel(tr("Match target window titles (supports * wildcards):"),
+                                     m_autoTypeAssocContainer,
+                                     QStringLiteral("infoText")));
+    m_autoTypeAssocList = new QListWidget(m_autoTypeAssocContainer);
+    m_autoTypeAssocList->setObjectName(QStringLiteral("editorAutoTypeAssocList"));
+    m_autoTypeAssocList->setMaximumHeight(110);
+    m_autoTypeAssocList->setEnabled(initialAutoTypeEnabled);
+    assocLayout->addWidget(m_autoTypeAssocList);
+
+    auto* assocInputRow = new QHBoxLayout;
+    assocInputRow->setSpacing(6);
+    m_autoTypeWindowCombo = new QComboBox(m_autoTypeAssocContainer);
+    m_autoTypeWindowCombo->setObjectName(QStringLiteral("editorAutoTypeWindowCombo"));
+    m_autoTypeWindowCombo->setEditable(true);
+    if (m_autoTypeWindowCombo->lineEdit()) {
+        m_autoTypeWindowCombo->lineEdit()->setPlaceholderText(tr("Window title pattern (e.g. *GitHub*)"));
+    }
+    if (autoType()->isAvailable() && autoType()->hasWindowAccess()) {
+        m_autoTypeWindowCombo->addItems(autoType()->windowTitles());
+        m_autoTypeWindowCombo->setCurrentIndex(-1);
+    }
+    m_autoTypeWindowCombo->setEnabled(initialAutoTypeEnabled);
+    assocInputRow->addWidget(m_autoTypeWindowCombo, 2);
+
+    m_autoTypeAssocSequenceEdit = new QLineEdit(m_autoTypeAssocContainer);
+    m_autoTypeAssocSequenceEdit->setObjectName(QStringLiteral("editorAutoTypeAssocSequenceEdit"));
+    m_autoTypeAssocSequenceEdit->setFont(QFontDatabase::systemFont(QFontDatabase::FixedFont));
+    m_autoTypeAssocSequenceEdit->setPlaceholderText(tr("Optional custom sequence"));
+    m_autoTypeAssocSequenceEdit->setEnabled(initialAutoTypeEnabled);
+    assocInputRow->addWidget(m_autoTypeAssocSequenceEdit, 2);
+
+    m_autoTypeAddAssoc = new QPushButton(tr("Add"), m_autoTypeAssocContainer);
+    m_autoTypeAddAssoc->setObjectName(QStringLiteral("editorAutoTypeAddAssoc"));
+    m_autoTypeAddAssoc->setProperty("role", QStringLiteral("subtleAction"));
+    m_autoTypeAddAssoc->setEnabled(initialAutoTypeEnabled);
+    assocInputRow->addWidget(m_autoTypeAddAssoc);
+
+    m_autoTypeRemoveAssoc = new QPushButton(tr("Remove"), m_autoTypeAssocContainer);
+    m_autoTypeRemoveAssoc->setObjectName(QStringLiteral("editorAutoTypeRemoveAssoc"));
+    m_autoTypeRemoveAssoc->setProperty("role", QStringLiteral("subtleAction"));
+    m_autoTypeRemoveAssoc->setEnabled(false);
+    assocInputRow->addWidget(m_autoTypeRemoveAssoc);
+
+    assocLayout->addLayout(assocInputRow);
+    autoTypeCardLayout->addWidget(m_autoTypeAssocContainer);
+    rebuildAutoTypeAssociationsUi();
     body->addWidget(autoTypeCard);
 
+    connect(m_autoTypeAssocToggle, &QPushButton::toggled, this, [this](bool expanded) {
+        if (m_autoTypeAssocContainer) {
+            m_autoTypeAssocContainer->setVisible(expanded);
+        }
+    });
     connect(m_autoTypeEnabled, &QCheckBox::toggled, this, [this](bool checked) {
         if (m_autoTypeSequence) {
             m_autoTypeSequence->setEnabled(checked);
+        }
+        if (m_autoTypeAssocList) {
+            m_autoTypeAssocList->setEnabled(checked);
+            m_autoTypeWindowCombo->setEnabled(checked);
+            m_autoTypeAssocSequenceEdit->setEnabled(checked);
+            m_autoTypeAddAssoc->setEnabled(checked);
+            m_autoTypeRemoveAssoc->setEnabled(checked && m_autoTypeAssocList->currentRow() >= 0);
         }
         m_autoTypeChanged = true;
         markDirty();
@@ -823,6 +922,295 @@ void EntryEditorWidget::initUi(const QString& heading,
         m_autoTypeChanged = true;
         markDirty();
     });
+    connect(m_autoTypeAssocList, &QListWidget::currentRowChanged, this, [this](int row) {
+        if (m_autoTypeRemoveAssoc) {
+            m_autoTypeRemoveAssoc->setEnabled(m_autoTypeEnabled->isChecked() && row >= 0);
+        }
+    });
+    connect(m_autoTypeAddAssoc, &QPushButton::clicked, this, [this] {
+        const auto windowText = m_autoTypeWindowCombo->currentText().trimmed();
+        const auto seqText = m_autoTypeAssocSequenceEdit->text().trimmed();
+        if (windowText.isEmpty() && seqText.isEmpty()) {
+            return;
+        }
+        m_autoTypeAssociations.append({windowText, seqText});
+        if (m_autoTypeWindowCombo->lineEdit()) {
+            m_autoTypeWindowCombo->lineEdit()->clear();
+        }
+        m_autoTypeAssocSequenceEdit->clear();
+        m_autoTypeAssocsChanged = true;
+        markDirty();
+        rebuildAutoTypeAssociationsUi();
+    });
+    connect(m_autoTypeRemoveAssoc, &QPushButton::clicked, this, [this] {
+        const int row = m_autoTypeAssocList ? m_autoTypeAssocList->currentRow() : -1;
+        if (row < 0 || row >= m_autoTypeAssociations.size()) {
+            return;
+        }
+        m_autoTypeAssociations.removeAt(row);
+        m_autoTypeAssocsChanged = true;
+        markDirty();
+        rebuildAutoTypeAssociationsUi();
+    });
+
+#ifdef KPXC_FEATURE_BROWSER
+    {
+        const bool hasBrowserCustom = browserHideEntry || browserSkipAutoSubmit || browserOnlyHttpAuth
+                                      || browserNotHttpAuth || !m_browserAdditionalUrls.isEmpty();
+        auto* browserCard = new QFrame(panel);
+        browserCard->setObjectName(QStringLiteral("editorBrowserCard"));
+        browserCard->setProperty("card", true);
+        auto* cardFrame = browserCard;
+        // Match ModernTheme's #fieldCard appearance cleanly
+        cardFrame->setObjectName(QStringLiteral("fieldCard"));
+        auto* cardLayout = new QVBoxLayout(cardFrame);
+        cardLayout->setContentsMargins(14, 12, 14, 14);
+        cardLayout->setSpacing(8);
+
+        auto* browserHeader = new QHBoxLayout;
+        browserHeader->setSpacing(8);
+        browserHeader->addWidget(makeLabel(tr("BROWSER INTEGRATION"), cardFrame, QStringLiteral("sectionHeader")), 1);
+        m_browserToggle = new QPushButton(hasBrowserCustom ? tr("Hide") : tr("Configure"), cardFrame);
+        m_browserToggle->setObjectName(QStringLiteral("editorBrowserToggle"));
+        m_browserToggle->setProperty("role", QStringLiteral("subtleAction"));
+        m_browserToggle->setCheckable(true);
+        m_browserToggle->setChecked(hasBrowserCustom);
+        browserHeader->addWidget(m_browserToggle);
+        cardLayout->addLayout(browserHeader);
+
+        m_browserContainer = new QWidget(cardFrame);
+        m_browserContainer->setObjectName(QStringLiteral("editorBrowserContainer"));
+        m_browserContainer->setVisible(hasBrowserCustom);
+        auto* browserLayout = new QVBoxLayout(m_browserContainer);
+        browserLayout->setContentsMargins(0, 4, 0, 0);
+        browserLayout->setSpacing(6);
+
+        m_browserHideCheck = new QCheckBox(tr("Hide this entry from the browser extension"), m_browserContainer);
+        m_browserHideCheck->setObjectName(QStringLiteral("editorBrowserHideCheck"));
+        m_browserHideCheck->setChecked(browserHideEntry);
+        browserLayout->addWidget(m_browserHideCheck);
+
+        m_browserSkipAutoSubmitCheck = new QCheckBox(tr("Skip Auto-Submit for this entry"), m_browserContainer);
+        m_browserSkipAutoSubmitCheck->setObjectName(QStringLiteral("editorBrowserSkipAutoSubmitCheck"));
+        m_browserSkipAutoSubmitCheck->setChecked(browserSkipAutoSubmit);
+        browserLayout->addWidget(m_browserSkipAutoSubmitCheck);
+
+        m_browserOnlyHttpAuthCheck = new QCheckBox(tr("Use this entry only with HTTP Basic Auth"), m_browserContainer);
+        m_browserOnlyHttpAuthCheck->setObjectName(QStringLiteral("editorBrowserOnlyHttpAuthCheck"));
+        m_browserOnlyHttpAuthCheck->setChecked(browserOnlyHttpAuth);
+        browserLayout->addWidget(m_browserOnlyHttpAuthCheck);
+
+        m_browserNotHttpAuthCheck = new QCheckBox(tr("Do not use this entry with HTTP Basic Auth"), m_browserContainer);
+        m_browserNotHttpAuthCheck->setObjectName(QStringLiteral("editorBrowserNotHttpAuthCheck"));
+        m_browserNotHttpAuthCheck->setChecked(browserNotHttpAuth);
+        browserLayout->addWidget(m_browserNotHttpAuthCheck);
+
+        browserLayout->addWidget(makeLabel(tr("Additional URLs"), m_browserContainer, QStringLiteral("fieldLabel")));
+        m_browserUrlsList = new QListWidget(m_browserContainer);
+        m_browserUrlsList->setObjectName(QStringLiteral("editorBrowserUrlsList"));
+        m_browserUrlsList->setMaximumHeight(95);
+        browserLayout->addWidget(m_browserUrlsList);
+
+        auto* urlRow = new QHBoxLayout;
+        urlRow->setSpacing(6);
+        m_browserUrlInput = new QLineEdit(m_browserContainer);
+        m_browserUrlInput->setObjectName(QStringLiteral("editorBrowserUrlInput"));
+        m_browserUrlInput->setPlaceholderText(tr("https://login.example.com"));
+        urlRow->addWidget(m_browserUrlInput, 1);
+
+        m_browserAddUrl = new QPushButton(tr("Add"), m_browserContainer);
+        m_browserAddUrl->setObjectName(QStringLiteral("editorBrowserAddUrl"));
+        m_browserAddUrl->setProperty("role", QStringLiteral("subtleAction"));
+        urlRow->addWidget(m_browserAddUrl);
+
+        m_browserRemoveUrl = new QPushButton(tr("Remove"), m_browserContainer);
+        m_browserRemoveUrl->setObjectName(QStringLiteral("editorBrowserRemoveUrl"));
+        m_browserRemoveUrl->setProperty("role", QStringLiteral("subtleAction"));
+        m_browserRemoveUrl->setEnabled(false);
+        urlRow->addWidget(m_browserRemoveUrl);
+        browserLayout->addLayout(urlRow);
+
+        cardLayout->addWidget(m_browserContainer);
+        rebuildBrowserUrlsUi();
+        body->addWidget(cardFrame);
+
+        connect(m_browserToggle, &QPushButton::toggled, this, [this](bool expanded) {
+            m_browserContainer->setVisible(expanded);
+            m_browserToggle->setText(expanded ? tr("Hide") : tr("Configure"));
+        });
+        const auto onBrowserFlagToggled = [this] {
+            m_browserChanged = true;
+            markDirty();
+        };
+        connect(m_browserHideCheck, &QCheckBox::toggled, this, onBrowserFlagToggled);
+        connect(m_browserSkipAutoSubmitCheck, &QCheckBox::toggled, this, onBrowserFlagToggled);
+        connect(m_browserOnlyHttpAuthCheck, &QCheckBox::toggled, this, [this](bool checked) {
+            if (checked && m_browserNotHttpAuthCheck->isChecked()) {
+                const QSignalBlocker block(m_browserNotHttpAuthCheck);
+                m_browserNotHttpAuthCheck->setChecked(false);
+            }
+            m_browserChanged = true;
+            markDirty();
+        });
+        connect(m_browserNotHttpAuthCheck, &QCheckBox::toggled, this, [this](bool checked) {
+            if (checked && m_browserOnlyHttpAuthCheck->isChecked()) {
+                const QSignalBlocker block(m_browserOnlyHttpAuthCheck);
+                m_browserOnlyHttpAuthCheck->setChecked(false);
+            }
+            m_browserChanged = true;
+            markDirty();
+        });
+        connect(m_browserUrlsList, &QListWidget::currentRowChanged, this, [this](int row) {
+            m_browserRemoveUrl->setEnabled(row >= 0);
+        });
+        connect(m_browserAddUrl, &QPushButton::clicked, this, [this] {
+            const auto urlText = m_browserUrlInput->text().trimmed();
+            if (urlText.isEmpty()) {
+                return;
+            }
+            m_browserAdditionalUrls.append(urlText);
+            m_browserUrlInput->clear();
+            m_browserChanged = true;
+            markDirty();
+            rebuildBrowserUrlsUi();
+        });
+        connect(m_browserRemoveUrl, &QPushButton::clicked, this, [this] {
+            const int row = m_browserUrlsList->currentRow();
+            if (row < 0 || row >= m_browserAdditionalUrls.size()) {
+                return;
+            }
+            m_browserAdditionalUrls.removeAt(row);
+            m_browserChanged = true;
+            markDirty();
+            rebuildBrowserUrlsUi();
+        });
+    }
+#else
+    Q_UNUSED(browserHideEntry)
+    Q_UNUSED(browserSkipAutoSubmit)
+    Q_UNUSED(browserOnlyHttpAuth)
+    Q_UNUSED(browserNotHttpAuth)
+#endif
+
+#ifdef KPXC_FEATURE_SSHAGENT
+    {
+        auto* sshFrame = new QFrame(panel);
+        sshFrame->setObjectName(QStringLiteral("fieldCard"));
+        auto* sshCardLayout = new QVBoxLayout(sshFrame);
+        sshCardLayout->setContentsMargins(14, 12, 14, 14);
+        sshCardLayout->setSpacing(8);
+
+        auto* sshHeader = new QHBoxLayout;
+        sshHeader->setSpacing(8);
+        sshHeader->addWidget(makeLabel(tr("SSH AGENT"), sshFrame, QStringLiteral("sectionHeader")), 1);
+        m_sshToggle = new QPushButton(tr("Configure"), sshFrame);
+        m_sshToggle->setObjectName(QStringLiteral("editorSshToggle"));
+        m_sshToggle->setProperty("role", QStringLiteral("subtleAction"));
+        m_sshToggle->setCheckable(true);
+        sshHeader->addWidget(m_sshToggle);
+        sshCardLayout->addLayout(sshHeader);
+
+        m_sshContainer = new QWidget(sshFrame);
+        m_sshContainer->setObjectName(QStringLiteral("editorSshContainer"));
+        m_sshContainer->setVisible(false);
+        auto* sshLayout = new QVBoxLayout(m_sshContainer);
+        sshLayout->setContentsMargins(0, 4, 0, 0);
+        sshLayout->setSpacing(6);
+
+        m_sshEnableCheck = new QCheckBox(tr("Allow use of SSH key for this entry"), m_sshContainer);
+        m_sshEnableCheck->setObjectName(QStringLiteral("editorSshEnableCheck"));
+        sshLayout->addWidget(m_sshEnableCheck);
+
+        m_sshAddOnOpenCheck = new QCheckBox(tr("Add key to agent when database is opened/unlocked"), m_sshContainer);
+        m_sshAddOnOpenCheck->setObjectName(QStringLiteral("editorSshAddOnOpenCheck"));
+        sshLayout->addWidget(m_sshAddOnOpenCheck);
+
+        m_sshRemoveOnCloseCheck =
+            new QCheckBox(tr("Remove key from agent when database is closed/locked"), m_sshContainer);
+        m_sshRemoveOnCloseCheck->setObjectName(QStringLiteral("editorSshRemoveOnCloseCheck"));
+        sshLayout->addWidget(m_sshRemoveOnCloseCheck);
+
+        m_sshConfirmCheck = new QCheckBox(tr("Require user confirmation when this key is used"), m_sshContainer);
+        m_sshConfirmCheck->setObjectName(QStringLiteral("editorSshConfirmCheck"));
+        sshLayout->addWidget(m_sshConfirmCheck);
+
+        auto* lifetimeRow = new QHBoxLayout;
+        lifetimeRow->setSpacing(8);
+        m_sshLifetimeCheck = new QCheckBox(tr("Remove key from agent after"), m_sshContainer);
+        m_sshLifetimeCheck->setObjectName(QStringLiteral("editorSshLifetimeCheck"));
+        lifetimeRow->addWidget(m_sshLifetimeCheck);
+        m_sshLifetimeSpin = new QSpinBox(m_sshContainer);
+        m_sshLifetimeSpin->setObjectName(QStringLiteral("editorSshLifetimeSpin"));
+        m_sshLifetimeSpin->setRange(1, 86400);
+        m_sshLifetimeSpin->setValue(600);
+        m_sshLifetimeSpin->setSuffix(tr(" s"));
+        lifetimeRow->addWidget(m_sshLifetimeSpin);
+        lifetimeRow->addStretch(1);
+        sshLayout->addLayout(lifetimeRow);
+
+        auto* sourceForm = new QFormLayout;
+        sourceForm->setContentsMargins(0, 4, 0, 0);
+        sourceForm->setHorizontalSpacing(10);
+        sourceForm->setVerticalSpacing(6);
+
+        m_sshAttachmentRadio = new QRadioButton(tr("Attachment"), m_sshContainer);
+        m_sshAttachmentRadio->setObjectName(QStringLiteral("editorSshAttachmentRadio"));
+        m_sshAttachmentCombo = new QComboBox(m_sshContainer);
+        m_sshAttachmentCombo->setObjectName(QStringLiteral("editorSshAttachmentCombo"));
+        sourceForm->addRow(m_sshAttachmentRadio, m_sshAttachmentCombo);
+
+        m_sshFileRadio = new QRadioButton(tr("External file"), m_sshContainer);
+        m_sshFileRadio->setObjectName(QStringLiteral("editorSshFileRadio"));
+        auto* fileRow = new QHBoxLayout;
+        fileRow->setSpacing(6);
+        m_sshFileEdit = new QLineEdit(m_sshContainer);
+        m_sshFileEdit->setObjectName(QStringLiteral("editorSshFileEdit"));
+        m_sshFileEdit->setPlaceholderText(tr("~/.ssh/id_ed25519"));
+        fileRow->addWidget(m_sshFileEdit, 1);
+        m_sshBrowseButton = new QPushButton(tr("Browse…"), m_sshContainer);
+        m_sshBrowseButton->setObjectName(QStringLiteral("editorSshBrowseButton"));
+        m_sshBrowseButton->setProperty("role", QStringLiteral("subtleAction"));
+        fileRow->addWidget(m_sshBrowseButton);
+        sourceForm->addRow(m_sshFileRadio, fileRow);
+
+        sshLayout->addLayout(sourceForm);
+        sshCardLayout->addWidget(m_sshContainer);
+        body->addWidget(sshFrame);
+
+        connect(m_sshToggle, &QPushButton::toggled, this, [this](bool expanded) {
+            m_sshContainer->setVisible(expanded);
+            m_sshToggle->setText(expanded ? tr("Hide") : tr("Configure"));
+        });
+        const auto onSshEdited = [this] {
+            m_sshDraft.modified = true;
+            markDirty();
+            syncSshControls();
+        };
+        connect(m_sshEnableCheck, &QCheckBox::toggled, this, onSshEdited);
+        connect(m_sshAddOnOpenCheck, &QCheckBox::toggled, this, onSshEdited);
+        connect(m_sshRemoveOnCloseCheck, &QCheckBox::toggled, this, onSshEdited);
+        connect(m_sshConfirmCheck, &QCheckBox::toggled, this, onSshEdited);
+        connect(m_sshLifetimeCheck, &QCheckBox::toggled, this, onSshEdited);
+        connect(m_sshLifetimeSpin, &QSpinBox::valueChanged, this, onSshEdited);
+        connect(m_sshAttachmentRadio, &QRadioButton::toggled, this, onSshEdited);
+        connect(m_sshFileRadio, &QRadioButton::toggled, this, onSshEdited);
+        connect(m_sshAttachmentCombo, &QComboBox::currentIndexChanged, this, onSshEdited);
+        connect(m_sshFileEdit, &QLineEdit::textEdited, this, onSshEdited);
+        connect(m_sshBrowseButton, &QPushButton::clicked, this, [this] {
+            const auto path = QFileDialog::getOpenFileName(this, tr("Select SSH private key file"));
+            if (!path.isEmpty()) {
+                m_sshFileEdit->setText(path);
+                m_sshFileRadio->setChecked(true);
+                m_sshDraft.modified = true;
+                markDirty();
+                syncSshControls();
+            }
+        });
+
+        syncSshAttachmentChoices();
+        syncSshControls();
+    }
+#endif
 
     body->addStretch();
 
@@ -1444,6 +1832,7 @@ void EntryEditorWidget::rebuildAttachmentsUi()
         m_attachmentsListLayout->addWidget(
             makeLabel(tr("No attachments."), m_attachmentsListHost, QStringLiteral("infoText")));
     }
+    syncSshAttachmentChoices();
 }
 
 VaultSession::EntryEdit EntryEditorWidget::buildEdit() const
@@ -1583,6 +1972,26 @@ VaultSession::EntryEdit EntryEditorWidget::buildEdit() const
             edit.defaultAutoTypeSequence = m_autoTypeSequence->text().trimmed();
         }
     }
+    if (m_autoTypeAssocsChanged || (m_isNew && !m_autoTypeAssociations.isEmpty())) {
+        edit.updateAutoTypeAssociations = true;
+        edit.autoTypeAssociations = m_autoTypeAssociations;
+    }
+#ifdef KPXC_FEATURE_BROWSER
+    if (m_browserChanged
+        || (m_isNew
+            && ((m_browserHideCheck && m_browserHideCheck->isChecked())
+                || (m_browserSkipAutoSubmitCheck && m_browserSkipAutoSubmitCheck->isChecked())
+                || (m_browserOnlyHttpAuthCheck && m_browserOnlyHttpAuthCheck->isChecked())
+                || (m_browserNotHttpAuthCheck && m_browserNotHttpAuthCheck->isChecked())
+                || !m_browserAdditionalUrls.isEmpty()))) {
+        edit.updateBrowserSettings = true;
+        edit.browserHideEntry = m_browserHideCheck && m_browserHideCheck->isChecked();
+        edit.browserSkipAutoSubmit = m_browserSkipAutoSubmitCheck && m_browserSkipAutoSubmitCheck->isChecked();
+        edit.browserOnlyHttpAuth = m_browserOnlyHttpAuthCheck && m_browserOnlyHttpAuthCheck->isChecked();
+        edit.browserNotHttpAuth = m_browserNotHttpAuthCheck && m_browserNotHttpAuthCheck->isChecked();
+        edit.browserAdditionalUrls = m_browserAdditionalUrls;
+    }
+#endif
     edit.attachmentsToAdd = m_stagedAttachmentsAdd;
     edit.attachmentsToRemove = m_stagedAttachmentsRemove;
     edit.rememberCustomFieldOrder = m_customFields->orderChanged();
@@ -1701,6 +2110,167 @@ void EntryEditorWidget::syncTagButtons()
         const QSignalBlocker block(button);
         button->setChecked(current.contains(button->text()));
     }
+}
+
+void EntryEditorWidget::rebuildAutoTypeAssociationsUi()
+{
+    if (!m_autoTypeAssocList) {
+        return;
+    }
+    m_autoTypeAssocList->clear();
+    for (const auto& assoc : m_autoTypeAssociations) {
+        const QString win = assoc.window.isEmpty() ? QStringLiteral("*") : assoc.window;
+        const QString label =
+            assoc.sequence.isEmpty() ? tr("%1  (Default sequence)").arg(win) : tr("%1  →  %2").arg(win, assoc.sequence);
+        m_autoTypeAssocList->addItem(label);
+    }
+    if (m_autoTypeAssocToggle) {
+        m_autoTypeAssocToggle->setText(m_autoTypeAssociations.isEmpty()
+                                           ? tr("Window Associations")
+                                           : tr("Window Associations (%1)").arg(m_autoTypeAssociations.size()));
+    }
+    if (m_autoTypeRemoveAssoc) {
+        m_autoTypeRemoveAssoc->setEnabled(m_autoTypeEnabled && m_autoTypeEnabled->isChecked()
+                                          && m_autoTypeAssocList->currentRow() >= 0);
+    }
+}
+
+void EntryEditorWidget::rebuildBrowserUrlsUi()
+{
+#ifdef KPXC_FEATURE_BROWSER
+    if (!m_browserUrlsList) {
+        return;
+    }
+    m_browserUrlsList->clear();
+    for (const auto& url : m_browserAdditionalUrls) {
+        m_browserUrlsList->addItem(url);
+    }
+    if (m_browserRemoveUrl) {
+        m_browserRemoveUrl->setEnabled(m_browserUrlsList->currentRow() >= 0);
+    }
+#endif
+}
+
+#ifdef KPXC_FEATURE_SSHAGENT
+void EntryEditorWidget::setSshAgentDraft(const SshAgentDraft& draft)
+{
+    m_sshDraft = draft;
+    m_sshDraft.modified = false;
+    if (!m_sshEnableCheck) {
+        return;
+    }
+    const QSignalBlocker b1(m_sshEnableCheck);
+    const QSignalBlocker b2(m_sshAddOnOpenCheck);
+    const QSignalBlocker b3(m_sshRemoveOnCloseCheck);
+    const QSignalBlocker b4(m_sshConfirmCheck);
+    const QSignalBlocker b5(m_sshLifetimeCheck);
+    const QSignalBlocker b6(m_sshLifetimeSpin);
+    const QSignalBlocker b7(m_sshAttachmentRadio);
+    const QSignalBlocker b8(m_sshFileRadio);
+    const QSignalBlocker b9(m_sshAttachmentCombo);
+    const QSignalBlocker b10(m_sshFileEdit);
+
+    m_sshEnableCheck->setChecked(draft.allowUse);
+    m_sshAddOnOpenCheck->setChecked(draft.addAtOpen);
+    m_sshRemoveOnCloseCheck->setChecked(draft.removeAtClose);
+    m_sshConfirmCheck->setChecked(draft.confirmUse);
+    m_sshLifetimeCheck->setChecked(draft.useLifetime);
+    m_sshLifetimeSpin->setValue(draft.lifetimeSeconds > 0 ? draft.lifetimeSeconds : 600);
+    const bool useFile = (draft.selectedType == QLatin1String("file"));
+    m_sshFileRadio->setChecked(useFile);
+    m_sshAttachmentRadio->setChecked(!useFile);
+    m_sshFileEdit->setText(draft.fileName);
+
+    syncSshAttachmentChoices();
+    if (!draft.attachmentName.isEmpty()) {
+        const int idx = m_sshAttachmentCombo->findText(draft.attachmentName);
+        if (idx >= 0) {
+            m_sshAttachmentCombo->setCurrentIndex(idx);
+        }
+    }
+    if (m_sshToggle) {
+        const QSignalBlocker bt(m_sshToggle);
+        m_sshToggle->setChecked(draft.allowUse);
+        m_sshToggle->setText(draft.allowUse ? tr("Hide") : tr("Configure"));
+    }
+    if (m_sshContainer) {
+        m_sshContainer->setVisible(draft.allowUse);
+    }
+    syncSshControls();
+}
+
+EntryEditorWidget::SshAgentDraft EntryEditorWidget::sshAgentDraft() const
+{
+    auto draft = m_sshDraft;
+    if (!m_sshEnableCheck) {
+        return draft;
+    }
+    draft.allowUse = m_sshEnableCheck->isChecked();
+    draft.addAtOpen = m_sshAddOnOpenCheck->isChecked();
+    draft.removeAtClose = m_sshRemoveOnCloseCheck->isChecked();
+    draft.confirmUse = m_sshConfirmCheck->isChecked();
+    draft.useLifetime = m_sshLifetimeCheck->isChecked();
+    draft.lifetimeSeconds = m_sshLifetimeSpin->value();
+    draft.selectedType = m_sshFileRadio->isChecked() ? QStringLiteral("file") : QStringLiteral("attachment");
+    draft.attachmentName = m_sshAttachmentCombo->currentText();
+    draft.fileName = m_sshFileEdit->text().trimmed();
+    return draft;
+}
+#endif
+
+void EntryEditorWidget::syncSshControls()
+{
+#ifdef KPXC_FEATURE_SSHAGENT
+    if (!m_sshEnableCheck) {
+        return;
+    }
+    const bool enabled = m_sshEnableCheck->isChecked();
+    m_sshAddOnOpenCheck->setEnabled(enabled);
+    m_sshRemoveOnCloseCheck->setEnabled(enabled);
+    m_sshConfirmCheck->setEnabled(enabled);
+    m_sshLifetimeCheck->setEnabled(enabled);
+    m_sshLifetimeSpin->setEnabled(enabled && m_sshLifetimeCheck->isChecked());
+    m_sshAttachmentRadio->setEnabled(enabled);
+    m_sshFileRadio->setEnabled(enabled);
+    const bool useFile = m_sshFileRadio->isChecked();
+    m_sshAttachmentCombo->setEnabled(enabled && !useFile && m_sshAttachmentCombo->count() > 0);
+    m_sshFileEdit->setEnabled(enabled && useFile);
+    m_sshBrowseButton->setEnabled(enabled && useFile);
+#endif
+}
+
+void EntryEditorWidget::syncSshAttachmentChoices()
+{
+#ifdef KPXC_FEATURE_SSHAGENT
+    if (!m_sshAttachmentCombo) {
+        return;
+    }
+    const QSignalBlocker block(m_sshAttachmentCombo);
+    const QString prevSelection =
+        m_sshAttachmentCombo->currentText().isEmpty() ? m_sshDraft.attachmentName : m_sshAttachmentCombo->currentText();
+    m_sshAttachmentCombo->clear();
+
+    QStringList names;
+    for (const auto& att : m_existingAttachments) {
+        if (!m_stagedAttachmentsRemove.contains(att.key) && att.key != QLatin1String("KeeAgent.settings")
+            && !names.contains(att.key)) {
+            names.append(att.key);
+        }
+    }
+    for (auto it = m_stagedAttachmentsAdd.cbegin(); it != m_stagedAttachmentsAdd.cend(); ++it) {
+        if (it.key() != QLatin1String("KeeAgent.settings") && !names.contains(it.key())) {
+            names.append(it.key());
+        }
+    }
+    m_sshAttachmentCombo->addItems(names);
+    if (!prevSelection.isEmpty()) {
+        const int idx = m_sshAttachmentCombo->findText(prevSelection);
+        if (idx >= 0) {
+            m_sshAttachmentCombo->setCurrentIndex(idx);
+        }
+    }
+    syncSshControls();
+#endif
 }
 
 void EntryEditorWidget::markDirty()

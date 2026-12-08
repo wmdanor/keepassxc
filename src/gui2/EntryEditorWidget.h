@@ -18,6 +18,7 @@
 #ifndef KEEPASSXC_ENTRYEDITORWIDGET_H
 #define KEEPASSXC_ENTRYEDITORWIDGET_H
 
+#include "config-keepassx.h"
 #include "core/VaultSession.h"
 
 #include <QByteArray>
@@ -36,10 +37,12 @@ class QDateTimeEdit;
 class QFormLayout;
 class QLabel;
 class QLineEdit;
+class QListWidget;
 class QPixmap;
 class QPlainTextEdit;
 class QProgressBar;
 class QPushButton;
+class QRadioButton;
 class QScrollArea;
 class QSpinBox;
 class QVBoxLayout;
@@ -49,6 +52,23 @@ class EntryEditorWidget : public QWidget
     Q_OBJECT
 
 public:
+#ifdef KPXC_FEATURE_SSHAGENT
+    struct SshAgentDraft
+    {
+        bool presentOnEntry = false;
+        bool modified = false;
+        bool allowUse = false;
+        bool addAtOpen = false;
+        bool removeAtClose = false;
+        bool confirmUse = false;
+        bool useLifetime = false;
+        int lifetimeSeconds = 0;
+        QString selectedType = QStringLiteral("attachment");
+        QString attachmentName;
+        QString fileName;
+    };
+#endif
+
     EntryEditorWidget(const VaultSession::EntryDetails& details,
                       const QList<VaultSession::GroupItem>& groups,
                       const QStringList& vaultTags,
@@ -73,6 +93,10 @@ public:
     QString currentUrl() const;
     void setSelectedIcon(int iconNumber, const QUuid& iconUuid, const QPixmap& preview, bool markModified = true);
     void addAttachmentData(const QString& name, const QByteArray& data);
+#ifdef KPXC_FEATURE_SSHAGENT
+    void setSshAgentDraft(const SshAgentDraft& draft);
+    SshAgentDraft sshAgentDraft() const;
+#endif
     VaultSession::EntryEdit buildEdit() const;
 
     void focusTitle();
@@ -129,10 +153,20 @@ private:
                 bool initialAutoTypeEnabled,
                 const QString& initialAutoTypeSequence,
                 const QString& effectiveAutoTypeSequence,
+                const QList<VaultSession::AutoTypeAssociationItem>& autoTypeAssociations,
+                bool browserHideEntry,
+                bool browserSkipAutoSubmit,
+                bool browserOnlyHttpAuth,
+                bool browserNotHttpAuth,
+                const QStringList& browserAdditionalUrls,
                 bool autoSave);
     void addStandardRow(QFormLayout* form, const VaultSession::Field& field);
     void rebuildTemplateFields();
     void rebuildAttachmentsUi();
+    void rebuildAutoTypeAssociationsUi();
+    void rebuildBrowserUrlsUi();
+    void syncSshControls();
+    void syncSshAttachmentChoices();
     void updateLoginFieldsVisibility();
     void updatePasswordStrengthDisplay();
     void updateTotpState();
@@ -147,6 +181,8 @@ private:
     bool m_iconChanged = false;
     bool m_expiryChanged = false;
     bool m_autoTypeChanged = false;
+    bool m_autoTypeAssocsChanged = false;
+    bool m_browserChanged = false;
     bool m_hasLoginValues = false;
     int m_iconNumber = 0;
     QUuid m_iconUuid;
@@ -162,6 +198,11 @@ private:
     QHash<QString, QString> m_draftTemplateValues;
     VaultSession::PasswordStrength m_initialStrength;
     QStringList m_initialTags;
+    QList<VaultSession::AutoTypeAssociationItem> m_autoTypeAssociations;
+    QStringList m_browserAdditionalUrls;
+#ifdef KPXC_FEATURE_SSHAGENT
+    SshAgentDraft m_sshDraft;
+#endif
 
     QScrollArea* m_scroll = nullptr;
     QLabel* m_errorLabel = nullptr;
@@ -203,6 +244,43 @@ private:
     QDateTimeEdit* m_expiryDateTime = nullptr;
     QCheckBox* m_autoTypeEnabled = nullptr;
     QLineEdit* m_autoTypeSequence = nullptr;
+    QPushButton* m_autoTypeAssocToggle = nullptr;
+    QWidget* m_autoTypeAssocContainer = nullptr;
+    QListWidget* m_autoTypeAssocList = nullptr;
+    QComboBox* m_autoTypeWindowCombo = nullptr;
+    QLineEdit* m_autoTypeAssocSequenceEdit = nullptr;
+    QPushButton* m_autoTypeAddAssoc = nullptr;
+    QPushButton* m_autoTypeRemoveAssoc = nullptr;
+
+#ifdef KPXC_FEATURE_BROWSER
+    QPushButton* m_browserToggle = nullptr;
+    QWidget* m_browserContainer = nullptr;
+    QCheckBox* m_browserHideCheck = nullptr;
+    QCheckBox* m_browserSkipAutoSubmitCheck = nullptr;
+    QCheckBox* m_browserOnlyHttpAuthCheck = nullptr;
+    QCheckBox* m_browserNotHttpAuthCheck = nullptr;
+    QListWidget* m_browserUrlsList = nullptr;
+    QLineEdit* m_browserUrlInput = nullptr;
+    QPushButton* m_browserAddUrl = nullptr;
+    QPushButton* m_browserRemoveUrl = nullptr;
+#endif
+
+#ifdef KPXC_FEATURE_SSHAGENT
+    QPushButton* m_sshToggle = nullptr;
+    QWidget* m_sshContainer = nullptr;
+    QCheckBox* m_sshEnableCheck = nullptr;
+    QCheckBox* m_sshAddOnOpenCheck = nullptr;
+    QCheckBox* m_sshRemoveOnCloseCheck = nullptr;
+    QCheckBox* m_sshConfirmCheck = nullptr;
+    QCheckBox* m_sshLifetimeCheck = nullptr;
+    QSpinBox* m_sshLifetimeSpin = nullptr;
+    QRadioButton* m_sshAttachmentRadio = nullptr;
+    QComboBox* m_sshAttachmentCombo = nullptr;
+    QRadioButton* m_sshFileRadio = nullptr;
+    QLineEdit* m_sshFileEdit = nullptr;
+    QPushButton* m_sshBrowseButton = nullptr;
+#endif
+
     QLineEdit* m_tagsEdit = nullptr;
     QList<QPushButton*> m_tagButtons;
     CustomFieldsEditor* m_customFields = nullptr;

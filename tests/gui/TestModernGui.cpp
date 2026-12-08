@@ -288,6 +288,7 @@ private slots:
     void testPhase3ShortcutsGeometryAndKeeShare();
     void testBatchSelectionAndPerEntrySshKeyCard();
     void testModernAutoTypeQuickDialog();
+    void testEntryAdvancedEditorsAndPasskeyActions();
 
 private:
     QString createDisposableVault(const QString& filename, QUuid* entryUuid = nullptr);
@@ -2969,6 +2970,172 @@ void TestModernGui::testModernAutoTypeQuickDialog()
         QTRY_COMPARE(QApplication::clipboard()->text(), QStringLiteral("OctoPass!99"));
         QTRY_VERIFY(dlgGuard.isNull());
     }
+}
+
+void TestModernGui::testEntryAdvancedEditorsAndPasskeyActions()
+{
+    QUuid entryId;
+    const auto path = createDisposableVault(QStringLiteral("entry-adv-gui.kdbx"), &entryId);
+
+    m_window->openDatabase(path, QStringLiteral("disposable"));
+    auto* pages = m_window->findChild<QStackedWidget*>();
+    auto* entries = m_window->findChild<QListWidget*>(QStringLiteral("entryList"));
+    QVERIFY(pages && entries);
+    QTRY_COMPARE(pages->currentIndex(), 1);
+    QTRY_VERIFY(entries->count() >= 1);
+    entries->setCurrentRow(0);
+    QTRY_VERIFY(m_window->findChild<QPushButton*>(QStringLiteral("viewEditButton")) != nullptr);
+
+    // 1. Open in-pane editor and configure Auto-Type Associations, Browser Integration, and SSH Agent
+    m_window->findChild<QPushButton*>(QStringLiteral("viewEditButton"))->click();
+    QPointer<EntryEditorWidget> editor = nullptr;
+    QTRY_VERIFY((editor = m_window->findChild<EntryEditorWidget*>()) != nullptr);
+
+    // Auto-Type Window Associations
+    auto* assocToggle = editor->findChild<QPushButton*>(QStringLiteral("editorAutoTypeAssocToggle"));
+    auto* assocContainer = editor->findChild<QWidget*>(QStringLiteral("editorAutoTypeAssocContainer"));
+    auto* winCombo = editor->findChild<QComboBox*>(QStringLiteral("editorAutoTypeWindowCombo"));
+    auto* seqEdit = editor->findChild<QLineEdit*>(QStringLiteral("editorAutoTypeAssocSequenceEdit"));
+    auto* addAssocBtn = editor->findChild<QPushButton*>(QStringLiteral("editorAutoTypeAddAssoc"));
+    auto* assocList = editor->findChild<QListWidget*>(QStringLiteral("editorAutoTypeAssocList"));
+    QVERIFY(assocToggle && assocContainer && winCombo && seqEdit && addAssocBtn && assocList);
+    assocToggle->click();
+    QTRY_VERIFY(assocContainer->isVisible());
+    winCombo->setCurrentText(QStringLiteral("*Firefox*"));
+    seqEdit->setText(QStringLiteral("{USERNAME}{ENTER}"));
+    addAssocBtn->click();
+    QCOMPARE(assocList->count(), 1);
+
+#ifdef KPXC_FEATURE_BROWSER
+    // Browser Integration card
+    auto* browserToggle = editor->findChild<QPushButton*>(QStringLiteral("editorBrowserToggle"));
+    auto* browserContainer = editor->findChild<QWidget*>(QStringLiteral("editorBrowserContainer"));
+    auto* browserHide = editor->findChild<QCheckBox*>(QStringLiteral("editorBrowserHideCheck"));
+    auto* browserSkip = editor->findChild<QCheckBox*>(QStringLiteral("editorBrowserSkipAutoSubmitCheck"));
+    auto* browserNotHttp = editor->findChild<QCheckBox*>(QStringLiteral("editorBrowserNotHttpAuthCheck"));
+    auto* browserUrlInput = editor->findChild<QLineEdit*>(QStringLiteral("editorBrowserUrlInput"));
+    auto* browserAddUrl = editor->findChild<QPushButton*>(QStringLiteral("editorBrowserAddUrl"));
+    auto* browserUrlsList = editor->findChild<QListWidget*>(QStringLiteral("editorBrowserUrlsList"));
+    QVERIFY(browserToggle && browserContainer && browserHide && browserSkip && browserNotHttp && browserUrlInput
+            && browserAddUrl && browserUrlsList);
+    browserToggle->click();
+    QTRY_VERIFY(browserContainer->isVisible());
+    browserHide->setChecked(true);
+    browserSkip->setChecked(true);
+    browserNotHttp->setChecked(true);
+    browserUrlInput->setText(QStringLiteral("https://sso.example.org"));
+    browserAddUrl->click();
+    QCOMPARE(browserUrlsList->count(), 1);
+#endif
+
+#ifdef KPXC_FEATURE_SSHAGENT
+    // SSH Agent card
+    auto* sshToggle = editor->findChild<QPushButton*>(QStringLiteral("editorSshToggle"));
+    auto* sshContainer = editor->findChild<QWidget*>(QStringLiteral("editorSshContainer"));
+    auto* sshEnable = editor->findChild<QCheckBox*>(QStringLiteral("editorSshEnableCheck"));
+    auto* sshAddOpen = editor->findChild<QCheckBox*>(QStringLiteral("editorSshAddOnOpenCheck"));
+    auto* sshFileRadio = editor->findChild<QRadioButton*>(QStringLiteral("editorSshFileRadio"));
+    auto* sshFileEdit = editor->findChild<QLineEdit*>(QStringLiteral("editorSshFileEdit"));
+    QVERIFY(sshToggle && sshContainer && sshEnable && sshAddOpen && sshFileRadio && sshFileEdit);
+    sshToggle->click();
+    QTRY_VERIFY(sshContainer->isVisible());
+    sshEnable->setChecked(true);
+    sshAddOpen->setChecked(true);
+    sshFileRadio->setChecked(true);
+    sshFileEdit->clear();
+    QTest::keyClicks(sshFileEdit, QStringLiteral("/tmp/test_gui_ed25519"));
+#endif
+
+    // Save entry and verify cards in detail view + persistence when re-opening editor
+    auto* saveBtn = editor->findChild<QPushButton*>(QStringLiteral("editorSave"));
+    QVERIFY(saveBtn);
+    saveBtn->click();
+    QTRY_VERIFY(editor.isNull());
+
+#ifdef KPXC_FEATURE_BROWSER
+    auto* additionalUrlsCard = m_window->findChild<QFrame*>(QStringLiteral("detailAdditionalUrlsCard"));
+    QVERIFY(additionalUrlsCard != nullptr);
+    QVERIFY(additionalUrlsCard->findChild<QLabel*>() != nullptr);
+#endif
+#ifdef KPXC_FEATURE_SSHAGENT
+    QTRY_VERIFY(m_window->findChild<QFrame*>(QStringLiteral("detailSshKeyCard")) != nullptr);
+#endif
+
+    // Re-open editor and verify all persisted sections
+    auto* editBtnAgain = m_window->findChild<QPushButton*>(QStringLiteral("viewEditButton"));
+    QVERIFY(editBtnAgain);
+    editBtnAgain->click();
+    QPointer<EntryEditorWidget> editor2 = nullptr;
+    QTRY_VERIFY((editor2 = m_window->findChild<EntryEditorWidget*>()) != nullptr);
+
+    auto* assocList2 = editor2->findChild<QListWidget*>(QStringLiteral("editorAutoTypeAssocList"));
+    QVERIFY(assocList2 && assocList2->count() == 1);
+    QVERIFY(assocList2->item(0)->text().contains(QStringLiteral("*Firefox*")));
+
+#ifdef KPXC_FEATURE_BROWSER
+    auto* browserHide2 = editor2->findChild<QCheckBox*>(QStringLiteral("editorBrowserHideCheck"));
+    auto* browserUrls2 = editor2->findChild<QListWidget*>(QStringLiteral("editorBrowserUrlsList"));
+    QVERIFY(browserHide2 && browserHide2->isChecked());
+    QVERIFY(browserUrls2 && browserUrls2->count() == 1);
+    QCOMPARE(browserUrls2->item(0)->text(), QStringLiteral("https://sso.example.org"));
+#endif
+
+#ifdef KPXC_FEATURE_SSHAGENT
+    auto* sshEnable2 = editor2->findChild<QCheckBox*>(QStringLiteral("editorSshEnableCheck"));
+    auto* sshAddOpen2 = editor2->findChild<QCheckBox*>(QStringLiteral("editorSshAddOnOpenCheck"));
+    auto* sshFileEdit2 = editor2->findChild<QLineEdit*>(QStringLiteral("editorSshFileEdit"));
+    QVERIFY(sshEnable2 && sshEnable2->isChecked());
+    QVERIFY(sshAddOpen2 && sshAddOpen2->isChecked());
+    QVERIFY(sshFileEdit2);
+    QCOMPARE(sshFileEdit2->text(), QStringLiteral("/tmp/test_gui_ed25519"));
+#endif
+
+    QTest::keyClick(editor2, Qt::Key_Escape);
+    QTRY_VERIFY(editor2.isNull());
+
+#ifdef KPXC_FEATURE_BROWSER
+    // 2. Verify Vault menu Import Passkey action exists and Remove Passkey flow works end-to-end
+    auto* importPkAction = m_window->findChild<QAction*>(QStringLiteral("actionImportPasskey"));
+    QVERIFY(importPkAction && importPkAction->isEnabled());
+
+    auto* vaultMenu = m_window->findChild<QMenu*>(QStringLiteral("vaultMenu"));
+    QVERIFY(vaultMenu);
+
+    // Inject passkey attributes on the entry via GuiFrontendHost active database and refresh detail view
+    auto activeDb = GuiFrontendHost::activeHost()->activeDatabase();
+    QVERIFY(!activeDb.isNull());
+    auto* entryObj = activeDb->rootGroup()->findEntryByUuid(entryId);
+    QVERIFY(entryObj != nullptr);
+    entryObj->attributes()->set(EntryAttributes::KPEX_PASSKEY_RELYING_PARTY, QStringLiteral("passkey.example.com"));
+    entryObj->attributes()->set(EntryAttributes::KPEX_PASSKEY_USERNAME, QStringLiteral("bob@example.com"));
+    entryObj->attributes()->set(EntryAttributes::KPEX_PASSKEY_CREDENTIAL_ID, QStringLiteral("cred-gui"), true);
+    entryObj->attributes()->set(EntryAttributes::KPEX_PASSKEY_PRIVATE_KEY_PEM,
+                                QStringLiteral("-----BEGIN PRIVATE KEY-----\nabc\n-----END PRIVATE KEY-----"),
+                                true);
+    entryObj->attributes()->set(EntryAttributes::KPEX_PASSKEY_USER_HANDLE, QStringLiteral("handle-gui"), true);
+
+    entries->setCurrentRow(-1);
+    entries->setCurrentRow(0);
+    QPushButton* removePkBtn = nullptr;
+    QTRY_VERIFY((removePkBtn = m_window->findChild<QPushButton*>(QStringLiteral("viewPasskeyRemoveButton")))
+                != nullptr);
+    QVERIFY(m_window->findChild<QWidget*>(QStringLiteral("detailPasskeyCard")) != nullptr);
+
+    bool removeConfirmed = false;
+    handleNextMessageBox([&removeConfirmed](QMessageBox* box) {
+        removeConfirmed = true;
+        for (auto* button : box->buttons()) {
+            if (box->buttonRole(button) == QMessageBox::YesRole) {
+                button->click();
+                return;
+            }
+        }
+        QFAIL("Expected YesRole button in MessageBox");
+    });
+    removePkBtn->click();
+    QTRY_VERIFY(removeConfirmed);
+    QTRY_VERIFY(m_window->findChild<QWidget*>(QStringLiteral("detailPasskeyCard")) == nullptr);
+#endif
 }
 
 #include "TestModernGui.moc"

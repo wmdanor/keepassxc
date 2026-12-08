@@ -78,10 +78,23 @@ namespace
                || key == Totp::KP2_TOTP_PERIOD;
     }
 
+    const QString BrowserHideEntryKey = QStringLiteral("BrowserHideEntry");
+    const QString BrowserSkipAutoSubmitKey = QStringLiteral("BrowserSkipAutoSubmit");
+    const QString BrowserOnlyHttpAuthKey = QStringLiteral("BrowserOnlyHttpAuth");
+    const QString BrowserNotHttpAuthKey = QStringLiteral("BrowserNotHttpAuth");
+    const QString TrueValue = QStringLiteral("true");
+    const QString FalseValue = QStringLiteral("false");
+
+    bool isAdditionalUrlAttribute(const QString& key)
+    {
+        return !EntryAttributes::isDefaultAttribute(key) && key.contains(EntryAttributes::AdditionalUrlAttribute);
+    }
+
     bool isFieldVisible(const QString& key)
     {
         return !key.startsWith(TemplatePrefix) && !EntryAttributes::isPasskeyAttribute(key)
-               && key != EntryAttributes::RememberCmdExecAttr && !isTotpAttribute(key);
+               && key != EntryAttributes::RememberCmdExecAttr && !isTotpAttribute(key)
+               && !isAdditionalUrlAttribute(key);
     }
 
     bool isMasked(const EntryAttributes* attributes, const QString& key)
@@ -1043,6 +1056,50 @@ namespace
         if (edit.defaultAutoTypeSequence.has_value()) {
             entry.setDefaultAutoTypeSequence(*edit.defaultAutoTypeSequence);
         }
+        if (edit.updateAutoTypeAssociations) {
+            entry.autoTypeAssociations()->clear();
+            for (const auto& assoc : edit.autoTypeAssociations) {
+                const auto window = assoc.window.trimmed();
+                if (!window.isEmpty() || !assoc.sequence.isEmpty()) {
+                    entry.autoTypeAssociations()->add({window, assoc.sequence});
+                }
+            }
+        }
+        if (edit.updateBrowserSettings) {
+            const auto setBrowserFlag = [&](const QString& key, bool value) {
+                auto* cd = entry.customData();
+                if (!cd->hasKey(key) && !value) {
+                    return;
+                }
+                cd->set(key, value ? TrueValue : FalseValue);
+            };
+            setBrowserFlag(BrowserHideEntryKey, edit.browserHideEntry);
+            setBrowserFlag(BrowserSkipAutoSubmitKey, edit.browserSkipAutoSubmit);
+            setBrowserFlag(BrowserOnlyHttpAuthKey, edit.browserOnlyHttpAuth);
+            setBrowserFlag(BrowserNotHttpAuthKey, edit.browserNotHttpAuth);
+
+            for (const auto& attrKey : attributes->customKeys()) {
+                if (isAdditionalUrlAttribute(attrKey) && !attributes->isProtected(attrKey)) {
+                    attributes->remove(attrKey);
+                }
+            }
+            int urlIdx = 0;
+            for (const auto& rawUrl : edit.browserAdditionalUrls) {
+                const auto cleaned = rawUrl.trimmed();
+                if (cleaned.isEmpty()) {
+                    continue;
+                }
+                QString targetKey =
+                    (urlIdx == 0) ? EntryAttributes::AdditionalUrlAttribute
+                                  : QStringLiteral("%1_%2").arg(EntryAttributes::AdditionalUrlAttribute).arg(urlIdx);
+                while (attributes->hasKey(targetKey)) {
+                    ++urlIdx;
+                    targetKey = QStringLiteral("%1_%2").arg(EntryAttributes::AdditionalUrlAttribute).arg(urlIdx);
+                }
+                attributes->set(targetKey, cleaned, false);
+                ++urlIdx;
+            }
+        }
     }
 
     VaultSession::EntryDetails buildEntryDetails(const Database& database,
@@ -1068,6 +1125,23 @@ namespace
             displayGroup ? displayGroup->resolveAutoTypeEnabled() : entry.groupAutoTypeEnabled();
         result.defaultAutoTypeSequence = entry.defaultAutoTypeSequence();
         result.effectiveAutoTypeSequence = entry.effectiveAutoTypeSequence();
+        for (const auto& assoc : entry.autoTypeAssociations()->getAll()) {
+            result.autoTypeAssociations.append({assoc.window, assoc.sequence});
+        }
+        if (const auto* customData = entry.customData()) {
+            result.browserHideEntry = (customData->value(BrowserHideEntryKey) == TrueValue);
+            result.browserSkipAutoSubmit = (customData->value(BrowserSkipAutoSubmitKey) == TrueValue);
+            result.browserOnlyHttpAuth = (customData->value(BrowserOnlyHttpAuthKey) == TrueValue);
+            result.browserNotHttpAuth = (customData->value(BrowserNotHttpAuthKey) == TrueValue);
+        }
+        for (const auto& key : entry.attributes()->customKeys()) {
+            if (isAdditionalUrlAttribute(key) && !entry.attributes()->isProtected(key)) {
+                const auto val = entry.attributes()->value(key);
+                if (!val.isEmpty()) {
+                    result.browserAdditionalUrls.append(val);
+                }
+            }
+        }
         result.tags = entry.tagList();
         if (computeStrength) {
             result.passwordStrength = VaultSession::evaluatePassword(effectiveEntryPassword(entry));
@@ -2583,6 +2657,20 @@ bool VaultSession::anyEntryHasReferences(const QList<QUuid>& entryIds) const
         }
     }
     return false;
+}
+
+bool VaultSession::removePasskey(const QUuid& entryId, QString* error)
+{
+    auto* entry = canEdit() && !m_busy ? m_database->rootGroup()->findEntryByUuid(entryId) : nullptr;
+    if (!entry || !entry->hasPasskey()) {
+        setError(error, tr("No passkey is attached to this entry."));
+        return false;
+    }
+    entry->beginUpdate();
+    entry->removePasskey();
+    entry->endUpdate();
+    m_database->markAsModified();
+    return true;
 }
 
 bool VaultSession::save(QString* error)

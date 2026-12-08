@@ -804,6 +804,10 @@ void ModernWindow::buildVaultMenu()
     m_newDatabaseAction->setObjectName(QStringLiteral("actionNewDatabase"));
     m_importAction = m_vaultMenu->addAction(tr("Import…"), this, &ModernWindow::importDatabase);
     m_importAction->setObjectName(QStringLiteral("actionImportDatabase"));
+#ifdef KPXC_FEATURE_BROWSER
+    m_importPasskeyAction = m_vaultMenu->addAction(tr("Import Passkey…"), this, [this] { importPasskeyInteractive(); });
+    m_importPasskeyAction->setObjectName(QStringLiteral("actionImportPasskey"));
+#endif
 
     m_vaultMenu->addSeparator();
     m_saveAsAction = m_vaultMenu->addAction(tr("Save database as…"), this, &ModernWindow::saveAs);
@@ -1627,6 +1631,11 @@ void ModernWindow::updateActionIcons()
     if (m_importAction) {
         m_importAction->setIcon(icons()->icon(QStringLiteral("document-import")));
     }
+#ifdef KPXC_FEATURE_BROWSER
+    if (m_importPasskeyAction) {
+        m_importPasskeyAction->setIcon(icons()->icon(QStringLiteral("document-import")));
+    }
+#endif
     if (m_saveAsAction) {
         m_saveAsAction->setIcon(icons()->icon(QStringLiteral("document-save")));
     }
@@ -3645,6 +3654,11 @@ void ModernWindow::updateSession(bool unlocked)
     if (m_saveAsAction) {
         m_saveAsAction->setEnabled(unlocked && m_session.canEdit() && !m_session.isBusy());
     }
+#ifdef KPXC_FEATURE_BROWSER
+    if (m_importPasskeyAction) {
+        m_importPasskeyAction->setEnabled(unlocked && m_session.canEdit() && !m_session.isBusy());
+    }
+#endif
     if (m_dbSettingsAction) {
         m_dbSettingsAction->setEnabled(unlocked && m_session.canEdit());
     }
@@ -4043,6 +4057,20 @@ void ModernWindow::updateDetail()
             auto* restoreAction = moreMenu->addAction(icons()->icon(QStringLiteral("entry-restore")), tr("Restore"));
             connect(restoreAction, &QAction::triggered, this, [this, id] { restoreEntry(id); });
         }
+#ifdef KPXC_FEATURE_BROWSER
+        auto* importPasskeyAction =
+            moreMenu->addAction(icons()->icon(QStringLiteral("document-import")), tr("Import Passkey…"));
+        importPasskeyAction->setObjectName(QStringLiteral("actionEntryImportPasskey"));
+        importPasskeyAction->setEnabled(editable && !details.recycled);
+        connect(importPasskeyAction, &QAction::triggered, this, [this, id] { importPasskeyInteractive(id); });
+        if (details.passkey.present) {
+            auto* removePasskeyAction =
+                moreMenu->addAction(icons()->icon(QStringLiteral("entry-delete")), tr("Remove Passkey…"));
+            removePasskeyAction->setObjectName(QStringLiteral("actionEntryRemovePasskey"));
+            removePasskeyAction->setEnabled(editable && !details.recycled);
+            connect(removePasskeyAction, &QAction::triggered, this, [this, id] { removePasskeyInteractive(id); });
+        }
+#endif
         moreMenu->addSeparator();
         const bool permanent = details.recycled || !m_session.recycleBinEnabled();
         auto* deleteAction =
@@ -4559,6 +4587,44 @@ void ModernWindow::updateDetail()
             layout->addWidget(customCard);
         }
 
+#ifdef KPXC_FEATURE_BROWSER
+        if (!details.browserAdditionalUrls.isEmpty()) {
+            auto* additionalUrlsCard = new QFrame(panel);
+            additionalUrlsCard->setObjectName(QStringLiteral("detailAdditionalUrlsCard"));
+            additionalUrlsCard->setProperty("class", QStringLiteral("fieldCard"));
+            auto* auLayout = new QVBoxLayout(additionalUrlsCard);
+            auLayout->setContentsMargins(0, 0, 0, 0);
+            auLayout->setSpacing(0);
+
+            auto* auHeader = new QHBoxLayout;
+            auHeader->setContentsMargins(14, 10, 14, 10);
+            auHeader->addWidget(label(tr("ADDITIONAL URLS"), additionalUrlsCard, QStringLiteral("sectionHeader")), 1);
+            auLayout->addLayout(auHeader);
+
+            for (const auto& extraUrl : details.browserAdditionalUrls) {
+                auLayout->addWidget(makeDivider(additionalUrlsCard));
+                auto* row = new QHBoxLayout;
+                row->setContentsMargins(14, 10, 14, 10);
+                row->setSpacing(6);
+
+                auto* urlLabel = wrapLabel(extraUrl, additionalUrlsCard, QStringLiteral("fieldValue"));
+                urlLabel->setTextInteractionFlags(Qt::TextSelectableByMouse);
+                row->addWidget(urlLabel, 1);
+
+                auto* copyBtn = new QPushButton(tr("Copy"), additionalUrlsCard);
+                copyBtn->setProperty("role", QStringLiteral("subtleAction"));
+                copyBtn->setIcon(icons()->icon(QStringLiteral("clipboard-text")));
+                row->addWidget(copyBtn, 0, Qt::AlignVCenter);
+                connect(copyBtn, &QPushButton::clicked, this, [this, extraUrl] {
+                    copySecretToClipboard(extraUrl, tr("Copied URL."));
+                });
+
+                auLayout->addLayout(row);
+            }
+            layout->addWidget(additionalUrlsCard);
+        }
+#endif
+
         // Passkey card (read-only metadata; never displays private key material)
         if (details.passkey.present) {
             auto* passkeyFrame = new QFrame(panel);
@@ -4576,6 +4642,14 @@ void ModernWindow::updateDetail()
             auto* pkHeader = new QHBoxLayout;
             pkHeader->setContentsMargins(14, 10, 14, 10);
             pkHeader->addWidget(label(tr("PASSKEY"), passkeyCard, QStringLiteral("sectionHeader")), 1);
+#ifdef KPXC_FEATURE_BROWSER
+            auto* removePasskeyBtn = new QPushButton(tr("Remove"), passkeyCard);
+            removePasskeyBtn->setObjectName(QStringLiteral("viewPasskeyRemoveButton"));
+            removePasskeyBtn->setProperty("role", QStringLiteral("subtleAction"));
+            removePasskeyBtn->setEnabled(editable && !details.recycled);
+            pkHeader->addWidget(removePasskeyBtn);
+            connect(removePasskeyBtn, &QPushButton::clicked, this, [this, id] { removePasskeyInteractive(id); });
+#endif
             pkLayout->addLayout(pkHeader);
 
             const auto addPasskeyRow =
@@ -5044,6 +5118,23 @@ void ModernWindow::startEditEntry(const QUuid& id, bool focusCustomFields)
                             details.iconUuid,
                             resolveIcon(details.iconNumber, details.iconUuid, false, IconSize::Large),
                             false);
+#ifdef KPXC_FEATURE_SSHAGENT
+    if (const auto* rawEntry = m_session.legacyEntry(id)) {
+        KeeAgentSettings ssh;
+        ssh.fromEntry(rawEntry);
+        EntryEditorWidget::SshAgentDraft draft;
+        draft.allowUse = ssh.allowUseOfSshKey();
+        draft.addAtOpen = ssh.addAtDatabaseOpen();
+        draft.removeAtClose = ssh.removeAtDatabaseClose();
+        draft.confirmUse = ssh.useConfirmConstraintWhenAdding();
+        draft.useLifetime = ssh.useLifetimeConstraintWhenAdding();
+        draft.lifetimeSeconds = ssh.lifetimeConstraintDuration() > 0 ? ssh.lifetimeConstraintDuration() : 600;
+        draft.selectedType = ssh.selectedType().isEmpty() ? QStringLiteral("attachment") : ssh.selectedType();
+        draft.attachmentName = ssh.attachmentName();
+        draft.fileName = ssh.fileName();
+        editor->setSshAgentDraft(draft);
+    }
+#endif
     connect(editor, &EntryEditorWidget::saveRequested, this, &ModernWindow::commitEdit);
     connect(editor, &EntryEditorWidget::cancelRequested, this, [this] { cancelEdit(false); });
     connect(editor, &EntryEditorWidget::iconPickRequested, this, &ModernWindow::openEditorIconPicker);
@@ -5089,6 +5180,38 @@ bool ModernWindow::commitEdit()
         }
     }
 
+#ifdef KPXC_FEATURE_SSHAGENT
+    const auto sshDraft = m_editor->sshAgentDraft();
+    const auto applySshDraft = [&](const QUuid& targetEntryId) {
+        if (!sshDraft.modified || targetEntryId.isNull()) {
+            return;
+        }
+        auto* rawEntry = m_session.legacyEntry(targetEntryId);
+        if (!rawEntry) {
+            return;
+        }
+        KeeAgentSettings ssh;
+        ssh.fromEntry(rawEntry);
+        if (!sshDraft.allowUse) {
+            ssh.reset();
+        } else {
+            ssh.setAllowUseOfSshKey(true);
+            ssh.setAddAtDatabaseOpen(sshDraft.addAtOpen);
+            ssh.setRemoveAtDatabaseClose(sshDraft.removeAtClose);
+            ssh.setUseConfirmConstraintWhenAdding(sshDraft.confirmUse);
+            ssh.setUseLifetimeConstraintWhenAdding(sshDraft.useLifetime);
+            ssh.setLifetimeConstraintDuration(sshDraft.lifetimeSeconds > 0 ? sshDraft.lifetimeSeconds : 600);
+            ssh.setSelectedType(sshDraft.selectedType.isEmpty() ? QStringLiteral("attachment") : sshDraft.selectedType);
+            ssh.setAttachmentName(sshDraft.attachmentName);
+            ssh.setFileName(sshDraft.fileName);
+        }
+        ssh.toEntry(rawEntry);
+        if (auto db = m_session.legacyDatabase()) {
+            db->markAsModified();
+        }
+    };
+#endif
+
     QString error;
     if (m_editor->isNewEntry()) {
         const auto targetGroup =
@@ -5098,6 +5221,9 @@ bool ModernWindow::commitEdit()
             m_editor->setError(error);
             return false;
         }
+#ifdef KPXC_FEATURE_SSHAGENT
+        applySshDraft(createdId);
+#endif
         cancelEdit(true);
         if (m_activeSmartFilter != VaultSession::SmartFilter::AllItems
             && (m_activeSmartFilter != VaultSession::SmartFilter::None || m_currentGroupId != targetGroup)) {
@@ -5128,6 +5254,9 @@ bool ModernWindow::commitEdit()
         m_editor->setError(error);
         return false;
     }
+#ifdef KPXC_FEATURE_SSHAGENT
+    applySshDraft(editedId);
+#endif
     cancelEdit(true);
     refreshGroups();
     updateEntries(editedId);
@@ -5199,6 +5328,56 @@ void ModernWindow::duplicateEntry(const QUuid& id)
         scheduleAutoSave();
     }
 }
+
+#ifdef KPXC_FEATURE_BROWSER
+void ModernWindow::importPasskeyInteractive(const QUuid& entryId)
+{
+    if (!m_session.isUnlocked() || !m_session.canEdit() || m_session.isBusy() || !confirmDiscardDraft()) {
+        return;
+    }
+
+    auto* targetEntry = entryId.isNull() ? nullptr : m_session.legacyEntry(entryId);
+    ClassicBridge::importPasskey(this, m_session.legacyDatabase(), targetEntry);
+    refreshGroups();
+    updateEntries(entryId);
+    updateDetail();
+    updateSaveAction();
+    if (auto db = m_session.legacyDatabase();
+        db && db->isModified() && config()->get(Config::AutoSaveAfterEveryChange).toBool()) {
+        scheduleAutoSave();
+    }
+}
+
+void ModernWindow::removePasskeyInteractive(const QUuid& entryId)
+{
+    if (!m_session.isUnlocked() || !m_session.canEdit() || m_session.isBusy() || entryId.isNull()
+        || !confirmDiscardDraft()) {
+        return;
+    }
+
+    const auto answer = MessageBox::question(this,
+                                             tr("Remove Passkey"),
+                                             tr("Remove the passkey stored in this entry?"),
+                                             MessageBox::Yes | MessageBox::No,
+                                             MessageBox::No);
+    if (answer != MessageBox::Yes) {
+        return;
+    }
+
+    QString error;
+    if (!m_session.removePasskey(entryId, &error)) {
+        statusBar()->showMessage(error, 5000);
+        return;
+    }
+    updateEntries(entryId);
+    updateDetail();
+    updateSaveAction();
+    statusBar()->showMessage(tr("Passkey removed."), 3000);
+    if (config()->get(Config::AutoSaveAfterEveryChange).toBool()) {
+        scheduleAutoSave();
+    }
+}
+#endif
 
 void ModernWindow::restoreEntry(const QUuid& id)
 {
@@ -5674,6 +5853,21 @@ void ModernWindow::showEntryContextMenu(const QPoint& pos)
     if (editable && !details.recycled) {
         populateMoveEntryMenu(moveMenu, id, details.groupId);
     }
+
+#ifdef KPXC_FEATURE_BROWSER
+    auto* importPasskeyAction =
+        menu->addAction(icons()->icon(QStringLiteral("document-import")), tr("Import Passkey…"));
+    importPasskeyAction->setObjectName(QStringLiteral("actionEntryImportPasskey"));
+    importPasskeyAction->setEnabled(editable && !details.recycled);
+    connect(importPasskeyAction, &QAction::triggered, this, [this, id] { importPasskeyInteractive(id); });
+    if (details.passkey.present) {
+        auto* removePasskeyAction =
+            menu->addAction(icons()->icon(QStringLiteral("entry-delete")), tr("Remove Passkey…"));
+        removePasskeyAction->setObjectName(QStringLiteral("actionEntryRemovePasskey"));
+        removePasskeyAction->setEnabled(editable && !details.recycled);
+        connect(removePasskeyAction, &QAction::triggered, this, [this, id] { removePasskeyInteractive(id); });
+    }
+#endif
 
     if (details.recycled) {
         auto* restoreAction = menu->addAction(icons()->icon(QStringLiteral("entry-restore")), tr("Restore"));
