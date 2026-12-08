@@ -420,13 +420,14 @@ namespace ClassicBridge
 
         if (!params->downloadCommand.isEmpty()) {
             if (onProgress) {
-                onProgress(QObject::tr("Downloading '%1'…").arg(params->name));
+                onProgress(QObject::tr("Downloading…"));
             }
             const auto dl = remoteHandler.download(params);
             if (!dl.success) {
                 result.errorMessage = dl.errorMessage;
                 return result;
             }
+            result.downloaded = true;
             tempFilePath = dl.filePath;
 
             QString openError;
@@ -442,13 +443,14 @@ namespace ClassicBridge
             remoteDb->markAsTemporaryDatabase();
 
             if (onProgress) {
-                onProgress(QObject::tr("Merging changes…"));
+                onProgress(QObject::tr("Merging…"));
             }
             Merger localToRemote(db.data(), remoteDb.data());
             Merger remoteToLocal(remoteDb.data(), db.data());
             const auto remoteChanges = localToRemote.merge();
             const auto localChanges = remoteToLocal.merge();
             result.localChanged = !localChanges.isEmpty();
+            result.remoteChanged = !remoteChanges.isEmpty();
 
             if (!localChanges.isEmpty() || !remoteChanges.isEmpty() || db->isModified()) {
                 QString saveError;
@@ -480,12 +482,16 @@ namespace ClassicBridge
 
         if (!params->uploadCommand.isEmpty()) {
             if (onProgress) {
-                onProgress(QObject::tr("Uploading '%1'…").arg(params->name));
+                onProgress(QObject::tr("Uploading…"));
             }
             const auto ul = remoteHandler.upload(uploadPath, params);
             if (!ul.success) {
                 result.errorMessage = ul.errorMessage;
                 return result;
+            }
+            result.uploaded = true;
+            if (!result.downloaded) {
+                result.remoteChanged = true;
             }
         }
 

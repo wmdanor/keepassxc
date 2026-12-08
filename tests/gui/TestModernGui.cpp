@@ -283,6 +283,7 @@ private slots:
     void testClassicBridgeSettingsDatabaseSettingsAndReports();
     void testInterfaceAndThemeSwitcher();
     void testSyncButtonRemoteSyncAndMerge();
+    void testRemoteSyncStatusPersistenceAndBanner();
     void testCreditCardEmptyFieldsAndTemplates();
     void testGroupManagementAndMoveEntry();
     void testAttachmentsAndHistory();
@@ -1004,6 +1005,8 @@ void TestModernGui::testInterfaceAndThemeSwitcher()
 
 void TestModernGui::testSyncButtonRemoteSyncAndMerge()
 {
+    config()->remove(Config::GUI_RemoteSyncState);
+    config()->sync();
     const auto localPath = m_dir.filePath(QStringLiteral("sync-local.kdbx"));
     const auto remoteSourcePath = m_dir.filePath(QStringLiteral("sync-remote.kdbx"));
     const auto remoteUploadedPath = m_dir.filePath(QStringLiteral("sync-uploaded.kdbx"));
@@ -1062,6 +1065,8 @@ void TestModernGui::testSyncButtonRemoteSyncAndMerge()
     const auto resetRemoteHook = qScopeGuard([] {
         RemoteHandler::setRemoteProcessFunc(
             [](QObject* parent) { return QScopedPointer<RemoteProcess>(new RemoteProcess(parent)); });
+        config()->remove(Config::GUI_RemoteSyncState);
+        config()->sync();
     });
     RemoteHandler::setRemoteProcessFunc([remoteSourcePath, remoteUploadedPath](QObject* parent) {
         return QScopedPointer<RemoteProcess>(new FakeRemoteProcess(parent, remoteSourcePath, remoteUploadedPath));
@@ -3949,6 +3954,202 @@ void TestModernGui::testAutoTypeQuickDialogRecentStatePersistence()
 
     AutoTypeQuickDialog::clearRecentState();
     QApplication::clipboard()->clear();
+}
+
+void TestModernGui::testRemoteSyncStatusPersistenceAndBanner()
+{
+    ClockResetGuard clockGuard;
+    auto* clock = new MockClock(QDateTime(QDate(2026, 6, 1), QTime(12, 0, 0), Qt::UTC));
+    MockClock::setup(clock);
+
+    const bool oldAutoSave = config()->get(Config::AutoSaveAfterEveryChange).toBool();
+    config()->set(Config::AutoSaveAfterEveryChange, false);
+    config()->remove(Config::GUI_RemoteSyncState);
+    config()->sync();
+
+    const auto localPath = m_dir.filePath(QStringLiteral("sync-ux-local.kdbx"));
+    const auto remoteSourcePath = m_dir.filePath(QStringLiteral("sync-ux-remote.kdbx"));
+    const auto remoteUploadedPath = m_dir.filePath(QStringLiteral("sync-ux-uploaded.kdbx"));
+
+    {
+        Database remoteDb;
+        QVERIFY(remoteDb.setKey(m_key));
+        auto* entry = new Entry;
+        entry->setUuid(QUuid::createUuid());
+        entry->setTitle(QStringLiteral("Remote Entry"));
+        entry->setUsername(QStringLiteral("remote-user"));
+        entry->setGroup(remoteDb.rootGroup());
+        QString err;
+        QVERIFY2(remoteDb.saveAs(remoteSourcePath, Database::Atomic, {}, &err), qPrintable(err));
+    }
+
+    {
+        auto localDb = QSharedPointer<Database>::create();
+        QVERIFY(localDb->setKey(m_key));
+        auto* entry = new Entry;
+        entry->setUuid(QUuid::createUuid());
+        entry->setTitle(QStringLiteral("Local Entry"));
+        entry->setUsername(QStringLiteral("local-user"));
+        entry->setGroup(localDb->rootGroup());
+
+        RemoteSettings remoteSettings(localDb);
+        auto* params = new RemoteParams;
+        params->name = QStringLiteral("Cloud");
+        params->downloadCommand = QStringLiteral("mock-download");
+        params->downloadTimeoutMsec = 5000;
+        params->uploadCommand = QStringLiteral("mock-upload");
+        params->uploadTimeoutMsec = 5000;
+        remoteSettings.addRemoteParams(params);
+        remoteSettings.saveSettings();
+
+        QString err;
+        QVERIFY2(localDb->saveAs(localPath, Database::Atomic, {}, &err), qPrintable(err));
+        qDeleteAll(remoteSettings.getAllRemoteParams());
+    }
+
+    bool failUpload = false;
+    const auto cleanupGuard = qScopeGuard([oldAutoSave] {
+        RemoteHandler::setRemoteProcessFunc(
+            [](QObject* parent) { return QScopedPointer<RemoteProcess>(new RemoteProcess(parent)); });
+        config()->set(Config::AutoSaveAfterEveryChange, oldAutoSave);
+        config()->remove(Config::GUI_RemoteSyncState);
+        config()->sync();
+    });
+    RemoteHandler::setRemoteProcessFunc([&failUpload, remoteSourcePath, remoteUploadedPath](QObject* parent) {
+        return QScopedPointer<RemoteProcess>(
+            new FakeRemoteProcess(parent, remoteSourcePath, failUpload ? QString() : remoteUploadedPath));
+    });
+
+    auto* syncButton = m_window->findChild<QPushButton*>(QStringLiteral("syncButton"));
+    auto* saveButton = m_window->findChild<QPushButton*>(QStringLiteral("saveButton"));
+    auto* banner = m_window->findChild<QFrame*>(QStringLiteral("syncStatusBanner"));
+    auto* bannerTitle = m_window->findChild<QLabel*>(QStringLiteral("syncBannerTitle"));
+    auto* bannerDetail = m_window->findChild<QLabel*>(QStringLiteral("syncBannerDetail"));
+    auto* retryBtn = m_window->findChild<QPushButton*>(QStringLiteral("syncBannerRetryButton"));
+    auto* detailsBtn = m_window->findChild<QPushButton*>(QStringLiteral("syncBannerDetailsButton"));
+    auto* dismissBtn = m_window->findChild<QPushButton*>(QStringLiteral("syncBannerDismissButton"));
+    QVERIFY(syncButton && syncButton->menu() && saveButton && banner && bannerTitle && bannerDetail && retryBtn
+            && detailsBtn && dismissBtn);
+
+    // 1. Open vault with remote profile -> Never synced
+    m_window->openDatabase(localPath, QStringLiteral("disposable"));
+    auto* pages = m_window->findChild<QStackedWidget*>();
+    QVERIFY(pages);
+    QTRY_COMPARE(pages->currentIndex(), 1);
+    QVERIFY(syncButton->isEnabled());
+    QCOMPARE(syncButton->property("syncState").toString(), QStringLiteral("never"));
+    QVERIFY(syncButton->text().contains(QStringLiteral("Not synced")));
+    QVERIFY(!banner->isVisible());
+
+    auto* syncMenu = syncButton->menu();
+    QMetaObject::invokeMethod(syncMenu, "aboutToShow", Qt::DirectConnection);
+    auto* card = syncMenu->findChild<QFrame*>(QStringLiteral("syncStatusCard"));
+    auto* cardState = syncMenu->findChild<QLabel*>(QStringLiteral("syncCardStateLabel"));
+    auto* cardLastSync = syncMenu->findChild<QLabel*>(QStringLiteral("syncCardLastSync"));
+    auto* cardBadge = syncMenu->findChild<QLabel*>(QStringLiteral("syncCardProfileBadge"));
+    auto* cloudAction = syncMenu->findChild<QAction*>(QStringLiteral("actionRemoteSync_Cloud"));
+    QVERIFY(card && cardState && cardLastSync && cardBadge && cloudAction);
+    QCOMPARE(cardBadge->text(), QStringLiteral("Cloud"));
+    QVERIFY(cardLastSync->text().contains(QStringLiteral("Never")));
+    QVERIFY(cloudAction->text().contains(QStringLiteral("Never synced")));
+
+    // 2. Execute sync -> Synced just now + top success banner
+    cloudAction->trigger();
+    QApplication::processEvents();
+    QTRY_COMPARE(syncButton->property("syncState").toString(), QStringLiteral("synced"));
+    QVERIFY(syncButton->text().contains(QStringLiteral("just now")));
+    QVERIFY(banner->isVisible());
+    QCOMPARE(banner->property("bannerState").toString(), QStringLiteral("success"));
+    QVERIFY(bannerTitle->text().contains(QStringLiteral("Cloud")));
+    QVERIFY(bannerDetail->text().contains(QStringLiteral("Today")));
+
+    // 3. Advance clock by 5 minutes + trigger age refresh -> "Synced · 5m ago"
+    clock->advanceSecond(305);
+    QMetaObject::invokeMethod(m_window.get(), "updateSyncUi", Qt::DirectConnection);
+    QCOMPARE(syncButton->property("syncState").toString(), QStringLiteral("synced"));
+    QVERIFY(syncButton->text().contains(QStringLiteral("5m ago")));
+
+    // 4. Edit an entry without saving -> Local pending · 5m ago
+    auto* entries = m_window->findChild<QListWidget*>(QStringLiteral("entryList"));
+    QVERIFY(entries && entries->count() >= 2);
+    entries->setCurrentRow(0);
+    auto* editBtn = m_window->findChild<QPushButton*>(QStringLiteral("viewEditButton"));
+    QVERIFY(editBtn);
+    editBtn->click();
+    auto* editor = m_window->findChild<EntryEditorWidget*>();
+    QVERIFY(editor);
+    auto* userEdit = editor->findChild<QLineEdit*>(QStringLiteral("editorUsername"));
+    auto* editorSave = editor->findChild<QPushButton*>(QStringLiteral("editorSave"));
+    QVERIFY(userEdit && editorSave);
+    userEdit->setFocus();
+    userEdit->selectAll();
+    QTest::keyClicks(userEdit, QStringLiteral("edited-user"));
+    editorSave->click();
+    QTRY_VERIFY(m_window->findChild<EntryEditorWidget*>() == nullptr);
+
+    QTRY_VERIFY(saveButton->isEnabled());
+    QCOMPARE(syncButton->property("syncState").toString(), QStringLiteral("pending"));
+    QVERIFY(syncButton->text().contains(QStringLiteral("Local pending")));
+    QVERIFY(syncButton->text().contains(QStringLiteral("5m ago")));
+
+    // 5. Save database locally -> must REMAIN Local pending (SHA-256 differs from synced baseline!)
+    saveButton->click();
+    QTRY_VERIFY(!saveButton->isEnabled());
+    QCOMPARE(syncButton->property("syncState").toString(), QStringLiteral("pending"));
+    QVERIFY(syncButton->text().contains(QStringLiteral("Local pending")));
+
+    QMetaObject::invokeMethod(syncMenu, "aboutToShow", Qt::DirectConnection);
+    auto* cardDetail = syncMenu->findChild<QLabel*>(QStringLiteral("syncCardDetail"));
+    cloudAction = syncMenu->findChild<QAction*>(QStringLiteral("actionRemoteSync_Cloud"));
+    QVERIFY(cardDetail && cloudAction);
+    QVERIFY(cardDetail->text().contains(QStringLiteral("Saved local changes")));
+    QVERIFY(cloudAction->text().contains(QStringLiteral("Local pending (5m ago)")));
+
+    // 6. Lock and reopen database -> persisted last sync & Local pending survive lock/reopen
+    lockWindow();
+    QVERIFY(!banner->isVisible());
+    QCOMPARE(syncButton->property("syncState").toString(), QStringLiteral("none"));
+
+    m_window->openDatabase(localPath, QStringLiteral("disposable"));
+    QTRY_COMPARE(pages->currentIndex(), 1);
+    QCOMPARE(syncButton->property("syncState").toString(), QStringLiteral("pending"));
+    QVERIFY(syncButton->text().contains(QStringLiteral("Local pending")));
+    QVERIFY(syncButton->text().contains(QStringLiteral("5m ago")));
+
+    // 7. Re-sync -> Synced · just now
+    QMetaObject::invokeMethod(syncMenu, "aboutToShow", Qt::DirectConnection);
+    cloudAction = syncMenu->findChild<QAction*>(QStringLiteral("actionRemoteSync_Cloud"));
+    QVERIFY(cloudAction);
+    cloudAction->trigger();
+    QApplication::processEvents();
+    QTRY_COMPARE(syncButton->property("syncState").toString(), QStringLiteral("synced"));
+    QVERIFY(syncButton->text().contains(QStringLiteral("just now")));
+
+    // 8. Upload failure -> Error state + persistent top banner + Retry recovery
+    failUpload = true;
+    QMetaObject::invokeMethod(syncMenu, "aboutToShow", Qt::DirectConnection);
+    cloudAction = syncMenu->findChild<QAction*>(QStringLiteral("actionRemoteSync_Cloud"));
+    QVERIFY(cloudAction);
+    cloudAction->trigger();
+    QApplication::processEvents();
+
+    QTRY_COMPARE(syncButton->property("syncState").toString(), QStringLiteral("error"));
+    QCOMPARE(syncButton->text(), QStringLiteral("Sync failed"));
+    QVERIFY(banner->isVisible());
+    QCOMPARE(banner->property("bannerState").toString(), QStringLiteral("error"));
+    QVERIFY(retryBtn->isVisible());
+    QVERIFY(dismissBtn->isVisible());
+    QVERIFY(detailsBtn->isVisible());
+
+    failUpload = false;
+    retryBtn->click();
+    QApplication::processEvents();
+    QTRY_COMPARE(syncButton->property("syncState").toString(), QStringLiteral("synced"));
+    QVERIFY(syncButton->text().contains(QStringLiteral("just now")));
+    QCOMPARE(banner->property("bannerState").toString(), QStringLiteral("success"));
+
+    dismissBtn->click();
+    QTRY_VERIFY(!banner->isVisible());
 }
 
 #include "TestModernGui.moc"

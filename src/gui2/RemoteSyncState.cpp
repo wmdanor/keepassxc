@@ -1,0 +1,254 @@
+/*
+ *  Copyright (C) 2026 KeePassXC Team <team@keepassxc.org>
+ *
+ *  This program is free software: you can redistribute it and/or modify
+ *  it under the terms of the GNU General Public License as published by
+ *  the Free Software Foundation, either version 2 or (at your option)
+ *  version 3 of the License.
+ *
+ *  This program is distributed in the hope that it will be useful,
+ *  but WITHOUT ANY WARRANTY; without even the implied warranty of
+ *  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ *  GNU General Public License for more details.
+ *
+ *  You should have received a copy of the GNU General Public License
+ *  along with this program.  If not, see <http://www.gnu.org/licenses/>.
+ */
+
+#include "RemoteSyncState.h"
+
+#include "core/Config.h"
+
+#include <QCoreApplication>
+#include <QCryptographicHash>
+#include <QDate>
+#include <QDateTime>
+#include <QFile>
+#include <QFileInfo>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QLocale>
+#include <QPair>
+
+#include <algorithm>
+#include <vector>
+
+namespace
+{
+    constexpr int MaxStoredDatabaseKeys = 32;
+
+    inline QString syncTr(const char* text)
+    {
+        return QCoreApplication::translate("RemoteSyncState", text);
+    }
+
+    qint64 maxTimestampForDatabaseObject(const QJsonObject& dbObj)
+    {
+        qint64 newest = 0;
+        const QJsonObject profilesObj = dbObj.value(QStringLiteral("profiles")).toObject();
+        for (auto it = profilesObj.constBegin(); it != profilesObj.constEnd(); ++it) {
+            const qint64 ts = it.value().toObject().value(QStringLiteral("lastSync")).toInteger(0);
+            newest = std::max(newest, ts);
+        }
+        return newest;
+    }
+} // namespace
+
+namespace RemoteSyncState
+{
+    QString normalizeDatabaseKey(const QString& filePath)
+    {
+        const QString trimmed = filePath.trimmed();
+        if (trimmed.isEmpty()) {
+            return {};
+        }
+        const QFileInfo fi(trimmed);
+        const QString canonical = fi.canonicalFilePath();
+        return canonical.isEmpty() ? fi.absoluteFilePath() : canonical;
+    }
+
+    QString computeFileSha256(const QString& filePath)
+    {
+        if (filePath.isEmpty()) {
+            return {};
+        }
+        QFile file(filePath);
+        if (!file.open(QIODevice::ReadOnly)) {
+            return {};
+        }
+        QCryptographicHash hash(QCryptographicHash::Sha256);
+        if (!hash.addData(&file)) {
+            return {};
+        }
+        return QString::fromLatin1(hash.result().toHex());
+    }
+
+    DatabaseRecord loadForDatabase(const QString& filePath)
+    {
+        DatabaseRecord record;
+        const QString dbKey = normalizeDatabaseKey(filePath);
+        if (dbKey.isEmpty() || !config()) {
+            return record;
+        }
+
+        const QString raw = config()->get(Config::GUI_RemoteSyncState).toString();
+        if (raw.isEmpty()) {
+            return record;
+        }
+
+        const QJsonDocument doc = QJsonDocument::fromJson(raw.toUtf8());
+        if (!doc.isObject()) {
+            return record;
+        }
+
+        const QJsonObject dbObj = doc.object().value(dbKey).toObject();
+        if (dbObj.isEmpty()) {
+            return record;
+        }
+
+        record.lastProfile = dbObj.value(QStringLiteral("lastProfile")).toString();
+        const QJsonObject profilesObj = dbObj.value(QStringLiteral("profiles")).toObject();
+        for (auto it = profilesObj.constBegin(); it != profilesObj.constEnd(); ++it) {
+            const QJsonObject pObj = it.value().toObject();
+            ProfileRecord pRec;
+            pRec.lastSyncEpochSec = pObj.value(QStringLiteral("lastSync")).toInteger(0);
+            pRec.syncedFileSha256 = pObj.value(QStringLiteral("sha256")).toString();
+            pRec.lastOutcome = pObj.value(QStringLiteral("outcome")).toString();
+            if (!it.key().isEmpty()) {
+                record.profiles.insert(it.key(), pRec);
+            }
+        }
+        return record;
+    }
+
+    void saveForDatabase(const QString& filePath, const DatabaseRecord& record)
+    {
+        const QString dbKey = normalizeDatabaseKey(filePath);
+        if (dbKey.isEmpty() || !config()) {
+            return;
+        }
+
+        QJsonObject rootObj;
+        const QString raw = config()->get(Config::GUI_RemoteSyncState).toString();
+        if (!raw.isEmpty()) {
+            const QJsonDocument doc = QJsonDocument::fromJson(raw.toUtf8());
+            if (doc.isObject()) {
+                rootObj = doc.object();
+            }
+        }
+
+        QJsonObject profilesObj;
+        for (auto it = record.profiles.constBegin(); it != record.profiles.constEnd(); ++it) {
+            if (it.key().isEmpty()) {
+                continue;
+            }
+            QJsonObject pObj;
+            pObj.insert(QStringLiteral("lastSync"), static_cast<qint64>(it.value().lastSyncEpochSec));
+            pObj.insert(QStringLiteral("sha256"), it.value().syncedFileSha256);
+            pObj.insert(QStringLiteral("outcome"), it.value().lastOutcome);
+            profilesObj.insert(it.key(), pObj);
+        }
+
+        QJsonObject dbObj;
+        dbObj.insert(QStringLiteral("lastProfile"), record.lastProfile);
+        dbObj.insert(QStringLiteral("profiles"), profilesObj);
+        rootObj.insert(dbKey, dbObj);
+
+        if (rootObj.size() > MaxStoredDatabaseKeys) {
+            std::vector<QPair<qint64, QString>> candidates;
+            candidates.reserve(rootObj.size());
+            for (auto it = rootObj.constBegin(); it != rootObj.constEnd(); ++it) {
+                if (it.key() == dbKey) {
+                    continue;
+                }
+                candidates.push_back({maxTimestampForDatabaseObject(it.value().toObject()), it.key()});
+            }
+            std::sort(
+                candidates.begin(),
+                candidates.end(),
+                [](const QPair<qint64, QString>& a, const QPair<qint64, QString>& b) { return a.first < b.first; });
+            for (const auto& candidate : candidates) {
+                if (rootObj.size() <= MaxStoredDatabaseKeys) {
+                    break;
+                }
+                rootObj.remove(candidate.second);
+            }
+        }
+
+        config()->set(Config::GUI_RemoteSyncState,
+                      QString::fromUtf8(QJsonDocument(rootObj).toJson(QJsonDocument::Compact)));
+        config()->sync();
+    }
+
+    QString outcomeCode(bool localChanged, bool remoteChanged, bool uploaded)
+    {
+        Q_UNUSED(uploaded);
+        if (localChanged && remoteChanged) {
+            return QStringLiteral("pulled_pushed");
+        }
+        if (localChanged) {
+            return QStringLiteral("pulled");
+        }
+        if (remoteChanged) {
+            return QStringLiteral("pushed");
+        }
+        return QStringLiteral("up_to_date");
+    }
+
+    QString formatOutcomeText(const QString& outcome)
+    {
+        if (outcome == QLatin1String("pulled_pushed")) {
+            return syncTr("Pulled & pushed changes");
+        }
+        if (outcome == QLatin1String("pulled")) {
+            return syncTr("Pulled remote changes");
+        }
+        if (outcome == QLatin1String("pushed")) {
+            return syncTr("Pushed local changes");
+        }
+        if (outcome == QLatin1String("up_to_date")) {
+            return syncTr("Already up to date");
+        }
+        return {};
+    }
+
+    QString formatRelativeTime(qint64 epochSec, qint64 nowEpochSec)
+    {
+        if (epochSec <= 0) {
+            return {};
+        }
+        const qint64 diff = std::max<qint64>(0, nowEpochSec - epochSec);
+        if (diff < 45) {
+            return syncTr("just now");
+        }
+        if (diff < 3600) {
+            return syncTr("%1m ago").arg(std::max<qint64>(1, diff / 60));
+        }
+        if (diff < 86400) {
+            return syncTr("%1h ago").arg(diff / 3600);
+        }
+        if (diff < 7 * 86400) {
+            return syncTr("%1d ago").arg(diff / 86400);
+        }
+        const QDate syncDate = QDateTime::fromSecsSinceEpoch(epochSec, Qt::UTC).toLocalTime().date();
+        return QLocale().toString(syncDate, QLocale::ShortFormat);
+    }
+
+    QString formatAbsoluteTime(qint64 epochSec, qint64 nowEpochSec)
+    {
+        if (epochSec <= 0) {
+            return {};
+        }
+        const QDateTime syncDt = QDateTime::fromSecsSinceEpoch(epochSec, Qt::UTC).toLocalTime();
+        const QDateTime nowDt = QDateTime::fromSecsSinceEpoch(nowEpochSec, Qt::UTC).toLocalTime();
+        const QLocale locale;
+        const QString timeStr = locale.toString(syncDt.time(), QLocale::ShortFormat);
+        if (syncDt.date() == nowDt.date()) {
+            return syncTr("Today, %1").arg(timeStr);
+        }
+        if (syncDt.date().addDays(1) == nowDt.date()) {
+            return syncTr("Yesterday, %1").arg(timeStr);
+        }
+        return locale.toString(syncDt, QLocale::ShortFormat);
+    }
+} // namespace RemoteSyncState

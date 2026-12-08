@@ -943,7 +943,187 @@ namespace ModernTheme
                                            c.hoverBg.name(),
                                            c.primaryText.name());
 
-        return baseCss + controlsCss + strengthCss + phase3Css + autoTypeCss + tabCss + clipboardCss;
+        const auto syncCss = QStringLiteral(R"(
+            QPushButton#syncButton[syncState="synced"] {
+                background: %11;
+                color: %8;
+                border: 1px solid %13;
+                font-weight: 600;
+            }
+            QPushButton#syncButton[syncState="synced"]:hover {
+                background: %12;
+                border: 1px solid %8;
+            }
+            QPushButton#syncButton[syncState="pending"] {
+                background: %14;
+                color: %9;
+                border: 1px solid %16;
+                font-weight: 600;
+            }
+            QPushButton#syncButton[syncState="pending"]:hover {
+                background: %15;
+                border: 1px solid %9;
+            }
+            QPushButton#syncButton[syncState="never"] {
+                background: %6;
+                color: %4;
+                border: 1px solid %2;
+            }
+            QPushButton#syncButton[syncState="never"]:hover {
+                background: %20;
+                color: %3;
+                border: 1px solid %7;
+            }
+            QPushButton#syncButton[syncState="syncing"],
+            QPushButton#syncButton[syncState="syncing"]:disabled {
+                background: %17;
+                color: %3;
+                border: 1px solid %7;
+                font-weight: 600;
+            }
+            QPushButton#syncButton[syncState="error"] {
+                background: %18;
+                color: %10;
+                border: 1px solid %10;
+                font-weight: 600;
+            }
+            QPushButton#syncButton[syncState="error"]:hover {
+                background: %19;
+                border: 1px solid %10;
+            }
+            QFrame#syncStatusBanner {
+                background: %6;
+                border: 1px solid %2;
+                border-radius: 8px;
+                padding: 0px;
+            }
+            QFrame#syncStatusBanner[bannerState="syncing"] {
+                background: %17;
+                border: 1px solid %7;
+            }
+            QFrame#syncStatusBanner[bannerState="success"] {
+                background: %11;
+                border: 1px solid %13;
+            }
+            QFrame#syncStatusBanner[bannerState="error"] {
+                background: %18;
+                border: 1px solid %10;
+            }
+            QFrame#syncStatusBanner[bannerState="canceled"] {
+                background: %6;
+                border: 1px solid %2;
+            }
+            QLabel#syncBannerTitle {
+                color: %3;
+                font-weight: 600;
+                font-size: 9pt;
+            }
+            QFrame#syncStatusBanner[bannerState="success"] QLabel#syncBannerTitle {
+                color: %8;
+            }
+            QFrame#syncStatusBanner[bannerState="error"] QLabel#syncBannerTitle {
+                color: %10;
+            }
+            QLabel#syncBannerDetail {
+                color: %3;
+                font-size: 8.5pt;
+            }
+            QFrame#syncStatusBanner[bannerState="syncing"] QLabel#syncBannerDetail,
+            QFrame#syncStatusBanner[bannerState="canceled"] QLabel#syncBannerDetail {
+                color: %4;
+            }
+            QProgressBar#syncBannerProgress {
+                background: %21;
+                border: none;
+                border-radius: 3px;
+            }
+            QProgressBar#syncBannerProgress::chunk {
+                background: %7;
+                border-radius: 3px;
+            }
+            QFrame#syncStatusBanner QPushButton {
+                background: %1;
+                color: %3;
+                border: 1px solid %2;
+                border-radius: 5px;
+                padding: 3px 10px;
+                font-size: 8.5pt;
+                font-weight: 600;
+            }
+            QFrame#syncStatusBanner QPushButton:hover {
+                background: %20;
+                border: 1px solid %7;
+            }
+            QFrame#syncStatusCard {
+                background: %6;
+                border: 1px solid %2;
+                border-radius: 8px;
+            }
+            QLabel#syncCardStateLabel {
+                color: %3;
+                font-weight: 700;
+                font-size: 9.5pt;
+            }
+            QLabel#syncCardStateLabel[syncState="synced"] {
+                color: %8;
+            }
+            QLabel#syncCardStateLabel[syncState="pending"] {
+                color: %9;
+            }
+            QLabel#syncCardStateLabel[syncState="syncing"] {
+                color: %7;
+            }
+            QLabel#syncCardStateLabel[syncState="error"] {
+                color: %10;
+            }
+            QLabel#syncCardProfileBadge {
+                background: %1;
+                color: %4;
+                border: 1px solid %2;
+                border-radius: 5px;
+                padding: 1px 7px;
+                font-size: 8pt;
+                font-weight: 600;
+            }
+            QLabel#syncCardLastSync {
+                color: %3;
+                font-size: 8.5pt;
+            }
+            QLabel#syncCardDetail {
+                color: %4;
+                font-size: 8.5pt;
+            }
+            QLabel#syncCardDetail[syncState="error"] {
+                color: %10;
+            }
+            QLabel#syncCardRemoteNote {
+                color: %5;
+                font-size: 8pt;
+            }
+        )")
+                                 .arg(c.cardBg.name(),
+                                      c.cardBorder.name(),
+                                      c.primaryText.name(),
+                                      c.labelText.name(),
+                                      c.infoText.name(),
+                                      c.pillBg.name(),
+                                      c.accent.name(),
+                                      c.strengthGood.name(),
+                                      c.strengthWeak.name(),
+                                      c.dangerText.name(),
+                                      rgbaCss(c.strengthGood, c.dark ? 0.16 : 0.10),
+                                      rgbaCss(c.strengthGood, c.dark ? 0.24 : 0.17),
+                                      rgbaCss(c.strengthGood, c.dark ? 0.50 : 0.42),
+                                      rgbaCss(c.strengthWeak, c.dark ? 0.20 : 0.12),
+                                      rgbaCss(c.strengthWeak, c.dark ? 0.28 : 0.19),
+                                      rgbaCss(c.strengthWeak, c.dark ? 0.58 : 0.48),
+                                      rgbaCss(c.accent, c.dark ? 0.22 : 0.13),
+                                      rgbaCss(c.dangerText, c.dark ? 0.20 : 0.11),
+                                      rgbaCss(c.dangerText, c.dark ? 0.28 : 0.18),
+                                      c.hoverBg.name(),
+                                      c.divider.name());
+
+        return baseCss + controlsCss + strengthCss + phase3Css + autoTypeCss + tabCss + clipboardCss + syncCss;
     }
 } // namespace ModernTheme
 

@@ -26,6 +26,7 @@
 #include <QSystemTrayIcon>
 #include <QTimer>
 
+#include "RemoteSyncState.h"
 #include "config-keepassx.h"
 #include "core/VaultSession.h"
 #include "gui/DatabaseIcons.h"
@@ -138,7 +139,20 @@ private:
     bool confirmChanges();
     bool confirmDiscardDraft();
     void syncWithRemote(const QString& profileName);
+    void triggerQuickSync();
     void mergeFromDatabase();
+    void refreshRemoteSyncContext();
+    void refreshCurrentDbFileHash();
+    Q_INVOKABLE void updateSyncUi();
+    void showSyncBanner(const QString& state,
+                        const QString& title,
+                        const QString& detail,
+                        bool showProgress,
+                        bool showRetry,
+                        const QString& fullError = {},
+                        int autoHideMs = 0);
+    void hideSyncBanner();
+    void showSyncErrorDetails();
     void openGeneratorDialog();
     void openApplicationSettings();
     void openDatabaseSettings(int initialPage = 0, int securityTab = 0);
@@ -316,8 +330,26 @@ private:
     QMenu* m_vaultMenu = nullptr;
     QMenu* m_recentMenu = nullptr;
     QMenu* m_exportMenu = nullptr;
+    QStringList m_remoteSyncProfiles;
+    RemoteSyncState::DatabaseRecord m_syncRecord;
+    QString m_currentDbFileSha256;
+    QString m_activeSyncProfile;
+    QString m_activeSyncStage;
+    QString m_lastSyncError;
+    QString m_lastSyncErrorProfile;
+    QString m_bannerFullError;
+    QTimer m_syncAgeTimer;
+    QTimer m_syncBannerTimer;
+
     QPushButton* m_syncButton = nullptr;
     QMenu* m_syncMenu = nullptr;
+    QFrame* m_syncBanner = nullptr;
+    QLabel* m_syncBannerTitle = nullptr;
+    QLabel* m_syncBannerDetail = nullptr;
+    QProgressBar* m_syncBannerProgress = nullptr;
+    QPushButton* m_syncBannerRetryButton = nullptr;
+    QPushButton* m_syncBannerDetailsButton = nullptr;
+    QPushButton* m_syncBannerDismissButton = nullptr;
     QPushButton* m_themeMenuButton = nullptr;
     QMenu* m_themeMenu = nullptr;
     QActionGroup* m_interfaceActions = nullptr;

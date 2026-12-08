@@ -41,6 +41,9 @@ namespace ClassicBridge
         bool success = false;
         bool canceled = false;
         bool localChanged = false;
+        bool remoteChanged = false;
+        bool downloaded = false;
+        bool uploaded = false;
         QString errorMessage;
     };
 

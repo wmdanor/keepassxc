@@ -1,4 +1,5 @@
 #include "config-keepassx-tests.h"
+#include "core/Clock.h"
 #include "core/Config.h"
 #include "core/Database.h"
 #include "core/Entry.h"
@@ -10,9 +11,13 @@
 #include "crypto/Crypto.h"
 #include "gui/Application.h"
 #include "gui/Clipboard.h"
+#include "gui/remote/RemoteHandler.h"
+#include "gui/remote/RemoteProcess.h"
+#include "gui/remote/RemoteSettings.h"
 #include "gui2/EntryEditorWidget.h"
 #include "gui2/ModernWindow.h"
 #include "gui2/PasswordGeneratorPanel.h"
+#include "gui2/RemoteSyncState.h"
 #include "keys/CompositeKey.h"
 #include "keys/PasswordKey.h"
 
@@ -137,37 +142,91 @@ namespace
         return bytes;
     }
 
+    class DemoFailRemoteProcess final : public RemoteProcess
+    {
+    public:
+        explicit DemoFailRemoteProcess(QObject* parent)
+            : RemoteProcess(parent)
+        {
+        }
+
+        void start(const QString&) override
+        {
+            m_exitCode = 1;
+            m_errorOutput = QStringLiteral(
+                "Connection timed out after 5000ms.\nCould not reach https://cloud.example.invalid/remote.php/dav.");
+        }
+
+        qint64 write(const QString& input) override
+        {
+            return input.toUtf8().size();
+        }
+
+        bool waitForBytesWritten() override
+        {
+            return true;
+        }
+
+        void closeWriteChannel() override
+        {
+        }
+
+        bool waitForFinished(int) override
+        {
+            return true;
+        }
+
+        QString readOutput() override
+        {
+            return {};
+        }
+
+        QString readError() override
+        {
+            return m_errorOutput;
+        }
+
+        int exitCode() const override
+        {
+            return m_exitCode;
+        }
+
+    private:
+        int m_exitCode = 1;
+        QString m_errorOutput;
+    };
+
     QString createDemoVault(const QString& path)
     {
         auto key = QSharedPointer<CompositeKey>::create();
         key->addKey(QSharedPointer<PasswordKey>::create(QStringLiteral("disposable")));
 
-        Database db;
-        if (!db.setKey(key)) {
+        auto db = QSharedPointer<Database>::create();
+        if (!db->setKey(key)) {
             return QStringLiteral("Failed to set key");
         }
-        db.rootGroup()->setName(QStringLiteral("Personal Vault"));
+        db->rootGroup()->setName(QStringLiteral("Personal Vault"));
 
         auto* work = new Group();
         work->setUuid(QUuid::createUuid());
         work->setName(QStringLiteral("Work"));
         work->setIcon(48);
-        work->setParent(db.rootGroup());
+        work->setParent(db->rootGroup());
 
         auto* personal = new Group();
         personal->setUuid(QUuid::createUuid());
         personal->setName(QStringLiteral("Personal"));
         personal->setIcon(49);
-        personal->setParent(db.rootGroup());
+        personal->setParent(db->rootGroup());
 
         auto* finance = new Group();
         finance->setUuid(QUuid::createUuid());
         finance->setName(QStringLiteral("Finance"));
         finance->setIcon(37);
-        finance->setParent(db.rootGroup());
+        finance->setParent(db->rootGroup());
 
         const auto ghIconUuid = QUuid::createUuid();
-        db.metadata()->addCustomIcon(ghIconUuid, makeGitHubFaviconPng(), QStringLiteral("github"));
+        db->metadata()->addCustomIcon(ghIconUuid, makeGitHubFaviconPng(), QStringLiteral("github"));
 
         auto* github = new Entry();
         github->setUuid(QUuid::createUuid());
@@ -226,8 +285,8 @@ namespace
         templatesGroup->setUuid(QUuid::createUuid());
         templatesGroup->setName(QStringLiteral("Templates"));
         templatesGroup->setIcon(48);
-        templatesGroup->setParent(db.rootGroup());
-        db.metadata()->setEntryTemplatesGroup(templatesGroup);
+        templatesGroup->setParent(db->rootGroup());
+        db->metadata()->setEntryTemplatesGroup(templatesGroup);
 
         auto* ccTemplate = new Entry();
         ccTemplate->setUuid(QUuid::createUuid());
@@ -265,8 +324,19 @@ namespace
         debitCard->setTags(QStringLiteral("finance"));
         debitCard->setGroup(finance);
 
+        RemoteSettings remoteSettings(db);
+        auto* params = new RemoteParams;
+        params->name = QStringLiteral("Nextcloud");
+        params->downloadCommand = QStringLiteral("demo-download");
+        params->downloadTimeoutMsec = 5000;
+        params->uploadCommand = QStringLiteral("demo-upload");
+        params->uploadTimeoutMsec = 5000;
+        remoteSettings.addRemoteParams(params);
+        remoteSettings.saveSettings();
+        const auto paramsCleanup = qScopeGuard([&remoteSettings] { qDeleteAll(remoteSettings.getAllRemoteParams()); });
+
         QString error;
-        if (!db.saveAs(path, Database::Atomic, {}, &error)) {
+        if (!db->saveAs(path, Database::Atomic, {}, &error)) {
             return error;
         }
         return {};
@@ -339,6 +409,16 @@ int main(int argc, char* argv[])
         qWarning("Failed to create second demo vault: %s", qPrintable(secondError));
         return 1;
     }
+    {
+        RemoteSyncState::DatabaseRecord syncRec;
+        syncRec.lastProfile = QStringLiteral("Nextcloud");
+        RemoteSyncState::ProfileRecord profRec;
+        profRec.lastSyncEpochSec = Clock::currentDateTimeUtc().toSecsSinceEpoch() - 300;
+        profRec.syncedFileSha256 = RemoteSyncState::computeFileSha256(vaultPath);
+        profRec.lastOutcome = QStringLiteral("pushed");
+        syncRec.profiles.insert(QStringLiteral("Nextcloud"), profRec);
+        RemoteSyncState::saveForDatabase(vaultPath, syncRec);
+    }
     config()->set(Config::LastDatabases, QStringList{vaultPath, secondVaultPath});
 
     ModernWindow window(true);
@@ -378,6 +458,20 @@ int main(int argc, char* argv[])
         window.openDatabase(vaultPath, QStringLiteral("disposable"));
         selectDemoEntry();
         rec.snap(&window, outDir + QStringLiteral("/modern_02_vault_light.png"));
+        if (auto* syncBtn = window.findChild<QPushButton*>(QStringLiteral("syncButton"))) {
+            if (auto* menu = syncBtn->menu()) {
+                menu->popup(syncBtn->mapToGlobal(QPoint(0, syncBtn->height())));
+                pumpUi(150);
+                QPixmap shot = window.grab();
+                const QPixmap menuShot = menu->grab();
+                QPainter painter(&shot);
+                painter.drawPixmap(syncBtn->mapTo(&window, QPoint(0, syncBtn->height())), menuShot);
+                painter.end();
+                shot.save(outDir + QStringLiteral("/modern_12_sync_menu_light.png"));
+                menu->close();
+                pumpUi(60);
+            }
+        }
         rec.record(&window, 10);
 
         // Showcase live sidebar filtering in walkthrough video
@@ -495,6 +589,21 @@ int main(int argc, char* argv[])
         selectDemoEntry();
         rec.snap(&window, outDir + QStringLiteral("/modern_07_vault_dark.png"));
 
+        if (auto* syncBtn = window.findChild<QPushButton*>(QStringLiteral("syncButton"))) {
+            if (auto* menu = syncBtn->menu()) {
+                menu->popup(syncBtn->mapToGlobal(QPoint(0, syncBtn->height())));
+                pumpUi(150);
+                QPixmap shot = window.grab();
+                const QPixmap menuShot = menu->grab();
+                QPainter painter(&shot);
+                painter.drawPixmap(syncBtn->mapTo(&window, QPoint(0, syncBtn->height())), menuShot);
+                painter.end();
+                shot.save(outDir + QStringLiteral("/modern_13_sync_menu_dark.png"));
+                menu->close();
+                pumpUi(60);
+            }
+        }
+
         if (auto* editBtn = window.findChild<QPushButton*>(QStringLiteral("viewEditButton"))) {
             editBtn->click();
         }
@@ -587,6 +696,21 @@ int main(int argc, char* argv[])
                 rec.snap(&window, outDir + QStringLiteral("/modern_11_credit_card_dark.png"));
             }
         }
+
+        RemoteHandler::setRemoteProcessFunc(
+            [](QObject* parent) { return QScopedPointer<RemoteProcess>(new DemoFailRemoteProcess(parent)); });
+        if (auto* syncBtn = window.findChild<QPushButton*>(QStringLiteral("syncButton"))) {
+            if (auto* menu = syncBtn->menu()) {
+                QMetaObject::invokeMethod(menu, "aboutToShow", Qt::DirectConnection);
+                if (auto* act = menu->findChild<QAction*>(QStringLiteral("actionRemoteSync_Nextcloud"))) {
+                    act->trigger();
+                    pumpUi(120);
+                    rec.snap(&window, outDir + QStringLiteral("/modern_14_sync_error_dark.png"));
+                }
+            }
+        }
+        RemoteHandler::setRemoteProcessFunc(
+            [](QObject* parent) { return QScopedPointer<RemoteProcess>(new RemoteProcess(parent)); });
 
         if (auto* lockBtn = window.findChild<QPushButton*>(QStringLiteral("lockButton"))) {
             lockBtn->click();
