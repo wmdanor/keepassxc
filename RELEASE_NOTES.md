@@ -8,6 +8,33 @@ Upstream [`CHANGELOG.md`](CHANGELOG.md) is left untouched so rebases/merges from
 
 ---
 
+## 2.8.0-modern-gui.3 (2026-12-08)
+
+Branch: `feature/alternative-gui` (upstream `develop` base `2bc4c18`, 5 commits since [`2.8.0-modern-gui.2`](#280-modern-gui2-2026-12-08))
+
+### Highlights
+- **Auto-Type OS Identity & Modern Quick Picker:** Added `--app-id` / `KEEPASSXC_APP_ID` runtime application ID isolation (including Wayland GlobalShortcuts portal shortcut descriptions) so side-by-side Modern builds register distinctly in OS shortcut settings, alongside the 1Password-inspired `AutoTypeQuickDialog` featuring live search, automatic all-entry expansion, field-specific hotkeys (`Ctrl+1`/`2`/`3`), and one-key copy actions.
+- **Per-Entry Advanced Config Editors & Passkey Actions:** Added collapsible Auto-Type (sequence override + window associations), Browser Integration (allow/deny/skip + `KP2A_URL*` additional URLs), and SSH Agent (`KeeAgentSettings`) editors inside `EntryEditorWidget`, plus per-entry Passkey Import/Remove actions and detail cards.
+- **Group Advanced Features:** Upgraded Group Edit into a tabbed dialog (`General`, `Browser`, and bridged `KeeShare` via `EditGroupWidgetKeeShare`) supporting Search, Auto-Type, Expiry, and Browser overrides, along with `Clone Group`, `Sort Subgroups` (A–Z / Z–A), and bulk `Download All Favicons…`.
+- **Linux Secret Service (`FdoSecrets`) Bridge:** Integrated `FdoSecretsPlugin` into `ModernWindow` via headless `DatabaseWidget`/`DatabaseTabWidget` bridge hooks (leaving `src/fdosecrets/` untouched) and exposed the Secret Service settings page via `ClassicBridge`.
+- **Convenience & Action Parity:** Added `Save Database Backup…`, `Check for Updates…`, `Copy Password + TOTP` (`Ctrl+Shift+T`), a `Clone with options…` dialog (keeping `Ctrl+D` Duplicate instant), `Move Up`/`Move Down` with `Group order` sorting, a single/batch `Tags` submenu, live View toggles (`Always on Top`, `Allow Screen Capture`, `Compact Mode`), and a status bar clipboard auto-clear countdown bar with one-click Clear.
+
+### Verification
+- `cmake --build build -j"$(nproc)"`: **0** compiler warnings.
+- `./scripts/dev/format.sh --check --base 2.8.0-modern-gui.2`: clean (exit `0`).
+- `./scripts/dev/test.sh all`:
+  - `unit`: **46/46** passed (including `testvaultsession` **27/27**).
+  - `gui` (Xvfb, excluding `testguifdosecrets`): **6/6** passed (`testcli`, `testgui`, `testguimodern` **30/30**, `testguipixmaps`, `testguiattachments`, `testguibrowser`).
+  - `smoke`: **3/3** passed (`default_classic`, `config_modern`, `env_override_classic`).
+- Headless Light/Dark visual audit (`./scripts/dev/capture-modern.sh`): inspected unlock, Light/Dark 3-pane vault, revealed secrets, Light/Dark in-pane editor, and Dark theme/view menu views — zero clipping, horizontal scrollbar, or contrast issues.
+
+### Known Limitations
+- Experimental interface track: Classic remains the default when `GUI/Interface` is unset.
+- Application Settings and Database Settings intentionally reuse Classic dialogs via `ClassicBridge`.
+- Intentionally out of scope: multi-database tabs (single active vault per window) and biometric Quick Unlock (Touch ID / Windows Hello).
+
+---
+
 ## 2.8.0-modern-gui.2 (2026-12-08)
 
 Branch: `feature/alternative-gui` (upstream `develop` base `2bc4c18`, 17 commits since [`2.8.0-modern-gui.1`](#280-modern-gui1-2026-12-06))
