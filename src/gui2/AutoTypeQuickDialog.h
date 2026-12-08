@@ -24,6 +24,7 @@
 #include <QPointer>
 #include <QSharedPointer>
 #include <QTimer>
+#include <QUuid>
 #include <QVector>
 
 #include <functional>
@@ -52,6 +53,9 @@ public:
                     const QString& search,
                     MatchCallback onMatchActivated);
 
+    static void clearRecentState();
+    static qint64 recentStateTtlMs();
+
 protected:
     bool eventFilter(QObject* obj, QEvent* event) override;
     void changeEvent(QEvent* event) override;
@@ -77,10 +81,13 @@ private:
     void copyFieldAndClose(int fieldKind);
     void showItemContextMenu(const QPoint& pos);
     void applyTheme();
+    void saveRecentState(const Entry* explicitEntry = nullptr, const QString& explicitSequence = {});
 
     QList<MatchItem> m_directMatches;
     QList<QSharedPointer<Database>> m_dbs;
     MatchItem m_lastMatch;
+    QUuid m_preferredEntryUuid;
+    QString m_preferredSequence;
     QString m_windowTitle;
     MatchCallback m_onMatchActivated;
 
@@ -90,6 +97,8 @@ private:
     bool m_virtualMode = false;
     bool m_accepted = false;
     bool m_applyingTheme = false;
+    bool m_searchAutoSelected = false;
+    bool m_stateSaved = false;
 
     QTimer m_searchTimer;
 

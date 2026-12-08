@@ -108,11 +108,24 @@ if [ ! -f "$CFG_DIR/keepassxc.ini" ]; then
     printf '[GUI]\nInterface=modern\n' > "$CFG_DIR/keepassxc.ini"
 fi
 
-# 5. CLI / desktop wrapper script (isolated app ID for OS shortcuts & single-instance IPC)
+# 5. CLI / desktop wrapper script (isolated app ID, systemd app scope, and OS shortcuts identity)
 cat > "$HOME/.local/bin/keepassxc-modern" <<EOF
 #!/usr/bin/env bash
 export KEEPASSXC_APP_ID="org.keepassxc.KeePassXC.Modern"
-exec "$PREFIX/bin/keepassxc" --config "$CFG_DIR/keepassxc.ini" --localconfig "$CFG_DIR/keepassxc-local.ini" "\$@"
+export KEEPASSXC_APP_NAME="KeePassXC Modern"
+CMD=(
+  "$PREFIX/bin/keepassxc"
+  --app-id "\$KEEPASSXC_APP_ID"
+  --config "$CFG_DIR/keepassxc.ini"
+  --localconfig "$CFG_DIR/keepassxc-local.ini"
+  "\$@"
+)
+if command -v systemd-run >/dev/null 2>&1 \
+   && [ -n "\${DBUS_SESSION_BUS_ADDRESS:-}" ] \
+   && ! grep -q "app-org.keepassxc.KeePassXC.Modern" /proc/self/cgroup 2>/dev/null; then
+  exec systemd-run --user --scope --quiet --unit="app-org.keepassxc.KeePassXC.Modern-\$\$" -- "\${CMD[@]}"
+fi
+exec "\${CMD[@]}"
 EOF
 chmod +x "$HOME/.local/bin/keepassxc-modern"
 
@@ -136,12 +149,13 @@ Keywords=keepass;keepassxc;modern;password;vault;passkey;totp;
 EOF
 
 update-desktop-database "$HOME/.local/share/applications" 2>/dev/null || true
+kbuildsycoca6 --noincremental 2>/dev/null || kbuildsycoca5 --noincremental 2>/dev/null || true
 echo "Installed KeePassXC Modern ($(git -C "$SRC_DIR" rev-parse --short HEAD)) -> $HOME/.local/bin/keepassxc-modern"
 ````
 
 ### 2. Fast Subsequent Update One-Liner
 
-When `$HOME/src/keepassxc-modern/build-install` is already configured (no `CMakeLists.txt` option changes needed):
+When `$HOME/src/keepassxc-modern/build-install` is already configured and your wrapper/`.desktop` files are up to date (re-run steps 5–6 above too whenever wrapper or `.desktop` setup changes):
 
 ````bash
 git -C "$HOME/src/keepassxc-modern" pull --ff-only origin feature/alternative-gui \

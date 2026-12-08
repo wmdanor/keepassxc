@@ -18,6 +18,7 @@
 #include "AutoTypeQuickDialog.h"
 #include "ModernTheme.h"
 
+#include "core/Clock.h"
 #include "core/Config.h"
 #include "core/Database.h"
 #include "core/Entry.h"
@@ -40,6 +41,7 @@
 #include <QScreen>
 #include <QSet>
 #include <QShortcut>
+#include <QUuid>
 #include <QVBoxLayout>
 
 #include <algorithm>
@@ -53,6 +55,18 @@ namespace
         CopyTotp,
         CopyUrl
     };
+
+    struct RecentState
+    {
+        QString searchText;
+        QUuid entryUuid;
+        QString sequence;
+        QString windowTitle;
+        bool allEntries = false;
+        qint64 timestampMs = 0;
+    };
+
+    RecentState s_recentState;
 
     QString entryDisplayTitle(const Entry* entry)
     {
@@ -265,6 +279,12 @@ AutoTypeQuickDialog::AutoTypeQuickDialog(QWidget* parent)
     m_searchTimer.setSingleShot(true);
     m_searchTimer.setInterval(60);
 
+    connect(m_searchInput, &QLineEdit::textEdited, this, [this] { m_searchAutoSelected = false; });
+    connect(m_searchInput, &QLineEdit::selectionChanged, this, [this] {
+        if (m_searchAutoSelected && m_searchInput->selectedText() != m_searchInput->text()) {
+            m_searchAutoSelected = false;
+        }
+    });
     connect(m_searchInput, &QLineEdit::textChanged, this, [this] { m_searchTimer.start(); });
     connect(&m_searchTimer, &QTimer::timeout, this, &AutoTypeQuickDialog::rebuildList);
     connect(m_allEntriesButton, &QPushButton::toggled, this, [this](bool) {
@@ -323,7 +343,7 @@ AutoTypeQuickDialog::AutoTypeQuickDialog(QWidget* parent)
     });
     auto* copyPassShortcut = new QShortcut(QKeySequence(Qt::CTRL | Qt::Key_C), this);
     connect(copyPassShortcut, &QShortcut::activated, this, [this] {
-        if (m_searchInput->hasFocus() && m_searchInput->hasSelectedText()) {
+        if (m_searchInput->hasFocus() && m_searchInput->hasSelectedText() && !m_searchAutoSelected) {
             m_searchInput->copy();
             return;
         }
@@ -336,6 +356,36 @@ AutoTypeQuickDialog::AutoTypeQuickDialog(QWidget* parent)
 }
 
 AutoTypeQuickDialog::~AutoTypeQuickDialog() = default;
+
+void AutoTypeQuickDialog::clearRecentState()
+{
+    s_recentState = {};
+}
+
+qint64 AutoTypeQuickDialog::recentStateTtlMs()
+{
+    const int configuredSec = config()->get(Config::GlobalAutoTypeRetypeTime).toInt();
+    return std::max<qint64>(60, configuredSec) * 1000;
+}
+
+void AutoTypeQuickDialog::saveRecentState(const Entry* explicitEntry, const QString& explicitSequence)
+{
+    m_stateSaved = true;
+    const auto item = currentMatchItem();
+    const Entry* entry = explicitEntry ? explicitEntry : item.entry.data();
+    const QString sequence = explicitSequence.isEmpty() ? item.sequence : explicitSequence;
+    const QString searchText = m_searchInput ? m_searchInput->text().trimmed() : QString();
+    if (!entry && searchText.isEmpty()) {
+        s_recentState = {};
+        return;
+    }
+    s_recentState.searchText = searchText;
+    s_recentState.entryUuid = entry ? entry->uuid() : QUuid();
+    s_recentState.sequence = sequence;
+    s_recentState.windowTitle = m_windowTitle;
+    s_recentState.allEntries = m_allEntriesButton ? m_allEntriesButton->isChecked() : false;
+    s_recentState.timestampMs = Clock::currentMilliSecondsSinceEpoch();
+}
 
 void AutoTypeQuickDialog::setMatches(const QList<QPair<Entry*, QString>>& matches,
                                      const QList<QSharedPointer<Database>>& dbs,
@@ -353,9 +403,13 @@ void AutoTypeQuickDialog::setMatches(const QList<QPair<Entry*, QString>>& matche
     }
     m_dbs = dbs;
     m_lastMatch = {QPointer<Entry>(lastMatch.first), lastMatch.second, false};
+    m_preferredEntryUuid = lastMatch.first ? lastMatch.first->uuid() : QUuid();
+    m_preferredSequence = lastMatch.second;
     m_windowTitle = windowTitle.trimmed();
     m_onMatchActivated = std::move(onMatchActivated);
     m_autoSwitchedToAll = false;
+    m_searchAutoSelected = false;
+    m_stateSaved = false;
 
     if (m_windowTitle.isEmpty()) {
         m_contextLabel->setText(tr("All unlocked entries"));
@@ -365,21 +419,50 @@ void AutoTypeQuickDialog::setMatches(const QList<QPair<Entry*, QString>>& matche
         m_contextLabel->setToolTip(m_windowTitle);
     }
 
+    QString effectiveSearch = search;
+    bool restoredFromRecent = false;
+    bool restoreAllEntries = false;
+
+    const qint64 nowMs = Clock::currentMilliSecondsSinceEpoch();
+    const bool hasRecent = (s_recentState.timestampMs > 0) && ((nowMs - s_recentState.timestampMs) >= 0)
+                           && ((nowMs - s_recentState.timestampMs) <= recentStateTtlMs());
+    const bool differentWindowWithDirectMatches = !m_directMatches.isEmpty() && !m_windowTitle.isEmpty()
+                                                  && !s_recentState.windowTitle.isEmpty()
+                                                  && s_recentState.windowTitle != m_windowTitle;
+
+    if (search.isEmpty() && hasRecent && !differentWindowWithDirectMatches) {
+        if (!s_recentState.searchText.isEmpty()) {
+            effectiveSearch = s_recentState.searchText;
+            restoredFromRecent = true;
+        }
+        if (!s_recentState.entryUuid.isNull()) {
+            m_preferredEntryUuid = s_recentState.entryUuid;
+            m_preferredSequence = s_recentState.sequence;
+        }
+        restoreAllEntries = s_recentState.allEntries;
+    }
+
     const bool noDirectMatches = m_directMatches.isEmpty();
     m_allEntriesButton->setText(noDirectMatches ? tr("All entries")
                                                 : tr("All entries (%1 match)").arg(m_directMatches.size()));
     m_allEntriesButton->setEnabled(!noDirectMatches);
 
     m_suppressScopeToggle = true;
-    m_allEntriesButton->setChecked(noDirectMatches || !search.isEmpty());
+    m_allEntriesButton->setChecked(noDirectMatches || !effectiveSearch.isEmpty() || restoreAllEntries);
     m_suppressScopeToggle = false;
 
     {
         QSignalBlocker blocker(m_searchInput);
-        m_searchInput->setText(search);
+        m_searchInput->setText(effectiveSearch);
     }
 
     rebuildList();
+
+    if (restoredFromRecent && !m_searchInput->text().isEmpty()) {
+        QSignalBlocker blocker(m_searchInput);
+        m_searchInput->selectAll();
+        m_searchAutoSelected = true;
+    }
 }
 
 void AutoTypeQuickDialog::rebuildList()
@@ -471,7 +554,8 @@ void AutoTypeQuickDialog::rebuildList()
     });
 
     m_entryList->clear();
-    int selectedRow = -1;
+    int exactRow = -1;
+    int uuidRow = -1;
     for (int i = 0; i < m_displayed.size(); ++i) {
         const auto& itemData = m_displayed.at(i);
         const Entry* entry = itemData.entry.data();
@@ -486,8 +570,14 @@ void AutoTypeQuickDialog::rebuildList()
         listItem->setData(ModernTheme::HasTotpRole, entry->hasValidTotp());
         listItem->setData(ModernTheme::ExpiredRole, entry->isExpired());
         listItem->setData(ModernTheme::IconPixmapRole, Icons::entryIconPixmap(entry));
-        if (m_lastMatch.entry == entry && m_lastMatch.sequence == itemData.sequence) {
-            selectedRow = m_entryList->count() - 1;
+        const int row = m_entryList->count() - 1;
+        if (!m_preferredEntryUuid.isNull() && entry->uuid() == m_preferredEntryUuid) {
+            if (uuidRow < 0) {
+                uuidRow = row;
+            }
+            if (!m_preferredSequence.isEmpty() && itemData.sequence == m_preferredSequence) {
+                exactRow = row;
+            }
         }
     }
 
@@ -496,7 +586,11 @@ void AutoTypeQuickDialog::rebuildList()
     m_emptyLabel->setVisible(empty);
 
     if (!empty) {
-        m_entryList->setCurrentRow(selectedRow >= 0 ? selectedRow : 0);
+        const int selectedRow = exactRow >= 0 ? exactRow : (uuidRow >= 0 ? uuidRow : 0);
+        m_entryList->setCurrentRow(selectedRow);
+        if (auto* current = m_entryList->item(selectedRow)) {
+            m_entryList->scrollToItem(current, QAbstractItemView::PositionAtCenter);
+        }
     }
 
     updateActionStates();
@@ -569,6 +663,7 @@ void AutoTypeQuickDialog::activateCurrentMatch()
     if (!item.entry) {
         return;
     }
+    saveRecentState(item.entry.data(), item.sequence);
     m_accepted = true;
     accept();
     if (m_onMatchActivated) {
@@ -582,6 +677,7 @@ void AutoTypeQuickDialog::activateMatchWithSequence(const QString& sequence)
     if (!item.entry || sequence.isEmpty()) {
         return;
     }
+    saveRecentState(item.entry.data(), sequence);
     m_accepted = true;
     accept();
     if (m_onMatchActivated) {
@@ -615,6 +711,7 @@ void AutoTypeQuickDialog::copyFieldAndClose(int fieldKind)
     if (!text.isEmpty()) {
         clipboard()->setText(text);
     }
+    saveRecentState(entry);
     reject();
 }
 
@@ -701,8 +798,14 @@ bool AutoTypeQuickDialog::eventFilter(QObject* obj, QEvent* event)
                 reject();
             }
             return true;
+        case Qt::Key_A:
+            if (keyEvent->modifiers() == Qt::ControlModifier) {
+                m_searchAutoSelected = false;
+            }
+            break;
         case Qt::Key_C:
-            if (keyEvent->modifiers() == Qt::ControlModifier && !m_searchInput->hasSelectedText()) {
+            if (keyEvent->modifiers() == Qt::ControlModifier
+                && (!m_searchInput->hasSelectedText() || m_searchAutoSelected)) {
                 if (m_copyPassButton->isEnabled()) {
                     copyFieldAndClose(CopyPassword);
                 }
@@ -749,6 +852,7 @@ void AutoTypeQuickDialog::changeEvent(QEvent* event)
 
 void AutoTypeQuickDialog::showEvent(QShowEvent* event)
 {
+    const bool keepAutoSelect = m_searchAutoSelected && !m_searchInput->text().isEmpty();
     QDialog::showEvent(event);
 
     QSize size = config()->get(Config::GUI_AutoTypeSelectDialogSize).toSize();
@@ -771,10 +875,20 @@ void AutoTypeQuickDialog::showEvent(QShowEvent* event)
     } else {
         resize(size);
     }
+
+    m_searchInput->setFocus();
+    if (keepAutoSelect) {
+        QSignalBlocker blocker(m_searchInput);
+        m_searchInput->selectAll();
+        m_searchAutoSelected = true;
+    }
 }
 
 void AutoTypeQuickDialog::hideEvent(QHideEvent* event)
 {
+    if (!m_stateSaved) {
+        saveRecentState();
+    }
     if (!m_accepted && isVisible()) {
         // Keep last user-chosen size persisted even on Esc/Cancel
     }

@@ -30,6 +30,8 @@ class DesktopPortal : public QObject
     Q_OBJECT
 
 public:
+    static bool registerHostAppId(const QString& appId, bool force = false);
+
     void closeSession();
     bool hasSession() const;
     QDBusObjectPath sessionPath() const;

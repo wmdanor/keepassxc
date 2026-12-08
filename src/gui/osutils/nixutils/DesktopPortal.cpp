@@ -21,7 +21,9 @@
 #include "xdp_session.h"
 
 #include <QDBusConnection>
+#include <QDBusMessage>
 #include <QDebug>
+#include <QFile>
 #include <QRandomGenerator>
 #include <QTimer>
 
@@ -29,6 +31,51 @@ namespace
 {
     constexpr int s_portalRequestTimeoutMs = 30000;
 } // namespace
+
+bool DesktopPortal::registerHostAppId(const QString& appId, bool force)
+{
+    const QString trimmed = appId.trimmed();
+    if (trimmed.isEmpty() || QFile::exists(QStringLiteral("/.flatpak-info")) || !qEnvironmentVariableIsEmpty("SNAP")) {
+        return false;
+    }
+
+    auto bus = QDBusConnection::sessionBus();
+    if (!bus.isConnected()) {
+        return false;
+    }
+
+    static QString s_lastBusService;
+    static QString s_lastRegisteredAppId;
+    const QString service = bus.baseService();
+    if (!force && s_lastBusService == service && s_lastRegisteredAppId == trimmed) {
+        return true;
+    }
+
+    auto msg = QDBusMessage::createMethodCall(QStringLiteral("org.freedesktop.portal.Desktop"),
+                                              QStringLiteral("/org/freedesktop/portal/desktop"),
+                                              QStringLiteral("org.freedesktop.host.portal.Registry"),
+                                              QStringLiteral("Register"));
+    msg << trimmed << QVariantMap{};
+
+    const QDBusMessage reply = bus.call(msg, QDBus::Block, 1000);
+    s_lastBusService = service;
+    s_lastRegisteredAppId = trimmed;
+
+    if (reply.type() == QDBusMessage::ErrorMessage) {
+        const QString errName = reply.errorName();
+        const QString errMsg = reply.errorMessage();
+        const bool benign = errName == QLatin1String("org.freedesktop.DBus.Error.ServiceUnknown")
+                            || errName == QLatin1String("org.freedesktop.DBus.Error.UnknownObject")
+                            || errName == QLatin1String("org.freedesktop.DBus.Error.UnknownInterface")
+                            || errName == QLatin1String("org.freedesktop.DBus.Error.UnknownMethod")
+                            || errMsg.contains(QLatin1String("already"), Qt::CaseInsensitive);
+        if (!benign) {
+            qWarning() << "DesktopPortal::registerHostAppId failed for" << trimmed << ":" << errName << errMsg;
+        }
+        return false;
+    }
+    return true;
+}
 
 DesktopPortal::DesktopPortal(QObject* parent)
     : QObject(parent)

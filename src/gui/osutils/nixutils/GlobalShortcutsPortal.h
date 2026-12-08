@@ -22,6 +22,8 @@
 
 #include <QHash>
 
+class QDBusServiceWatcher;
+
 class GlobalShortcutsPortal : public DesktopPortal
 {
     Q_OBJECT
@@ -46,6 +48,8 @@ private:
     void callBindShortcuts();
 
     QHash<QString, QString> m_shortcutDescriptions;
+    bool m_shortcutsBound = false;
+    QDBusServiceWatcher* m_portalWatcher = nullptr;
 };
 
 #endif // KEEPASSXC_GLOBALSHORTCUTSPORTAL_H

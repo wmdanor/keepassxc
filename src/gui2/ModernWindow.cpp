@@ -2858,6 +2858,7 @@ void ModernWindow::lock()
     m_pendingReloadTriggeredBySave = false;
     m_pendingGlobalAutoType = false;
     m_pendingGlobalAutoTypeSearch.clear();
+    AutoTypeQuickDialog::clearRecentState();
     if (std::exchange(m_pendingBrowserUnlock, false) && m_frontendHost) {
         m_frontendHost->emitDatabaseUnlockFinished(false);
     }
@@ -3763,8 +3764,11 @@ bool ModernWindow::canTriggerEntryShortcut() const
 
 void ModernWindow::updateSession(bool unlocked)
 {
-    if (!unlocked && m_searchHelpPopup) {
-        m_searchHelpPopup->hide();
+    if (!unlocked) {
+        AutoTypeQuickDialog::clearRecentState();
+        if (m_searchHelpPopup) {
+            m_searchHelpPopup->hide();
+        }
     }
     cancelEdit(true);
     const auto selected = !m_path.isEmpty();

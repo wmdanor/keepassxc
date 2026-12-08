@@ -301,6 +301,7 @@ private slots:
     void testGroupAdvancedDialogAndActions();
     void testFdoSecretsBridgeAndSettingsPage();
     void testConvenienceParityActions();
+    void testAutoTypeQuickDialogRecentStatePersistence();
 
 private:
     QString createDisposableVault(const QString& filename, QUuid* entryUuid = nullptr);
@@ -2850,6 +2851,7 @@ void TestModernGui::testBatchSelectionAndPerEntrySshKeyCard()
 
 void TestModernGui::testModernAutoTypeQuickDialog()
 {
+    AutoTypeQuickDialog::clearRecentState();
     auto db = QSharedPointer<Database>::create();
     QVERIFY(db->setKey(m_key));
 
@@ -3687,6 +3689,266 @@ void TestModernGui::testConvenienceParityActions()
 
     clipClearBtn->click();
     QTRY_VERIFY(!clipWidget->isVisible());
+}
+
+void TestModernGui::testAutoTypeQuickDialogRecentStatePersistence()
+{
+    ClockResetGuard clockGuard;
+    auto* clock = new MockClock(QDateTime(QDate(2026, 6, 1), QTime(12, 0, 0), Qt::UTC));
+    MockClock::setup(clock);
+    AutoTypeQuickDialog::clearRecentState();
+
+    auto db = QSharedPointer<Database>::create();
+    QVERIFY(db->setKey(m_key));
+
+    auto* githubAlpha = new Entry;
+    githubAlpha->setUuid(QUuid::createUuid());
+    githubAlpha->setTitle(QStringLiteral("Work - GitHub Admin"));
+    githubAlpha->setUsername(QStringLiteral("alpha"));
+    githubAlpha->setPassword(QStringLiteral("AlphaPass!1"));
+    githubAlpha->setUrl(QStringLiteral("https://github.com"));
+    githubAlpha->setGroup(db->rootGroup());
+
+    auto* githubBeta = new Entry;
+    githubBeta->setUuid(QUuid::createUuid());
+    githubBeta->setTitle(QStringLiteral("Work - GitHub Personal"));
+    githubBeta->setUsername(QStringLiteral("beta"));
+    githubBeta->setPassword(QStringLiteral("BetaPass!2"));
+    githubBeta->setUrl(QStringLiteral("https://github.com"));
+    githubBeta->autoTypeAssociations()->add({QStringLiteral("Work Login"), QStringLiteral("{PASSWORD}{ENTER}")});
+    githubBeta->setGroup(db->rootGroup());
+
+    auto* gitlab = new Entry;
+    gitlab->setUuid(QUuid::createUuid());
+    gitlab->setTitle(QStringLiteral("GitLab Prod"));
+    gitlab->setUsername(QStringLiteral("gluser"));
+    gitlab->setPassword(QStringLiteral("GlPass!3"));
+    gitlab->setUrl(QStringLiteral("https://gitlab.example"));
+    gitlab->setGroup(db->rootGroup());
+
+    QList<QPair<Entry*, QString>> triggered;
+
+    // 1. Search, move down to custom association row 2, trigger Return -> exact sequence saved
+    {
+        auto* dlg = new AutoTypeQuickDialog();
+        QPointer<AutoTypeQuickDialog> guard(dlg);
+        dlg->setMatches({}, {db}, {}, QStringLiteral("Firefox"), {}, [&](const QPair<Entry*, QString>& match, bool) {
+            triggered.append(match);
+        });
+        dlg->show();
+        dlg->activateWindow();
+        QVERIFY(QTest::qWaitForWindowActive(dlg));
+
+        auto* search = dlg->findChild<QLineEdit*>(QStringLiteral("autoTypeSearchInput"));
+        auto* list = dlg->findChild<QListWidget*>(QStringLiteral("autoTypeEntryList"));
+        QVERIFY(search && list);
+        QCOMPARE(list->count(), 4);
+
+        search->setFocus();
+        QTest::keyClicks(search, QStringLiteral("Work - GitHub"));
+        QTRY_COMPARE(list->count(), 3);
+        QCOMPARE(list->currentRow(), 0); // githubAlpha
+
+        QTest::keyClick(search, Qt::Key_Down);
+        QTest::keyClick(search, Qt::Key_Down);
+        QCOMPARE(list->currentRow(), 2); // githubBeta custom {PASSWORD}{ENTER}
+
+        QTest::keyClick(search, Qt::Key_Return);
+        QTRY_COMPARE(triggered.size(), 1);
+        QCOMPARE(triggered.last().first, githubBeta);
+        QCOMPARE(triggered.last().second, QStringLiteral("{PASSWORD}{ENTER}"));
+        QTRY_VERIFY(guard.isNull());
+    }
+
+    // 2. Reopen after 20s: exact search + exact row restored; trigger Ctrl+1 ({USERNAME})
+    clock->advanceSecond(20);
+    {
+        auto* dlg = new AutoTypeQuickDialog();
+        QPointer<AutoTypeQuickDialog> guard(dlg);
+        dlg->setMatches({},
+                        {db},
+                        {githubBeta, QStringLiteral("{PASSWORD}{ENTER}")},
+                        QStringLiteral("Firefox"),
+                        {},
+                        [&](const QPair<Entry*, QString>& match, bool) { triggered.append(match); });
+        dlg->show();
+        dlg->activateWindow();
+        QVERIFY(QTest::qWaitForWindowActive(dlg));
+
+        auto* search = dlg->findChild<QLineEdit*>(QStringLiteral("autoTypeSearchInput"));
+        auto* list = dlg->findChild<QListWidget*>(QStringLiteral("autoTypeEntryList"));
+        QVERIFY(search && list);
+        QCOMPARE(search->text(), QStringLiteral("Work - GitHub"));
+        QCOMPARE(search->selectedText(), QStringLiteral("Work - GitHub"));
+        QCOMPARE(list->count(), 3);
+        QCOMPARE(list->currentRow(), 2);
+
+        // Select row 1 (githubBeta default sequence), then execute Ctrl+1 ({USERNAME})
+        QTest::keyClick(search, Qt::Key_Up);
+        QCOMPARE(list->currentRow(), 1);
+        QTest::keyClick(search, Qt::Key_1, Qt::ControlModifier);
+        QTRY_COMPARE(triggered.size(), 2);
+        QCOMPARE(triggered.last().first, githubBeta);
+        QCOMPARE(triggered.last().second, QStringLiteral("{USERNAME}"));
+        QTRY_VERIFY(guard.isNull());
+    }
+
+    // 3. Reopen after Ctrl+1 ({USERNAME}): UUID fallback keeps githubBeta (row 1) selected instead of resetting to row
+    // 0,
+    //    and Ctrl+C copies password rather than auto-selected search text!
+    clock->advanceSecond(20);
+    {
+        QApplication::clipboard()->clear();
+        auto* dlg = new AutoTypeQuickDialog();
+        QPointer<AutoTypeQuickDialog> guard(dlg);
+        dlg->setMatches({},
+                        {db},
+                        {githubBeta, QStringLiteral("{USERNAME}")},
+                        QStringLiteral("Firefox"),
+                        {},
+                        [&](const QPair<Entry*, QString>& match, bool) { triggered.append(match); });
+        dlg->show();
+        dlg->activateWindow();
+        QVERIFY(QTest::qWaitForWindowActive(dlg));
+
+        auto* search = dlg->findChild<QLineEdit*>(QStringLiteral("autoTypeSearchInput"));
+        auto* list = dlg->findChild<QListWidget*>(QStringLiteral("autoTypeEntryList"));
+        QVERIFY(search && list);
+        QCOMPARE(search->text(), QStringLiteral("Work - GitHub"));
+        QCOMPARE(search->selectedText(), QStringLiteral("Work - GitHub"));
+        QCOMPARE(list->currentRow(), 1);
+
+        QTest::keyClick(search, Qt::Key_C, Qt::ControlModifier);
+        QTRY_COMPARE(QApplication::clipboard()->text(), QStringLiteral("BetaPass!2"));
+        QTRY_VERIFY(guard.isNull());
+    }
+
+    // 4. Advance 50s (rolling TTL: 90s total since #1, 50s since Copy #3): search & githubBeta still restored,
+    //    and typing overwrites the auto-selected search string immediately.
+    clock->advanceSecond(50);
+    {
+        auto* dlg = new AutoTypeQuickDialog();
+        QPointer<AutoTypeQuickDialog> guard(dlg);
+        dlg->setMatches({}, {db}, {}, QStringLiteral("Firefox"), {}, [&](const QPair<Entry*, QString>& match, bool) {
+            triggered.append(match);
+        });
+        dlg->show();
+        dlg->activateWindow();
+        QVERIFY(QTest::qWaitForWindowActive(dlg));
+
+        auto* search = dlg->findChild<QLineEdit*>(QStringLiteral("autoTypeSearchInput"));
+        auto* list = dlg->findChild<QListWidget*>(QStringLiteral("autoTypeEntryList"));
+        QVERIFY(search && list);
+        QCOMPARE(search->text(), QStringLiteral("Work - GitHub"));
+        QCOMPARE(search->selectedText(), QStringLiteral("Work - GitHub"));
+        QCOMPARE(list->currentRow(), 1);
+
+        QTest::keyClicks(search, QStringLiteral("GitLab"));
+        QTRY_COMPARE(search->text(), QStringLiteral("GitLab"));
+        QTRY_COMPARE(list->count(), 1);
+
+        dlg->reject();
+        QTRY_VERIFY(guard.isNull());
+    }
+
+    // 5. Different non-empty windowTitle WITH direct matches ignores prior window's search
+    {
+        auto* dlg = new AutoTypeQuickDialog();
+        QPointer<AutoTypeQuickDialog> guard(dlg);
+        dlg->setMatches({{githubAlpha, githubAlpha->effectiveAutoTypeSequence()}},
+                        {db},
+                        {},
+                        QStringLiteral("GitHub - Sign in"),
+                        {},
+                        [&](const QPair<Entry*, QString>& match, bool) { triggered.append(match); });
+        dlg->show();
+        dlg->activateWindow();
+        QVERIFY(QTest::qWaitForWindowActive(dlg));
+
+        auto* search = dlg->findChild<QLineEdit*>(QStringLiteral("autoTypeSearchInput"));
+        auto* allBtn = dlg->findChild<QPushButton*>(QStringLiteral("autoTypeAllEntriesButton"));
+        auto* list = dlg->findChild<QListWidget*>(QStringLiteral("autoTypeEntryList"));
+        QVERIFY(search && allBtn && list);
+        QVERIFY(search->text().isEmpty());
+        QVERIFY(!allBtn->isChecked());
+        QCOMPARE(list->count(), 1);
+
+        dlg->reject();
+        QTRY_VERIFY(guard.isNull());
+    }
+
+    // 6. clearRecentState() (as invoked on vault lock) resets search and selection immediately
+    {
+        auto* dlg = new AutoTypeQuickDialog();
+        QPointer<AutoTypeQuickDialog> guard(dlg);
+        dlg->setMatches({}, {db}, {}, QStringLiteral("Notes"), {}, [&](const QPair<Entry*, QString>& match, bool) {
+            triggered.append(match);
+        });
+        dlg->show();
+        dlg->activateWindow();
+        QVERIFY(QTest::qWaitForWindowActive(dlg));
+
+        auto* search = dlg->findChild<QLineEdit*>(QStringLiteral("autoTypeSearchInput"));
+        QTest::keyClicks(search, QStringLiteral("GitLab"));
+        QTRY_COMPARE(dlg->findChild<QListWidget*>(QStringLiteral("autoTypeEntryList"))->count(), 1);
+        dlg->reject();
+        QTRY_VERIFY(guard.isNull());
+    }
+
+    AutoTypeQuickDialog::clearRecentState();
+
+    {
+        auto* dlg = new AutoTypeQuickDialog();
+        QPointer<AutoTypeQuickDialog> guard(dlg);
+        dlg->setMatches({}, {db}, {}, QStringLiteral("Notes"), {}, [&](const QPair<Entry*, QString>& match, bool) {
+            triggered.append(match);
+        });
+        dlg->show();
+        dlg->activateWindow();
+        QVERIFY(QTest::qWaitForWindowActive(dlg));
+
+        auto* search = dlg->findChild<QLineEdit*>(QStringLiteral("autoTypeSearchInput"));
+        auto* list = dlg->findChild<QListWidget*>(QStringLiteral("autoTypeEntryList"));
+        auto* copyUserBtn = dlg->findChild<QPushButton*>(QStringLiteral("autoTypeCopyUserButton"));
+        QVERIFY(search && list && copyUserBtn);
+        QVERIFY(search->text().isEmpty());
+        QCOMPARE(list->count(), 4);
+        QCOMPARE(list->currentRow(), 0);
+
+        // Save search + copy action, then let TTL expire completely
+        QTest::keyClicks(search, QStringLiteral("Work - GitHub"));
+        QTRY_COMPARE(list->count(), 3);
+        QTest::keyClick(search, Qt::Key_Down);
+        QCOMPARE(list->currentRow(), 1);
+        copyUserBtn->click();
+        QTRY_VERIFY(guard.isNull());
+    }
+
+    // 7. TTL expiration clears search and selection
+    clock->advanceSecond(static_cast<int>(AutoTypeQuickDialog::recentStateTtlMs() / 1000) + 2);
+    {
+        auto* dlg = new AutoTypeQuickDialog();
+        QPointer<AutoTypeQuickDialog> guard(dlg);
+        dlg->setMatches({}, {db}, {}, QStringLiteral("Notes"), {}, [&](const QPair<Entry*, QString>& match, bool) {
+            triggered.append(match);
+        });
+        dlg->show();
+        dlg->activateWindow();
+        QVERIFY(QTest::qWaitForWindowActive(dlg));
+
+        auto* search = dlg->findChild<QLineEdit*>(QStringLiteral("autoTypeSearchInput"));
+        auto* list = dlg->findChild<QListWidget*>(QStringLiteral("autoTypeEntryList"));
+        QVERIFY(search && list);
+        QVERIFY(search->text().isEmpty());
+        QCOMPARE(list->count(), 4);
+        QCOMPARE(list->currentRow(), 0);
+
+        dlg->reject();
+        QTRY_VERIFY(guard.isNull());
+    }
+
+    AutoTypeQuickDialog::clearRecentState();
+    QApplication::clipboard()->clear();
 }
 
 #include "TestModernGui.moc"

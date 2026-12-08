@@ -18,6 +18,7 @@
 #include "NixUtils.h"
 
 #include "autotype/AutoType.h"
+#include "gui/osutils/nixutils/DesktopPortal.h"
 #include "gui/osutils/nixutils/GlobalShortcutsPortal.h"
 #include "gui/osutils/nixutils/RemoteDesktopPortal.h"
 
@@ -31,6 +32,7 @@
 #include <QDBusReply>
 #include <QDebug>
 #include <QDir>
+#include <QGuiApplication>
 #include <QMimeData>
 #include <QPointer>
 #include <QProcess>
@@ -39,8 +41,6 @@
 #include <QStyle>
 #include <QTextStream>
 #ifdef WITH_X11
-#include <QGuiApplication>
-
 #include "X11Funcs.h"
 #include <X11/XKBlib.h>
 #include <xcb/xproto.h>
@@ -82,6 +82,8 @@ NixUtils::NixUtils(QObject* parent)
         }
     }
 #endif
+
+    DesktopPortal::registerHostAppId(QGuiApplication::desktopFileName());
 
     // notify about system color scheme changes
     QDBusConnection sessionBus = QDBusConnection::sessionBus();

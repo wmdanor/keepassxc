@@ -23,6 +23,7 @@
 #include "gui/MessageBox.h"
 #include "xdp_globalshortcuts.h"
 
+#include <QDBusServiceWatcher>
 #include <QDebug>
 #include <QGuiApplication>
 #include <QTimer>
@@ -39,6 +40,17 @@ using XdpShortcuts = QList<XdpShortcut>;
 GlobalShortcutsPortal::GlobalShortcutsPortal(QObject* parent)
     : DesktopPortal(parent)
 {
+    m_portalWatcher = new QDBusServiceWatcher(QStringLiteral("org.freedesktop.portal.Desktop"),
+                                              QDBusConnection::sessionBus(),
+                                              QDBusServiceWatcher::WatchForRegistration,
+                                              this);
+    connect(m_portalWatcher, &QDBusServiceWatcher::serviceRegistered, this, [this] {
+        DesktopPortal::registerHostAppId(QGuiApplication::desktopFileName(), true);
+        closeSession();
+        m_shortcutsBound = false;
+        createSession();
+    });
+
     if (!isAvailable()) {
         return;
     }
@@ -82,6 +94,7 @@ GlobalShortcutsPortal::GlobalShortcutsPortal(QObject* parent)
                 }
             });
 
+    DesktopPortal::registerHostAppId(QGuiApplication::desktopFileName());
     createSession();
 }
 
@@ -101,6 +114,11 @@ void GlobalShortcutsPortal::configureShortcuts()
                              ? static_cast<QWidget*>(getMainWindow())
                              : (GuiFrontendHost::activeHost() ? GuiFrontendHost::activeHost()->window() : nullptr);
 
+    if (!hasSession() && isAvailable()) {
+        DesktopPortal::registerHostAppId(QGuiApplication::desktopFileName(), true);
+        createSession();
+    }
+
     if (!isAvailable() || !hasSession()) {
         MessageBox::warning(parentWidget,
                             tr("KeePassXC - Global Shortcuts"),
@@ -108,15 +126,10 @@ void GlobalShortcutsPortal::configureShortcuts()
         return;
     }
 
-    // Use the config flag to determine if shortcuts have been configured before.
-    // We cannot use ListShortcuts here because on GNOME, ListShortcuts always returns empty
-    // even after BindShortcuts was called (newer GNOME auto-applies previously saved shortcuts
-    // silently without populating the session's shortcuts array). Relying on ListShortcuts
-    // would cause BindShortcuts to be called again, but the portal rejects it (bound=true),
-    // resulting in no dialog being shown. On KDE, if this flag gets out-of-sync it doesn't matter because on startup
-    // we'll call BindShortcuts if ListShortcuts returns an empty list so the shortcuts will be bound before we get
-    // here.
-    if (config()->get(Config::GUI_XDPGlobalShortcutsConfigured).toBool()) {
+    // Use the config flag + confirmed portal binding to determine if shortcuts have already been bound
+    // for this desktop app ID. If switching to a new app ID (e.g. a side-by-side Modern build) or a
+    // previous BindShortcuts call failed before app-ID registration, bind directly first.
+    if (config()->get(Config::GUI_XDPGlobalShortcutsConfigured).toBool() && m_shortcutsBound) {
         // Already configured: portal v2+ can open a reconfiguration dialog directly
         if (s_shortcutsInterface->version() >= 2) {
             auto handleToken = portalRequest([](uint response, const QVariantMap&) { Q_UNUSED(response); });
@@ -146,16 +159,14 @@ void GlobalShortcutsPortal::configureShortcuts()
         return;
     }
 
-    // First-time setup: use BindShortcuts to present the user with a system dialog.
-    // bindShortcutsToCurrentSession() skips BindShortcuts when the config flag is false,
-    // so the session's bound flag is still false and this call will succeed.
+    // First-time setup (or unbound session): present the portal shortcut binding dialog.
     callBindShortcuts();
 }
 
 void GlobalShortcutsPortal::onSessionClosed(const QVariantMap& details)
 {
     Q_UNUSED(details)
-
+    m_shortcutsBound = false;
     QTimer::singleShot(1000, this, &GlobalShortcutsPortal::createSession);
 }
 
@@ -164,6 +175,8 @@ void GlobalShortcutsPortal::createSession()
     if (!isAvailable() || hasSession()) {
         return;
     }
+
+    DesktopPortal::registerHostAppId(QGuiApplication::desktopFileName());
 
     auto sessionHandleToken = DesktopPortal::prepareSession();
     auto expectedSessionPath = sessionPath();
@@ -222,6 +235,7 @@ void GlobalShortcutsPortal::bindShortcutsToCurrentSession()
 
         auto existing = qdbus_cast<XdpShortcuts>(listResults.value("shortcuts"));
         if (!existing.isEmpty()) {
+            m_shortcutsBound = true;
             for (const auto& [id, map] : existing) {
                 const QString desc = map.value(QStringLiteral("trigger_description")).toString();
                 m_shortcutDescriptions.insert(id, desc);
@@ -255,6 +269,7 @@ void GlobalShortcutsPortal::callBindShortcuts()
             qWarning() << "GlobalShortcutsPortal: BindShortcuts returned response" << bindResponse
                        << "(shortcut may still be active; known GNOME/KDE desktop portal quirk in older versions)";
         } else {
+            m_shortcutsBound = true;
             auto bound = qdbus_cast<XdpShortcuts>(bindResults.value("shortcuts"));
             if (!bound.isEmpty()) {
                 for (const auto& [id, map] : bound) {
