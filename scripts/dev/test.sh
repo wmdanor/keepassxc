@@ -108,12 +108,13 @@ import time
 
 bin_path = sys.argv[1]
 cases = [
-    ("default_classic", None, ""),
-    ("config_modern", None, "[GUI]\nInterface=modern\n"),
-    ("env_override_classic", "classic", "[GUI]\nInterface=modern\n"),
+    ("default_classic", None, [], ""),
+    ("config_modern", None, [], "[GUI]\nInterface=modern\n"),
+    ("env_override_classic", "classic", [], "[GUI]\nInterface=modern\n"),
+    ("invalid_app_id_sanitized", "modern", ["--app-id", "bad/id;rm -rf"], "[GUI]\nInterface=modern\n"),
 ]
 
-for name, env_override, ini_content in cases:
+for name, env_override, extra_args, ini_content in cases:
     root = tempfile.mkdtemp(prefix=f"kpxc_smoke_{name}_")
     try:
         for sub in ("home", "cfg", "run", "tmp"):
@@ -131,15 +132,18 @@ for name, env_override, ini_content in cases:
 
         env = os.environ.copy()
         env.pop("KEEPASSXC_GUI", None)
+        env.pop("KEEPASSXC_APP_ID", None)
         if env_override is not None:
             env["KEEPASSXC_GUI"] = env_override
+        if name == "invalid_app_id_sanitized":
+            env["KEEPASSXC_APP_ID"] = "invalid/app;id"
         env["HOME"] = os.path.join(root, "home")
         env["XDG_CONFIG_HOME"] = os.path.join(root, "cfg")
         env["XDG_RUNTIME_DIR"] = os.path.join(root, "run")
         env["TMPDIR"] = os.path.join(root, "tmp")
 
         proc = subprocess.Popen(
-            [bin_path, "--config", cfg_file, "--localconfig", local_cfg],
+            [bin_path, "--config", cfg_file, "--localconfig", local_cfg, *extra_args],
             env=env,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,

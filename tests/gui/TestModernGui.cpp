@@ -52,6 +52,7 @@
 #include "gui2/ModernTheme.h"
 #include "gui2/ModernWindow.h"
 #include "gui2/PasswordGeneratorPanel.h"
+#include "gui2/RemoteSyncState.h"
 #include "gui2/TemplateEditorDialog.h"
 #include "keeshare/KeeShare.h"
 #include "keeshare/KeeShareSettings.h"
@@ -82,6 +83,8 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QImage>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QLabel>
 #include <QLineEdit>
 #include <QListWidget>
@@ -305,6 +308,8 @@ private slots:
     void testConvenienceParityActions();
     void testAutoTypeQuickDialogRecentStatePersistence();
     void testTemplateCreateEditCustomizeAndSaveFromEntry();
+    void testRemoteSyncStateUnitAndCorruptConfig();
+    void testSecurityPlainTextLockAndLockedShortcuts();
 
 private:
     QString createDisposableVault(const QString& filename, QUuid* entryUuid = nullptr);
@@ -4358,6 +4363,317 @@ void TestModernGui::testTemplateCreateEditCustomizeAndSaveFromEntry()
         ed->reject();
     });
     editFieldsBtn->click();
+}
+
+void TestModernGui::testRemoteSyncStateUnitAndCorruptConfig()
+{
+    auto resetSyncCfg = qScopeGuard([] { config()->remove(Config::GUI_RemoteSyncState); });
+    config()->remove(Config::GUI_RemoteSyncState);
+
+    QCOMPARE(RemoteSyncState::normalizeDatabaseKey(QString()), QString());
+    QCOMPARE(RemoteSyncState::normalizeDatabaseKey(QStringLiteral("   ")), QString());
+
+    const QString samplePath = m_dir.filePath(QStringLiteral("sync-unit.kdbx"));
+    {
+        QFile f(samplePath);
+        QVERIFY(f.open(QIODevice::WriteOnly));
+        f.write("alpha-bytes");
+    }
+    QCOMPARE(RemoteSyncState::normalizeDatabaseKey(QStringLiteral("  ") + samplePath + QStringLiteral("  ")),
+             QFileInfo(samplePath).canonicalFilePath());
+
+    QVERIFY(RemoteSyncState::computeFileSha256(QString()).isEmpty());
+    QVERIFY(RemoteSyncState::computeFileSha256(m_dir.filePath(QStringLiteral("does-not-exist.kdbx"))).isEmpty());
+    const QString sha1 = RemoteSyncState::computeFileSha256(samplePath);
+    QCOMPARE(sha1.size(), 64);
+    {
+        QFile f(samplePath);
+        QVERIFY(f.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        f.write("beta-bytes-updated");
+    }
+    const QString sha2 = RemoteSyncState::computeFileSha256(samplePath);
+    QCOMPARE(sha2.size(), 64);
+    QVERIFY(sha1 != sha2);
+
+    // Resilience against corrupt JSON and unexpected JSON root types
+    for (const auto& corruptValue : {QString(), QStringLiteral("{not valid json"), QStringLiteral("[1, 2, 3]")}) {
+        config()->set(Config::GUI_RemoteSyncState, corruptValue);
+        const auto rec = RemoteSyncState::loadForDatabase(samplePath);
+        QVERIFY(rec.lastProfile.isEmpty());
+        QVERIFY(rec.profiles.isEmpty());
+    }
+
+    // Bounded LRU storage (max 32 DB keys retained, newest kept, oldest evicted)
+    config()->remove(Config::GUI_RemoteSyncState);
+    QString oldestKey;
+    QString newestKey;
+    for (int i = 0; i < 35; ++i) {
+        const QString dbPath = m_dir.filePath(QStringLiteral("lru_%1.kdbx").arg(i, 2, 10, QLatin1Char('0')));
+        {
+            QFile f(dbPath);
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            f.write("db");
+        }
+        const QString canonicalKey = RemoteSyncState::normalizeDatabaseKey(dbPath);
+        if (i == 0) {
+            oldestKey = canonicalKey;
+        }
+        if (i == 34) {
+            newestKey = canonicalKey;
+        }
+        RemoteSyncState::DatabaseRecord rec;
+        rec.lastProfile = QStringLiteral("Cloud");
+        rec.profiles.insert(QStringLiteral("Cloud"), {1000 + i, sha2, QStringLiteral("up_to_date")});
+        RemoteSyncState::saveForDatabase(dbPath, rec);
+    }
+
+    const QJsonDocument storedDoc =
+        QJsonDocument::fromJson(config()->get(Config::GUI_RemoteSyncState).toString().toUtf8());
+    QVERIFY(storedDoc.isObject());
+    const QJsonObject storedObj = storedDoc.object();
+    QVERIFY(storedObj.size() <= 32);
+    QVERIFY(storedObj.contains(newestKey));
+    QVERIFY(!storedObj.contains(oldestKey));
+
+    // Outcome codes and relative/absolute time formatting edge cases
+    QCOMPARE(RemoteSyncState::outcomeCode(true, true, true), QStringLiteral("pulled_pushed"));
+    QCOMPARE(RemoteSyncState::outcomeCode(true, false, false), QStringLiteral("pulled"));
+    QCOMPARE(RemoteSyncState::outcomeCode(false, true, true), QStringLiteral("pushed"));
+    QCOMPARE(RemoteSyncState::outcomeCode(false, false, false), QStringLiteral("up_to_date"));
+    QVERIFY(!RemoteSyncState::formatOutcomeText(QStringLiteral("pulled_pushed")).isEmpty());
+    QVERIFY(!RemoteSyncState::formatOutcomeText(QStringLiteral("pulled")).isEmpty());
+    QVERIFY(!RemoteSyncState::formatOutcomeText(QStringLiteral("pushed")).isEmpty());
+    QVERIFY(!RemoteSyncState::formatOutcomeText(QStringLiteral("up_to_date")).isEmpty());
+    QVERIFY(RemoteSyncState::formatOutcomeText(QStringLiteral("unknown_code")).isEmpty());
+
+    const qint64 nowSec = QDateTime(QDate(2026, 6, 15), QTime(14, 30, 0), Qt::UTC).toSecsSinceEpoch();
+    QVERIFY(RemoteSyncState::formatRelativeTime(0, nowSec).isEmpty());
+    QVERIFY(RemoteSyncState::formatRelativeTime(-10, nowSec).isEmpty());
+    QCOMPARE(RemoteSyncState::formatRelativeTime(nowSec + 30, nowSec), QStringLiteral("just now"));
+    QCOMPARE(RemoteSyncState::formatRelativeTime(nowSec - 20, nowSec), QStringLiteral("just now"));
+    QCOMPARE(RemoteSyncState::formatRelativeTime(nowSec - 120, nowSec), QStringLiteral("2m ago"));
+    QCOMPARE(RemoteSyncState::formatRelativeTime(nowSec - 7200, nowSec), QStringLiteral("2h ago"));
+    QCOMPARE(RemoteSyncState::formatRelativeTime(nowSec - 2 * 86400, nowSec), QStringLiteral("2d ago"));
+    const QString olderRel = RemoteSyncState::formatRelativeTime(nowSec - 14 * 86400, nowSec);
+    QVERIFY(!olderRel.isEmpty() && !olderRel.contains(QStringLiteral("ago")));
+
+    QVERIFY(RemoteSyncState::formatAbsoluteTime(0, nowSec).isEmpty());
+    QVERIFY(RemoteSyncState::formatAbsoluteTime(nowSec - 60, nowSec).contains(QStringLiteral("Today")));
+    QVERIFY(RemoteSyncState::formatAbsoluteTime(nowSec - 86400, nowSec).contains(QStringLiteral("Yesterday")));
+    const QString olderAbs = RemoteSyncState::formatAbsoluteTime(nowSec - 5 * 86400, nowSec);
+    QVERIFY(!olderAbs.isEmpty() && !olderAbs.contains(QStringLiteral("Today"))
+            && !olderAbs.contains(QStringLiteral("Yesterday")));
+}
+
+void TestModernGui::testSecurityPlainTextLockAndLockedShortcuts()
+{
+    const auto path = m_dir.filePath(QStringLiteral("security-gui.kdbx"));
+    {
+        Database db;
+        QVERIFY(db.setKey(m_key));
+        auto* grp = new Group();
+        grp->setUuid(QUuid::createUuid());
+        grp->setName(QStringLiteral("<h1>SecGroup</h1>"));
+        grp->setParent(db.rootGroup());
+
+        auto* entry = new Entry();
+        entry->setUuid(QUuid::createUuid());
+        entry->setTitle(QStringLiteral("<b>Title</b>"));
+        entry->setUsername(QStringLiteral("<img src=x>"));
+        entry->setPassword(QStringLiteral("SuperSecret!99"));
+        entry->setUrl(QStringLiteral("https://example.com"));
+        entry->setNotes(QStringLiteral("<i>SecretNote</i>"));
+        entry->attributes()->set(QStringLiteral("<u>Key</u>"), QStringLiteral("<script>alert(1)</script>"), false);
+        entry->setGroup(grp);
+
+        QString err;
+        QVERIFY2(db.saveAs(path, Database::Atomic, {}, &err), qPrintable(err));
+    }
+
+    m_window->openDatabase(path, QStringLiteral("disposable"));
+    auto* pages = m_window->findChild<QStackedWidget*>();
+    auto* entries = m_window->findChild<QListWidget*>(QStringLiteral("entryList"));
+    auto* searchEdit = m_window->findChild<QLineEdit*>(QStringLiteral("searchLineEdit"));
+    auto* detailScroll = m_window->findChild<QScrollArea*>(QStringLiteral("detailScroll"));
+    auto* genBtn = m_window->findChild<QPushButton*>(QStringLiteral("generatorButton"));
+    QVERIFY(pages && entries && searchEdit && detailScroll && genBtn);
+    QTRY_COMPARE(pages->currentIndex(), 1);
+    QTRY_VERIFY(entries->count() >= 1);
+
+    // 1. PlainText anti-HTML injection checks in detail labels
+    auto* titleLbl = m_window->findChild<QLabel*>(QStringLiteral("viewEntryTitle"));
+    auto* customValLbl = m_window->findChild<QLabel*>(QStringLiteral("viewCustomField_<u>Key</u>"));
+    QVERIFY(titleLbl && customValLbl);
+    QCOMPARE(titleLbl->textFormat(), Qt::PlainText);
+    QCOMPARE(titleLbl->text(), QStringLiteral("<b>Title</b>"));
+    QCOMPARE(customValLbl->textFormat(), Qt::PlainText);
+    QCOMPARE(customValLbl->text(), QStringLiteral("<script>alert(1)</script>"));
+
+    bool sawUserHtmlLiteral = false;
+    bool sawNotesHtmlLiteral = false;
+    for (const auto* lbl : detailScroll->findChildren<QLabel*>()) {
+        if (lbl->text() == QStringLiteral("<img src=x>")) {
+            QCOMPARE(lbl->textFormat(), Qt::PlainText);
+            sawUserHtmlLiteral = true;
+        }
+        if (lbl->text() == QStringLiteral("<i>SecretNote</i>")) {
+            QCOMPARE(lbl->textFormat(), Qt::PlainText);
+            sawNotesHtmlLiteral = true;
+        }
+    }
+    QVERIFY(sawUserHtmlLiteral && sawNotesHtmlLiteral);
+
+    // 2. Reveal secret, copy to clipboard, populate search, open standalone generator -> lockRequested clears all
+    auto* pwReveal = m_window->findChild<QPushButton*>(QStringLiteral("viewPasswordReveal"));
+    auto* pwValue = m_window->findChild<QLabel*>(QStringLiteral("viewPasswordValue"));
+    auto* pwCopy = m_window->findChild<QPushButton*>(QStringLiteral("viewPasswordCopy"));
+    QVERIFY(pwReveal && pwValue && pwCopy);
+
+    pwReveal->click();
+    QCOMPARE(pwValue->text(), QStringLiteral("SuperSecret!99"));
+    pwCopy->click();
+    QCOMPARE(QApplication::clipboard()->text(), QStringLiteral("SuperSecret!99"));
+    searchEdit->setText(QStringLiteral("Title"));
+
+    genBtn->click();
+    QTRY_VERIFY(m_window->findChild<QDialog*>(QStringLiteral("modernDialog")) != nullptr);
+    QPointer<QDialog> genDialog = m_window->findChild<QDialog*>(QStringLiteral("modernDialog"));
+    QVERIFY(genDialog && genDialog->isVisible());
+
+    emit kpxcApp->lockRequested();
+    QApplication::processEvents();
+
+    QTRY_COMPARE(pages->currentIndex(), 0);
+    QVERIFY(QApplication::clipboard()->text().isEmpty());
+    QVERIFY(searchEdit->text().isEmpty());
+    QCOMPARE(entries->count(), 0);
+    QTRY_VERIFY(genDialog.isNull() || !genDialog->isVisible());
+    for (const auto* lbl : detailScroll->findChildren<QLabel*>()) {
+        QVERIFY(!lbl->text().contains(QStringLiteral("SuperSecret!99")));
+    }
+
+    // 3. Locked-state shortcuts are safely ignored with zero crashes or clipboard side-effects
+    for (const auto& shortcut : {
+             QKeySequence(QStringLiteral("Ctrl+C")),
+             QKeySequence(QStringLiteral("Ctrl+B")),
+             QKeySequence(QStringLiteral("Ctrl+D")),
+             QKeySequence(QStringLiteral("Ctrl+T")),
+             QKeySequence(QStringLiteral("Ctrl+U")),
+             QKeySequence(QStringLiteral("Ctrl+Shift+T")),
+             QKeySequence(QStringLiteral("Ctrl+Shift+S")),
+             QKeySequence(Qt::Key_F2),
+             QKeySequence(Qt::Key_Delete),
+             QKeySequence(QStringLiteral("Ctrl+N")),
+             QKeySequence(QStringLiteral("Ctrl+S")),
+         }) {
+        const auto comb = shortcut[0];
+        QTest::keyClick(m_window.get(), comb.key(), comb.keyboardModifiers());
+    }
+    emit kpxcApp->lockRequested();
+    QApplication::processEvents();
+    QCOMPARE(pages->currentIndex(), 0);
+    QVERIFY(QApplication::clipboard()->text().isEmpty());
+
+    // 4. TemplateEditorDialog validation & TemplateManagerDialog built-in protection + Duplicate/Delete regressions
+    m_window->openDatabase(path, QStringLiteral("disposable"));
+    QTRY_COMPARE(pages->currentIndex(), 1);
+
+    auto* templateButton = m_window->findChild<QPushButton*>(QStringLiteral("newTemplateButton"));
+    QVERIFY(templateButton && templateButton->menu());
+    auto* templateMenu = templateButton->menu();
+    QMetaObject::invokeMethod(templateMenu, "aboutToShow", Qt::DirectConnection);
+    auto* newTemplateAction = templateMenu->findChild<QAction*>(QStringLiteral("actionNewTemplateDefinition"));
+    QVERIFY(newTemplateAction);
+
+    handleModalDialogByName(QStringLiteral("templateEditorDialog"), [](QDialog* dlg) {
+        auto* nameEdit = dlg->findChild<QLineEdit*>(QStringLiteral("templateNameEdit"));
+        auto* errLabel = dlg->findChild<QLabel*>(QStringLiteral("templateEditorError"));
+        auto* addFieldBtn = dlg->findChild<QPushButton*>(QStringLiteral("templateAddFieldButton"));
+        auto* saveBtn = dlg->findChild<QPushButton*>(QStringLiteral("templateEditorSave"));
+        QVERIFY(nameEdit && errLabel && addFieldBtn && saveBtn);
+
+        // Empty name stays open with inline error
+        saveBtn->click();
+        QVERIFY(errLabel->isVisible() && dlg->isVisible());
+
+        // Duplicate field keys rejected
+        nameEdit->setText(QStringLiteral("BadTmpl"));
+        addFieldBtn->click();
+        addFieldBtn->click();
+        const auto labels = dlg->findChildren<QLineEdit*>(QStringLiteral("templateFieldLabelEdit"));
+        QCOMPARE(labels.size(), 2);
+        labels[0]->setText(QStringLiteral("Dup"));
+        labels[1]->setText(QStringLiteral("Dup"));
+        saveBtn->click();
+        QVERIFY(errLabel->isVisible() && dlg->isVisible());
+
+        // Reserved key rejected
+        labels[1]->setText(QStringLiteral("_etm_reserved"));
+        saveBtn->click();
+        QVERIFY(errLabel->isVisible() && dlg->isVisible());
+
+        // Valid input accepts cleanly
+        labels[1]->setText(QStringLiteral("ValidField"));
+        saveBtn->click();
+    });
+    newTemplateAction->trigger();
+
+    QMetaObject::invokeMethod(templateMenu, "aboutToShow", Qt::DirectConnection);
+    auto* manageTemplatesAction = templateMenu->findChild<QAction*>(QStringLiteral("actionManageTemplates"));
+    QVERIFY(manageTemplatesAction);
+    handleModalDialogByName(QStringLiteral("templateManagerDialog"), [this](QDialog* mgr) {
+        auto* list = mgr->findChild<QListWidget*>(QStringLiteral("templateManagerList"));
+        auto* dupBtn = mgr->findChild<QPushButton*>(QStringLiteral("templateManagerDuplicateButton"));
+        auto* deleteBtn = mgr->findChild<QPushButton*>(QStringLiteral("templateManagerDeleteButton"));
+        auto* closeBtn = mgr->findChild<QPushButton*>(QStringLiteral("templateManagerCloseButton"));
+        QVERIFY(list && dupBtn && deleteBtn && closeBtn);
+
+        const auto selectByPrefix = [list](const QString& prefix) -> bool {
+            for (int i = 0; i < list->count(); ++i) {
+                if (list->item(i)->text().startsWith(prefix)) {
+                    list->setCurrentRow(i);
+                    return true;
+                }
+            }
+            return false;
+        };
+
+        // Built-in template cannot be deleted
+        QVERIFY(selectByPrefix(QStringLiteral("Identity  —")));
+        QVERIFY(!deleteBtn->isEnabled());
+
+        // Custom vault template can be duplicated and deleted
+        QVERIFY(selectByPrefix(QStringLiteral("BadTmpl  —")));
+        QVERIFY(deleteBtn->isEnabled());
+
+        handleModalDialogByName(QStringLiteral("templateEditorDialog"), [](QDialog* ed) {
+            auto* saveBtn = ed->findChild<QPushButton*>(QStringLiteral("templateEditorSave"));
+            QVERIFY(saveBtn);
+            saveBtn->click();
+        });
+        dupBtn->click();
+        QVERIFY(selectByPrefix(QStringLiteral("BadTmpl Copy  —")));
+
+        QVERIFY(selectByPrefix(QStringLiteral("BadTmpl  —")));
+        bool clickedYes = false;
+        handleNextMessageBox([&clickedYes](QMessageBox* box) {
+            for (auto* button : box->buttons()) {
+                if (box->buttonRole(button) == QMessageBox::YesRole) {
+                    clickedYes = true;
+                    button->click();
+                    return;
+                }
+            }
+            QFAIL("Expected YesRole button in template delete confirmation dialog");
+        });
+        deleteBtn->click();
+        QVERIFY(clickedYes);
+
+        QVERIFY(!selectByPrefix(QStringLiteral("BadTmpl  —")));
+        QVERIFY(selectByPrefix(QStringLiteral("BadTmpl Copy  —")));
+        closeBtn->click();
+    });
+    manageTemplatesAction->trigger();
 }
 
 #include "TestModernGui.moc"

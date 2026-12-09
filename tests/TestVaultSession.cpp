@@ -19,8 +19,10 @@
 #include "core/Config.h"
 #include "core/CustomData.h"
 #include "core/Database.h"
+#include "core/EntryAttributes.h"
 #include "core/Group.h"
 #include "core/Metadata.h"
+#include "core/Resources.h"
 #include "core/Tools.h"
 #include "core/Totp.h"
 #include "core/VaultSession.h"
@@ -84,6 +86,7 @@ private slots:
     void testGroupAdvancedOperations();
     void testBackupCloneOrderAndBatchTags();
     void testCreateUpdateMaterializeAndSaveEntryAsTemplate();
+    void testSecurityAndTemplateValidationRegressions();
 
 private:
     QTemporaryDir m_dir;
@@ -2366,6 +2369,179 @@ void TestVaultSession::testCreateUpdateMaterializeAndSaveEntryAsTemplate()
     QVERIFY(reopened.rootGroup()->findEntryByUuid(tmplId) != nullptr);
     QVERIFY(reopened.rootGroup()->findEntryByUuid(wifiUuid1) != nullptr);
     QVERIFY(reopened.rootGroup()->findEntryByUuid(derivedTmplId) != nullptr);
+}
+
+void TestVaultSession::testSecurityAndTemplateValidationRegressions()
+{
+    // 1. Custom wordlist removal rejects relative traversal and symlink escapes outside userWordlistPath
+    const QString userDirPath = resources()->userWordlistPath(QString());
+    QVERIFY(QDir().mkpath(userDirPath));
+    const QString canaryPath = m_dir.filePath(QStringLiteral("outside-canary.wordlist"));
+    {
+        QFile f(canaryPath);
+        QVERIFY(f.open(QIODevice::WriteOnly | QIODevice::Text));
+        QTextStream out(&f);
+        out << "keep-canary-file\n";
+    }
+    QVERIFY(QFile::exists(canaryPath));
+
+    QString error;
+    const QString traversalPath = QDir(userDirPath).filePath(QStringLiteral("../../outside-canary.wordlist"));
+    QVERIFY(!VaultSession::removeCustomWordList(traversalPath, &error));
+    QVERIFY(QFile::exists(canaryPath));
+
+    const QString symlinkPath =
+        QDir(userDirPath)
+            .filePath(QStringLiteral("kpxc-test-escape-%1.wordlist").arg(QUuid::createUuid().toString(QUuid::Id128)));
+    auto cleanupSymlink = qScopeGuard([&] { QFile::remove(symlinkPath); });
+    if (QFile::link(canaryPath, symlinkPath)) {
+        QVERIFY(!VaultSession::removeCustomWordList(symlinkPath, &error));
+        QVERIFY(QFile::exists(canaryPath));
+    }
+
+    // 2. Hidden internal attributes are blocked from fieldValue, historyFieldValue, and custom-field edits
+    const auto path = m_dir.filePath(QStringLiteral("security-regressions.kdbx"));
+    QUuid rootId;
+    {
+        Database db;
+        QVERIFY(db.setKey(m_key));
+        rootId = db.rootGroup()->uuid();
+        QString err;
+        QVERIFY2(db.saveAs(path, Database::Atomic, {}, &err), qPrintable(err));
+    }
+
+    VaultSession session;
+    QVERIFY2(session.unlock(path, QStringLiteral("disposable"), {}, &error), qPrintable(error));
+
+    VaultSession::EntryEdit baseEdit;
+    baseEdit.standardFields.insert(EntryAttributes::TitleKey, QStringLiteral("Protected Host"));
+    baseEdit.standardFields.insert(EntryAttributes::UserNameKey, QStringLiteral("alice"));
+    baseEdit.standardFields.insert(EntryAttributes::PasswordKey, QStringLiteral("InitSecret!1"));
+    baseEdit.customFields.append({std::nullopt, QStringLiteral("VisibleNote"), QStringLiteral("ok"), false});
+    const auto entryId = session.createEntry(rootId, baseEdit, &error);
+    QVERIFY2(!entryId.isNull(), qPrintable(error));
+
+    auto* rawEntry = session.legacyEntry(entryId);
+    QVERIFY(rawEntry);
+    rawEntry->attributes()->set(QStringLiteral("_etm_template"), QStringLiteral("1"));
+    rawEntry->attributes()->set(QStringLiteral("_etm_template_uuid"), QStringLiteral("DEADBEEF"));
+    rawEntry->attributes()->set(EntryAttributes::AdditionalUrlAttribute + QStringLiteral("_1"),
+                                QStringLiteral("https://extra.invalid"));
+    rawEntry->attributes()->set(EntryAttributes::RememberCmdExecAttr, QStringLiteral("1"));
+    rawEntry->attributes()->set(Totp::ATTRIBUTE_SEED, QStringLiteral("JBSWY3DPEHPK3PXP"), true);
+    rawEntry->attributes()->set(EntryAttributes::KPEX_PASSKEY_USERNAME, QStringLiteral("alice-pk"));
+
+    VaultSession::EntryEdit bumpEdit;
+    bumpEdit.standardFields.insert(EntryAttributes::TitleKey, QStringLiteral("Protected Host v2"));
+    bumpEdit.customFields.append({QStringLiteral("VisibleNote"), QStringLiteral("VisibleNote"), std::nullopt, false});
+    QVERIFY2(session.updateEntry(entryId, bumpEdit, &error), qPrintable(error));
+    QCOMPARE(session.details(entryId).history.size(), 1);
+
+    const QStringList hiddenKeys = {
+        QStringLiteral("_etm_template"),
+        QStringLiteral("_etm_template_uuid"),
+        EntryAttributes::AdditionalUrlAttribute + QStringLiteral("_1"),
+        EntryAttributes::RememberCmdExecAttr,
+        Totp::ATTRIBUTE_SEED,
+        EntryAttributes::KPEX_PASSKEY_USERNAME,
+    };
+    for (const auto& hiddenKey : hiddenKeys) {
+        QVERIFY2(session.fieldValue(entryId, hiddenKey).isEmpty(), qPrintable(hiddenKey));
+        QVERIFY2(session.historyFieldValue(entryId, 0, hiddenKey).isEmpty(), qPrintable(hiddenKey));
+    }
+    QCOMPARE(session.fieldValue(entryId, QStringLiteral("VisibleNote")), QStringLiteral("ok"));
+
+    for (const auto& reservedKey : {QStringLiteral("_etm_custom"),
+                                    EntryAttributes::KPEX_PASSKEY_USERNAME,
+                                    EntryAttributes::AdditionalUrlAttribute,
+                                    EntryAttributes::TitleKey}) {
+        VaultSession::EntryEdit badCustomEdit;
+        badCustomEdit.customFields.append({std::nullopt, reservedKey, QStringLiteral("x"), false});
+        QVERIFY2(!session.updateEntry(entryId, badCustomEdit, &error), qPrintable(reservedKey));
+    }
+
+    // 3. Template CRUD negative validation & recycled/non-template protection
+    {
+        VaultSession::TemplateDefinitionEdit emptyName;
+        emptyName.name = QStringLiteral("   ");
+        QVERIFY(session.createTemplate(emptyName, &error).isNull());
+        QVERIFY(!error.isEmpty());
+
+        VaultSession::TemplateDefinitionEdit emptyLabel;
+        emptyLabel.name = QStringLiteral("Valid Name");
+        emptyLabel.fields = {{QString(), QStringLiteral("   "), VaultSession::FieldType::Inline, false, true, 0, {}}};
+        QVERIFY(session.createTemplate(emptyLabel, &error).isNull());
+
+        VaultSession::TemplateDefinitionEdit dupKey;
+        dupKey.name = QStringLiteral("Dup Keys");
+        dupKey.fields = {
+            {QStringLiteral("Same"), QStringLiteral("Same"), VaultSession::FieldType::Inline, false, true, 0, {}},
+            {QStringLiteral("Same"), QStringLiteral("Same"), VaultSession::FieldType::Inline, false, true, 1, {}},
+        };
+        QVERIFY(session.createTemplate(dupKey, &error).isNull());
+
+        for (const auto& reservedKey : {EntryAttributes::TitleKey,
+                                        QStringLiteral("_etm_bad"),
+                                        Totp::ATTRIBUTE_OTP,
+                                        EntryAttributes::KPEX_PASSKEY_USERNAME}) {
+            VaultSession::TemplateDefinitionEdit reservedTmpl;
+            reservedTmpl.name = QStringLiteral("Reserved Test");
+            reservedTmpl.fields = {{reservedKey, reservedKey, VaultSession::FieldType::Inline, false, true, 0, {}}};
+            QVERIFY2(session.createTemplate(reservedTmpl, &error).isNull(), qPrintable(reservedKey));
+        }
+
+        VaultSession::EntryEdit regularEdit;
+        regularEdit.standardFields.insert(EntryAttributes::TitleKey, QStringLiteral("Regular Non-Template"));
+        const auto regularId = session.createEntry(rootId, regularEdit, &error);
+        QVERIFY2(!regularId.isNull(), qPrintable(error));
+
+        VaultSession::TemplateDefinitionEdit validEdit;
+        validEdit.name = QStringLiteral("Valid Template");
+        validEdit.fields = {
+            {QStringLiteral("Env"), QStringLiteral("Env"), VaultSession::FieldType::Inline, false, true, 0, {}}};
+        QVERIFY(!session.updateTemplate(regularId, validEdit, &error));
+
+        const auto tmplUuid = session.createTemplate(validEdit, &error);
+        QVERIFY2(!tmplUuid.isNull(), qPrintable(error));
+        QVERIFY2(session.recycleEntry(tmplUuid, &error), qPrintable(error));
+        QVERIFY(!session.updateTemplate(tmplUuid, validEdit, &error));
+        QVERIFY(!session.templateEditFromEntry(tmplUuid).has_value());
+        QVERIFY(!session.templateEditFromEntry(QUuid::createUuid()).has_value());
+    }
+
+    // 4. Unsafe URL schemes & placeholder-expanded cmd:// URLs rejected by launchUrl()
+    for (const auto& unsafeUrl : {
+             QStringLiteral("data:text/html,<script>alert(1)</script>"),
+             QStringLiteral("ftp://example.com/file"),
+             QStringLiteral("  CMD://calc.exe  "),
+             QStringLiteral("cmd://{USERNAME}"),
+         }) {
+        VaultSession::EntryEdit urlEdit;
+        urlEdit.standardFields.insert(EntryAttributes::TitleKey, QStringLiteral("URL Probe"));
+        urlEdit.standardFields.insert(EntryAttributes::UserNameKey, QStringLiteral("alice"));
+        urlEdit.standardFields.insert(EntryAttributes::URLKey, unsafeUrl);
+        const auto urlId = session.createEntry(rootId, urlEdit, &error);
+        QVERIFY2(!urlId.isNull(), qPrintable(error));
+        QVERIFY2(!session.launchUrl(urlId, &error).isValid(), qPrintable(unsafeUrl));
+    }
+
+    // 5. Lock boundary clears state & prevents mutations while locked
+    QVERIFY(session.hasChanges());
+    session.lock();
+    QVERIFY(!session.isUnlocked());
+    QVERIFY(!session.hasChanges());
+    QVERIFY(session.groups().isEmpty());
+    QVERIFY(session.entries(VaultSession::EntryFilter{}).isEmpty());
+
+    VaultSession::EntryEdit lockedEdit;
+    lockedEdit.standardFields.insert(EntryAttributes::TitleKey, QStringLiteral("Blocked"));
+    QVERIFY(session.createEntry(rootId, lockedEdit, &error).isNull());
+    QVERIFY(!session.updateEntry(entryId, lockedEdit, &error));
+
+    VaultSession::TemplateDefinitionEdit lockedTmpl;
+    lockedTmpl.name = QStringLiteral("Blocked");
+    QVERIFY(session.createTemplate(lockedTmpl, &error).isNull());
+    QVERIFY(!session.save(&error));
 }
 
 #include "TestVaultSession.moc"
