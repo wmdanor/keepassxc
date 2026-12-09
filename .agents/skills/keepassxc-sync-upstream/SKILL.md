@@ -1,10 +1,10 @@
 ---
 name: keepassxc-sync-upstream
-description: Sync upstream KeePassXC (develop or release tag) into the single-branch alternative-frontend fork (feature/alternative-gui). Performs a checkpointed, quota-interruptible deep scan of ALL upstream changes — even non-conflicting commits — to detect security hooks, core logic drift, null-MainWindow hazards, config/API changes, and Classic-to-Modern GUI integration work, producing a structured sync report and verified build.
+description: Sync upstream KeePassXC (develop or release tag) into protected modern-ui via a sync/* PR branch. Performs a checkpointed, quota-interruptible deep scan of ALL upstream changes — even non-conflicting commits — to detect security hooks, core logic drift, null-MainWindow hazards, config/API changes, and Classic-to-Modern GUI integration work, producing a structured sync report and verified PR ready for transparent Security Audit.
 ---
 # KeePassXC Upstream Sync & Alternative-Frontend Integration
 
-Safely sync upstream `keepassxreboot/keepassxc` changes into `feature/alternative-gui` while detecting **every** security, logic, API, config, or UX change that affects the alternative Modern GUI (`src/gui2/`) or `VaultSession` — **especially changes that merge cleanly with zero git conflicts**.
+Safely sync upstream `keepassxreboot/keepassxc` changes into **`modern-ui`** (on a short-lived `sync/<target-slug>` PR branch, never direct-pushing to protected `modern-ui`) while detecting **every** security, logic, API, config, or UX change that affects the alternative Modern GUI (`src/gui2/`) or `VaultSession` — **especially changes that merge cleanly with zero git conflicts**.
 
 This workflow is **quota-interruptible**: every phase and commit batch persists state to `checkpoint.md` and `sync-report.md` so large syncs can pause and resume across sessions without rescanning.
 
@@ -57,7 +57,7 @@ Store checkpoints outside git (e.g., `<artifact-dir>/upstream-sync/<target-slug>
 ### Phase 0: Initialize / Resume & Git Safety Snapshot
 1. Check for existing `checkpoint.md`. If present, read ONLY `checkpoint.md` (and open items in `sync-report.md`), verify `git status` and current `HEAD`, and resume at `next_action`.
 2. If starting fresh:
-   - Ensure working tree is clean (`git status --short`) and branch is `feature/alternative-gui`.
+   - Ensure working tree is clean (`git status --short`), starting from up-to-date `modern-ui` (create a dedicated PR branch `sync/<target-slug>` off `modern-ui` if protected).
    - Record `PRE_SYNC_HEAD=$(git rev-parse HEAD)`.
    - Ensure upstream target is fetched:
      - Check `git remote -v`. If no `upstream` remote exists, add read-only `git remote add upstream https://github.com/keepassxreboot/keepassxc.git` (or fetch from `origin` if user keeps `origin/develop` synced).
@@ -106,7 +106,7 @@ Before or alongside merging, perform these **6 mandatory deep sweeps** across `$
 **Save checkpoint after every batch/sweep.** If quota is low after Phase 2, pausing here delivers a complete, actionable audit report before touching git history!
 
 ### Phase 3: Execute Git Merge (or Requested Rebase)
-- Merge `NEW_UPSTREAM_TARGET` into `feature/alternative-gui` (`git merge --no-ff <NEW_UPSTREAM_TARGET>` or standard `git merge <NEW_UPSTREAM_TARGET>`).
+- Merge `NEW_UPSTREAM_TARGET` into your `sync/<target-slug>` PR branch off `modern-ui` (`git merge --no-ff <NEW_UPSTREAM_TARGET>` or standard `git merge <NEW_UPSTREAM_TARGET>`).
 - Resolve any textual conflicts carefully while enforcing every Fork Guardrail above.
 - Double-check `git diff $NEW_UPSTREAM_TARGET -- CHANGELOG.md` is empty (no fork modifications leaked into `CHANGELOG.md`).
 - Document every resolved conflict and rationale in `sync-report.md`.
@@ -126,8 +126,9 @@ Run the full repository verification gate (per `AGENTS.md`):
 5. If any theme, icon, style, or layout code in `src/gui2/` or `BaseStyle` changed: `./scripts/dev/capture-modern.sh /tmp/modern-verify` and visually inspect the generated Light and Dark PNGs.
 6. Record exact pass/fail counts in `sync-report.md`. **Save checkpoint.**
 
-### Phase 6: Finalize Documentation & Report
+### Phase 6: Finalize Documentation, PR & Audit Gate
 - Update `RELEASE_NOTES.md` (never `CHANGELOG.md`) with the new upstream base SHA/version and a concise summary of integrated Modern GUI / `VaultSession` updates.
+- Verify `./scripts/dev/security-hygiene.sh --base $PRE_SYNC_HEAD` and `./scripts/dev/test.sh all` pass cleanly, and push your `sync/<target-slug>` branch to open a PR targeting `modern-ui` (post a transparent Security Audit PR review/comment matching the HEAD commit SHA for the `security-audit/transparent-review` gate).
 - Verify `git status --short` is clean and summarize:
   - Upstream range synced (`OLD_UPSTREAM_BASE..NEW_UPSTREAM_TARGET`) & rollback SHA (`PRE_SYNC_HEAD`)
   - Conflicts resolved

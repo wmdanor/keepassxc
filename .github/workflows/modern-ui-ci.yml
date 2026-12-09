@@ -1,0 +1,107 @@
+name: "modern-ui CI"
+
+on:
+  pull_request:
+    branches:
+      - modern-ui
+  push:
+    branches:
+      - modern-ui
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  format-and-hygiene:
+    name: Format & Static Security Hygiene
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install formatting & hygiene tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang-format ripgrep
+
+      - name: Determine diff base commit
+        id: base
+        run: |
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            echo "sha=${{ github.event.pull_request.base.sha }}" >> "$GITHUB_OUTPUT"
+          elif git rev-parse --verify --quiet HEAD~1 >/dev/null; then
+            echo "sha=$(git rev-parse HEAD~1)" >> "$GITHUB_OUTPUT"
+          else
+            echo "sha=2bc4c18" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Check line-scoped clang-format compliance
+        run: ./scripts/dev/format.sh --check --base "${{ steps.base.outputs.sha }}"
+
+      - name: Run static security hygiene checks
+        run: ./scripts/dev/security-hygiene.sh --base "${{ steps.base.outputs.sha }}"
+
+      - name: Run PR security audit gate self-tests
+        run: python3 scripts/dev/check-pr-security-audit.py --self-test
+
+  build-and-regression:
+    name: Build & Regression Tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install KeePassXC Ubuntu 24.04 build & test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential \
+            cmake \
+            ninja-build \
+            ccache \
+            libbotan-2-dev \
+            libargon2-dev \
+            libminizip-dev \
+            zlib1g-dev \
+            libqrencode-dev \
+            libxi-dev \
+            libxkbcommon-dev \
+            libxtst-dev \
+            libpcsclite-dev \
+            libusb-1.0-0-dev \
+            libkeyutils-dev \
+            libreadline-dev \
+            qt6-base-dev \
+            qt6-base-dev-tools \
+            qt6-svg-dev \
+            qt6-tools-dev \
+            qt6-l10n-tools \
+            xvfb \
+            xauth \
+            dbus-x11
+
+      - name: Restore ccache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ccache
+          key: ccache-modern-ui-${{ runner.os }}-${{ hashFiles('CMakeLists.txt', 'src/CMakeLists.txt') }}
+          restore-keys: |
+            ccache-modern-ui-${{ runner.os }}-
+
+      - name: Configure CMake (with unit & GUI tests)
+        run: ./scripts/dev/configure.sh -DCMAKE_BUILD_TYPE=RelWithDebInfo -DKPXC_FEATURE_DOCS=OFF
+
+      - name: Build all targets (zero warnings)
+        run: cmake --build build -j"$(nproc)"
+
+      - name: Run full test suite (unit + Xvfb GUI + smoke)
+        run: ./scripts/dev/test.sh all

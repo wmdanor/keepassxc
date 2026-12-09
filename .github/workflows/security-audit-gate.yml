@@ -1,0 +1,38 @@
+name: "Transparent Security Audit Gate"
+
+on:
+  pull_request_target:
+    types: [opened, synchronize, reopened, ready_for_review]
+    branches:
+      - modern-ui
+  issue_comment:
+    types: [created, edited, deleted]
+  pull_request_review:
+    types: [submitted, edited]
+
+permissions:
+  contents: read
+  pull-requests: read
+  issues: read
+  statuses: write
+
+jobs:
+  audit-gate:
+    name: Transparent Security Audit Gate
+    if: github.event_name != 'issue_comment' || github.event.issue.pull_request != null
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      # Intentionally check out only trusted base branch scripts; never untrusted PR head code.
+      - name: Checkout trusted gate script from modern-ui
+        uses: actions/checkout@v4
+        with:
+          ref: modern-ui
+
+      - name: Evaluate transparent PR security audit & post commit status
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number || github.event.issue.number }}
+          TARGET_BRANCH: modern-ui
+        run: python3 scripts/dev/check-pr-security-audit.py

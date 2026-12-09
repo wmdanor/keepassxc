@@ -1,10 +1,10 @@
 # Release Notes
 
-All fork additions live on a single active branch, `feature/alternative-gui`, off upstream KeePassXC `develop` (`2bc4c18`), versioned with SemVer 2.0 prerelease tags:
+All active fork additions now live on the protected **`modern-ui`** branch off upstream KeePassXC `develop` (`2bc4c18`), versioned with SemVer 2.0 prerelease tags *(moved from `feature/alternative-gui` after stabilizing the feature set)*:
 
-- **`2.8.0-modern-gui.<N>`** (`feature/alternative-gui`): Includes the runtime GUI frontend registry / interface & theme switcher, `VaultSession` core layer, `ClassicBridge`, the Modern Qt Widgets frontend (`src/gui2/`), and agentic development tooling. (The earlier `feature/ui-switcher` stack branch was consolidated into `feature/alternative-gui`.)
+- **`2.8.0-modern-gui.<N>`** (`modern-ui`, formerly `feature/alternative-gui`): Includes the runtime GUI frontend registry / interface & theme switcher, `VaultSession` core layer, `ClassicBridge`, the Modern Qt Widgets frontend (`src/gui2/`), regression test suites, CI / transparent PR security audit gates, and agentic development tooling.
 
-Upstream [`CHANGELOG.md`](CHANGELOG.md) is left untouched so rebases/merges from `origin/develop` stay conflict-free.
+Upstream [`CHANGELOG.md`](CHANGELOG.md) is left untouched so merges from `origin/develop` stay low-conflict.
 
 ---
 
@@ -104,7 +104,7 @@ Branch: `feature/ui-switcher` (upstream PR candidate off `develop`)
 
 ## Versioning & Tagging Convention
 
-- **Active fork track (`feature/alternative-gui`)**: `2.8.0-modern-gui.<N>`
-- **Historical switcher baseline**: `2.8.0-ui-switcher.1` (preserved as tag; `feature/ui-switcher` branch was consolidated into `feature/alternative-gui`)
+- **Active fork track (`modern-ui`)**: `2.8.0-modern-gui.<N>` *(moved from `feature/alternative-gui`)*
+- **Historical switcher baseline**: `2.8.0-ui-switcher.1` (preserved as tag; `feature/ui-switcher` and `feature/alternative-gui` history consolidated into `modern-ui`)
 - KeePassXC's `CMakeLists.txt` automatically reads `git tag --points-at HEAD` when a tag matches `[0-9]+\.[0-9]+\.[0-9]+`, retains `KEEPASSXC_BUILD_TYPE=Snapshot` when a `-<prerelease>` suffix is present, and strips `-.*$` to `KEEPASSXC_VERSION_CLEAN=2.8.0` for packaging and version comparisons.
-- Do **not** edit upstream `CHANGELOG.md` for fork/experiment releases; append new sections here instead.
+- Do **not** edit upstream `CHANGELOG.md` for fork releases; append new sections here via Pull Request into `modern-ui`.

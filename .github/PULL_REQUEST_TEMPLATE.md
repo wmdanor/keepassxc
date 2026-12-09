@@ -1,22 +1,43 @@
-[NOTE]: # ( Describe your changes in detail. Explain large or complex code modifications. )
-[NOTE]: # ( If it fixes an open issue, please add "Fixes #XXX". )
-[NOTE]: # ( If you used Generative AI to write the majority of your code, you must state this. )
+## Change Summary
+<!-- Describe what changed, why, and any affected components (`src/core/VaultSession`, `src/gui2/`, `GuiFrontend`, shared upstream files). -->
 
+## Regression Tests Added / Updated
+<!-- New features, bug fixes, and security hardening targeting `modern-ui` require matching regression tests. -->
+- [ ] Unit / core tests added or updated (`tests/TestVaultSession.cpp`, `tests/TestConfig.cpp`)
+- [ ] GUI / integration tests added or updated (`tests/gui/TestModernGui.cpp`, `tests/gui/TestGui.cpp`)
+- [ ] Verified locally (`./scripts/dev/format.sh --check`, `./scripts/dev/security-hygiene.sh`, `./scripts/dev/test.sh all`)
+- [ ] Headless Light/Dark visual capture verified (`./scripts/dev/capture-modern.sh`) *(if `src/gui2/` UI/styles touched)*
 
-## Screenshots
-[NOTE]: # ( Do not include screenshots of your actual database! )
-[TIP]:  # ( Use View -> Allow Screen Capture )
+## Type of Change
+- [ ] Bug fix (non-breaking)
+- [ ] Security fix / hardening
+- [ ] New feature / UX enhancement
+- [ ] Upstream sync (`keepassxreboot/keepassxc`)
+- [ ] Docs / CI / tests only
 
+---
 
-## Testing strategy
-[NOTE]: # ( Please describe in detail how you tested your changes. )
-[TIP]:  # ( We expect new code to be covered by unit tests and include helpful comments. )
+## Transparent Security Audit Template (Required PR Comment)
+> Merging into `modern-ui` requires posting a public audit comment (or PR review) covering the PR's **current** `HEAD` commit SHA so `security-audit/transparent-review` turns green. New commits require re-auditing.
 
+```markdown
+<!-- security-audit-report -->
+## Security Audit
+- **Audited-Commit:** `<FULL_OR_SHORT_HEAD_SHA>`
+- **Audit-Status:** `PASS`
 
-## Type of change
-[NOTE]: # ( Please remove all lines which don't apply. )
-- ✅ Bug fix (non-breaking change that fixes an issue)
-- ✅ New feature (change that adds functionality)
-- ✅ Breaking change (causes existing functionality to change)
-- ✅ Refactor (significant modification to existing code)
-- ✅ Documentation (non-code change)
+### Scope & Threat Surface
+- Audited diff, modified modules, untrusted inputs, and trust boundaries.
+
+### Secrets, Memory & Clipboard
+- Secret lifetime, lock/clipboard clearing, zeroization, and anti-screen-capture hygiene.
+
+### Input Validation & UI Safety
+- PlainText rendering (`Qt::PlainText`), URL scheme allowlisting, path containment, bounds/state checks.
+
+### Regression Verification
+- Verification commands and pass counts (`format.sh --check`, `security-hygiene.sh`, `test.sh all`).
+
+### Findings
+- `None` (or detail findings with resolution verified in this PR).
+```

@@ -135,3 +135,31 @@ Whenever pausing before `COMPLETED`:
    - Completed units this session & findings count by severity
    - Exact paths to `checkpoint.md` and `report.md`
    - Exact next unit that will run on resume
+
+---
+
+## Publishing a Transparent PR Security Audit on GitHub (`modern-ui`)
+
+When auditing a Pull Request targeting `modern-ui`, post a public PR comment (or PR review) from an authorized maintainer account (`OWNER`, `MEMBER`, or `COLLABORATOR`) using this exact machine-verified structure checked by `scripts/dev/check-pr-security-audit.py`:
+
+```markdown
+<!-- security-audit-report -->
+## Security Audit
+- **Audited-Commit:** `<PR_HEAD_SHA>`
+- **Audit-Status:** `PASS`
+
+### Scope & Threat Surface
+- Summary of audited diff and trust boundaries.
+
+### Secrets, Memory & Clipboard
+- Secret lifetime, lock clearing, zeroization, and anti-screen-capture verification.
+
+### Input Validation & UI Safety
+- Escaping (`Qt::PlainText`), scheme allowlists, path containment, bounds/state checks.
+
+### Regression Verification
+- Exact commands and pass counts (`format.sh --check`, `security-hygiene.sh`, `test.sh all`).
+
+### Findings
+- `None` (or resolved findings with commit references).
+```

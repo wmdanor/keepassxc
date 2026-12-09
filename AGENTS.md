@@ -1,22 +1,35 @@
 # Agent Development Guide
 
-This repository maintains all fork additions on a single feature branch, `feature/alternative-gui`, branched off upstream `develop` (`origin/develop`).
+This repository maintains all fork additions on **`modern-ui`**, branched off upstream KeePassXC `develop` (`2bc4c18`). Stability and security are the top priority: `modern-ui` is protected so every new change lands via Pull Request with passing automated regression CI and a transparent GitHub Security Audit.
 
-## Branch Topology & Upstream Hygiene
+## Branch Topology & Governance
 
 ```text
 origin/develop                # Upstream KeePassXC history (unchanged)
-  └── feature/alternative-gui # UI switcher + VaultSession + Modern GUI + agent tooling
+  └── modern-ui (protected)   # PR-only stabilized Modern UI + VaultSession + UI switcher
+        ├── fix/...           # Short-lived PR branches for bug fixes
+        ├── security/...      # Short-lived PR branches for security hardening
+        ├── feat/...          # Short-lived PR branches for approved features
+        └── sync/...          # Short-lived PR branches for upstream KeePassXC syncs
 ```
 
-### Maintenance Guidelines
-- **`feature/alternative-gui`** holds all fork changes:
-  - Runtime UI/theme switcher (`GuiFrontendRegistry` in `src/gui/GuiFrontend.{h,cpp}`, `Config::GUI_Interface`, Settings/View switchers, null-`MainWindow` guards, runtime `BaseStyle::applicationStyleSheet()` theme-switch fix)
-  - Frontend-agnostic `VaultSession` & helpers (`src/core/VaultSession.{h,cpp}`, `src/core/DatabaseSave.h`, `tests/TestVaultSession.cpp`)
-  - The Modern GUI (`src/gui2/*`, `keepassxc_gui_2` target, `tests/gui/TestModernGui.cpp`) registered via `registerModernFrontend()`
-  - `AGENTS.md`, `RELEASE_NOTES.md`, `.agents/skills/`, and `scripts/dev/`
-- Keep edits to existing upstream files minimal and isolated (never modify upstream `CHANGELOG.md`), so rebasing or merging upstream `origin/develop` updates and security fixes stays low-conflict.
-- Never rewrite shared upstream history on `develop`.
+*(Historical note: work previously lived on `feature/alternative-gui`, which has been moved to `modern-ui`.)*
+
+### Stability & Security Priority — Mandatory PR & Transparent Security Audit Policy
+1. **No direct pushes to `modern-ui`:** Branch protection requires a Pull Request targeting `modern-ui`, stale review dismissal on new pushes, resolved review threads, and strict up-to-date status checks.
+2. **Required PR checks before merge:**
+   - `Format & Static Security Hygiene` (`.github/workflows/modern-ui-ci.yml`: `./scripts/dev/format.sh --check`, `./scripts/dev/security-hygiene.sh`, `check-pr-security-audit.py --self-test`)
+   - `Build & Regression Tests` (`.github/workflows/modern-ui-ci.yml`: full Ubuntu 24.04 CMake/Ninja build + `./scripts/dev/test.sh all`)
+   - `security-audit/transparent-review` (`.github/workflows/security-audit-gate.yml` -> `scripts/dev/check-pr-security-audit.py`)
+3. **Transparent GitHub Security Audit requirement on every PR:**
+   - Before merging any PR into `modern-ui`, an authorized maintainer/auditor (`OWNER`, `MEMBER`, or `COLLABORATOR`) must post a public PR comment or PR review using the transparent format in [`.github/PULL_REQUEST_TEMPLATE.md`](.github/PULL_REQUEST_TEMPLATE.md):
+     - Marker: `<!-- security-audit-report -->` (or `## Security Audit`)
+     - Exact SHA: `Audited-Commit: <current PR head SHA>`
+     - Verdict: `Audit-Status: PASS`
+     - All 5 required audit sections: **Scope & Threat Surface**, **Secrets, Memory & Clipboard**, **Input Validation & UI Safety**, **Regression Verification**, and **Findings**
+   - **No stale approvals:** Pushing new commits to the PR changes `HEAD` and automatically invalidates prior audit comments until a new audit referencing the new SHA is posted.
+4. **Regression tests are mandatory:** Every new feature, security fix, or bug fix targeting `modern-ui` must include matching regression tests in [`tests/TestVaultSession.cpp`](tests/TestVaultSession.cpp), [`tests/gui/TestModernGui.cpp`](tests/gui/TestModernGui.cpp), [`tests/TestConfig.cpp`](tests/TestConfig.cpp), or [`tests/gui/TestGui.cpp`](tests/gui/TestGui.cpp).
+5. **Upstream hygiene:** Keep edits to existing upstream files minimal and isolated, never modify upstream [`CHANGELOG.md`](CHANGELOG.md), and never rewrite shared upstream history on `develop`.
 
 ---
 
@@ -29,10 +42,12 @@ origin/develop                # Upstream KeePassXC history (unchanged)
 | Fast inner-loop tests (`testconfig`, `testvaultsession`, `testgui`, `testguimodern`) | `./scripts/dev/test.sh quick` |
 | All non-GUI unit tests (`ctest`) | `./scripts/dev/test.sh unit` |
 | Xvfb GUI + CLI tests (excludes `testguifdosecrets` hang) | `./scripts/dev/test.sh gui` |
-| Config & `KEEPASSXC_GUI` smoke launches (`default_classic`, `config_modern`, `env_override_classic`) | `./scripts/dev/test.sh smoke` |
+| Config, `KEEPASSXC_GUI`, & sanitized `--app-id` smoke launches | `./scripts/dev/test.sh smoke` |
 | Full verification (`unit` + `gui` + `smoke`) | `./scripts/dev/test.sh all` |
 | Line-scoped format check (`HEAD` or `--base <commit>`) | `./scripts/dev/format.sh --check` |
 | Auto-format only your changed C++ lines | `./scripts/dev/format.sh` |
+| Static security & fork-invariant diff checks | `./scripts/dev/security-hygiene.sh --base origin/modern-ui` |
+| Offline PR audit-gate parser self-test | `python3 scripts/dev/check-pr-security-audit.py --self-test` |
 | Capture headless Light/Dark Modern GUI screenshots (+ optional MP4/GIF) | `./scripts/dev/capture-modern.sh /tmp/modern-verify [--video]` |
 
 ---
@@ -44,35 +59,34 @@ Canonical skill definitions live in [`.agents/skills/`](.agents/skills/) (and ar
 | Skill | Repo Path | Policy | Trigger Condition |
 | :--- | :--- | :--- | :--- |
 | `quota-checkpoint-delivery` | `.agents/skills/quota-checkpoint-delivery/SKILL.md` | **Auto-apply** | Any multi-step feature, refactor, or task spanning 3+ files or >1 milestone, or when quota/session resumability helps. |
-| `keepassxc-sync-upstream` | `.agents/skills/keepassxc-sync-upstream/SKILL.md` | **Auto-apply** | Any upstream KeePassXC sync, merge, rebase, or upstream drift inspection (`develop` or release tags) into `feature/alternative-gui`. |
-| `keepassxc-fork-release` | `.agents/skills/keepassxc-fork-release/SKILL.md` | **Auto-apply** | Preparing a verified milestone release, updating `RELEASE_NOTES.md` for a release, or cutting an annotated `2.8.0-modern-gui.<N>` tag. |
+| `keepassxc-sync-upstream` | `.agents/skills/keepassxc-sync-upstream/SKILL.md` | **Auto-apply** | Any upstream KeePassXC sync, merge, or upstream drift inspection (`develop` or release tags) into a `sync/*` PR branch off `modern-ui`. |
+| `keepassxc-fork-release` | `.agents/skills/keepassxc-fork-release/SKILL.md` | **Auto-apply** | Preparing a verified milestone release, updating `RELEASE_NOTES.md` via PR into `modern-ui`, or cutting an annotated `2.8.0-modern-gui.<N>` tag. |
 | `gui-visual-ux-audit` | `.agents/skills/gui-visual-ux-audit/SKILL.md` | **Auto-apply** | Any visual, layout, widget, icon, QSS, or theme-token edit in `src/gui2/` (or diagnosing wrapping, horizontal scrollbars, clipping, contrast, or focus bugs). |
 | `keepassxc-local-build-install` | `.agents/skills/keepassxc-local-build-install/SKILL.md` | **Auto-apply** | When the user asks how to compile, update, or locally install the latest version of the fork (including side-by-side installation and desktop launcher setup), or asks for the latest build/install command. |
 | `deep-security-audit` | `.agents/skills/deep-security-audit/SKILL.md` | **Explicit request ONLY (never auto-apply)** | Deep security audits are token-/quota-expensive. Invoke **only** when the user explicitly requests a security audit (or asks to resume an existing security audit checkpoint). |
 
 ### Auto-Application Guidelines
 - **Apply the 5 auto-apply skills proactively based on judgement:** Do not wait for the user to explicitly name them when a task clearly matches their trigger condition.
-- **Never auto-invoke `deep-security-audit`:** During normal feature work or upstream syncs, keep standard security hygiene (and use `keepassxc-sync-upstream`'s security sweep during syncs). If you notice a broader security concern warranting a full audit, mention it briefly and wait for explicit user approval before running `deep-security-audit`.
+- **Never auto-invoke `deep-security-audit`:** During normal feature work or upstream syncs, keep standard security hygiene (and use `keepassxc-sync-upstream`'s security sweep during syncs, plus `./scripts/dev/security-hygiene.sh`). If you notice a broader security concern warranting a full audit, mention it briefly and wait for explicit user approval before running `deep-security-audit`.
 - **Keep repo and skill registry in sync:** Treat `.agents/skills/<name>/SKILL.md` as the source of truth when editing a skill, and re-sync via `save_skill` / `update_skill` when changing instructions.
 
 ---
 
 ## Architecture & Module Map
 
-- **`src/gui/GuiFrontend.{h,cpp}`**: Pluggable `GuiFrontendRegistry` (`classicId()`, `registerFrontend()`, `hasMultipleFrontends()`, `resolveId()`, `isOverriddenByEnv()`, `persistId()`). Hides Interface switcher UI automatically when only Classic is linked.
-- **`src/main.cpp`**: Registers Classic (`MainWindow`) and Modern (`registerModernFrontend()`); preserves `--config`, `--localconfig`, and `--allow-screencapture` across `RESTART_EXITCODE`.
-- **`src/gui/Application.{h,cpp}` & `src/gui/styles/base/BaseStyle.{h,cpp}`**: Tracks `activeGuiInterface()`, applies font sizes, and applies `BaseStyle::applicationStyleSheet()` outside `QApplication::setStyle()`.
+- **`src/gui/GuiFrontend.{h,cpp}`**: Pluggable `GuiFrontendRegistry` (`classicId()`, `registerFrontend()`, `hasMultipleFrontends()`, `resolveId()`, `isOverriddenByEnv()`, `persistId()`) and `GuiFrontendHost` callbacks for Desktop Services (`AutoType`, `BrowserService`, `KeeShare`, `FdoSecrets`). Hides Interface switcher UI automatically when only Classic is linked.
+- **`src/main.cpp`**: Registers Classic (`MainWindow`) and Modern (`registerModernFrontend()`); sanitizes `--app-id`/`KEEPASSXC_APP_ID` and preserves `--config`, `--localconfig`, `--app-id`, and `--allow-screencapture` across `RESTART_EXITCODE`.
+- **`src/gui/Application.{h,cpp}` & `src/gui/styles/base/BaseStyle.{h,cpp}`**: Tracks `activeGuiInterface()`, routes `--lock` via `lockRequested()`, applies font sizes, and applies `BaseStyle::applicationStyleSheet()` outside `QApplication::setStyle()`.
 - **`src/gui/MainWindow.{ui,h,cpp}` & `src/gui/ApplicationSettingsWidget.{h,cpp}`**: Classic `View -> Theme` / dynamic `View -> Interface` menus and Settings -> General dropdowns.
-- **`src/core/VaultSession.{h,cpp}` & `src/core/DatabaseSave.h`**: Frontend-agnostic vault unlock/save, search, TOTP, password generator, and shared DB operations (`Database::saveAs`, `EntrySearcher`).
-- **`src/gui2/ModernFrontend.{h,cpp}`**: Registers the `"modern"` frontend into `GuiFrontendRegistry`.
-- **`src/gui2/ModernWindow.{h,cpp}`**: Modern 3-pane Qt Widgets window (vault sidebar filters, entry list, live preview, inline editor, Theme/Interface toolbar menu).
-- **`src/gui2/ModernTheme.{h,cpp}`**: Palette-derived light/dark surface tokens and QSS stylesheet builder.
-- **`src/gui2/EntryEditorWidget.{h,cpp}`, `CustomFieldsEditor.{h,cpp}`, `PasswordGeneratorPanel.{h,cpp}`, `ClassicBridge.{h,cpp}`**: In-pane entry editor, inline password/passphrase generator drawer, and dialogs bridged from Classic KeePassXC (`DatabaseSettingsDialog`, `ApplicationSettingsWidget`, `DatabaseReportsDialog`, import/export).
-- **Tests**:
-  - `tests/TestConfig.{h,cpp}` (`testGuiInterfaceConfig`)
-  - `tests/TestVaultSession.cpp` (`testvaultsession`)
-  - `tests/gui/TestGui.{h,cpp}` (`testGuiFrontendRegistryAndThemeSettings`)
-  - `tests/gui/TestModernGui.cpp` (`testguimodern`)
+- **`src/core/VaultSession.{h,cpp}` & `src/core/DatabaseSave.h`**: Frontend-agnostic vault unlock/save, search, TOTP, password/passphrase generator, templates CRUD/materialization, attachments/history, and shared DB operations (`Database::saveAs`, `EntrySearcher`).
+- **`src/gui2/`**:
+  - `ModernFrontend.{h,cpp}`, `ModernWindow.{h,cpp}`, `ModernTheme.{h,cpp}`: Modern 3-pane Qt Widgets shell, theme stylesheet builder, floating bottom-right sync toast, global lock/idle/screen-lock hooks.
+  - `EntryEditorWidget.{h,cpp}`, `CustomFieldsEditor.{h,cpp}`, `TemplateEditorDialog.{h,cpp}`: In-pane entry editor and standalone Template Editor / Manager (`_etm_*`).
+  - `AutoTypeQuickDialog.{h,cpp}`, `IconPickerDialog.{h,cpp}`, `PasswordGeneratorPanel.{h,cpp}`, `RemoteSyncState.{h,cpp}`, `ClassicBridge.{h,cpp}`: 1Password-style quick Auto-Type picker with TTL state cleared on lock, icon/favicon picker, inline/standalone password & passphrase generator, persistent sync tracking (`Config::GUI_RemoteSyncState`), and Classic settings/reports/import/export bridges.
+- **CI, Security Gate & Tests**:
+  - `.github/workflows/modern-ui-ci.yml`, `.github/workflows/security-audit-gate.yml`
+  - `scripts/dev/security-hygiene.sh`, `scripts/dev/check-pr-security-audit.py`
+  - `tests/TestConfig.{h,cpp}`, `tests/TestVaultSession.cpp`, `tests/gui/TestGui.{h,cpp}`, `tests/gui/TestModernGui.cpp`
 
 ---
 
@@ -96,16 +110,17 @@ Canonical skill definitions live in [`.agents/skills/`](.agents/skills/) (and ar
 
 ## Versioning & Release Notes
 
-- Document releases and fork changes in [`RELEASE_NOTES.md`](RELEASE_NOTES.md) on `feature/alternative-gui`; never modify upstream [`CHANGELOG.md`](CHANGELOG.md).
-- Use annotated SemVer 2.0 prerelease tags (`2.8.0-modern-gui.<N>`) at verified tips of `feature/alternative-gui`.
+- Document releases and fork changes in [`RELEASE_NOTES.md`](RELEASE_NOTES.md) on `modern-ui` (via PR); never modify upstream [`CHANGELOG.md`](CHANGELOG.md).
+- Use annotated SemVer 2.0 prerelease tags (`2.8.0-modern-gui.<N>`) at verified tips of `modern-ui`.
 - `CMakeLists.txt` automatically reads `git tag --points-at HEAD` when a tag contains `[0-9]+\.[0-9]+\.[0-9]+`, preserves `KEEPASSXC_BUILD_TYPE=Snapshot` due to the prerelease suffix, and strips `-.*$` for `KEEPASSXC_VERSION_CLEAN`.
 
 ---
 
 ## Definition of Done
 
+- [ ] Changes are on a PR branch targeting protected `modern-ui` (never direct push).
 - [ ] Code compiles cleanly with `cmake --build build -j"$(nproc)"` with zero new warnings.
-- [ ] `./scripts/dev/format.sh --check` (or `--base <commit>`) passes cleanly.
-- [ ] `./scripts/dev/test.sh all` passes (`unit`, `gui` under Xvfb, and all 3 `smoke` launches).
-- [ ] For visual or layout edits in `src/gui2/`, run `./scripts/dev/capture-modern.sh /tmp/modern-verify` and visually inspect the affected Light/Dark PNGs.
-- [ ] `git status --short` is clean and changes are committed on `feature/alternative-gui`.
+- [ ] `./scripts/dev/format.sh --check --base origin/modern-ui` and `./scripts/dev/security-hygiene.sh --base origin/modern-ui` pass cleanly.
+- [ ] Matching regression tests exist and `./scripts/dev/test.sh all` passes (`unit`, `gui` under Xvfb, and all `smoke` launches).
+- [ ] For visual or layout edits in `src/gui2/`, `./scripts/dev/capture-modern.sh /tmp/modern-verify` was run and affected Light/Dark PNGs were inspected.
+- [ ] All GitHub CI checks and a transparent PR Security Audit comment referencing the PR's current `HEAD` commit SHA (`security-audit/transparent-review`) are green.

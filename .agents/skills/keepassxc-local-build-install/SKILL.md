@@ -45,7 +45,7 @@ Run a single quick read-only shell/file verification before printing commands:
 Present the following sections cleanly in your response:
 
 ### Target Build Banner
-- **Repository & Branch:** `https://github.com/wmdanor/keepassxc.git` (`feature/alternative-gui`)
+- **Repository & Branch:** `https://github.com/wmdanor/keepassxc.git` (`modern-ui`)
 - **Latest Verified Commit:** `<short-sha> — <commit-subject>`
 - **Latest Tag (if any):** `<latest-tag>` *(note if `HEAD` includes newer commits past that tag)*
 
@@ -55,7 +55,7 @@ Print this complete, self-contained bash block (using current verified flags and
 
 ````bash
 REPO_URL="https://github.com/wmdanor/keepassxc.git"
-BRANCH="feature/alternative-gui"
+BRANCH="modern-ui"
 SRC_DIR="${SRC_DIR:-$HOME/src/keepassxc-modern}"
 BUILD_DIR="$SRC_DIR/build-install"
 PREFIX="$HOME/.local/opt/keepassxc-modern"
@@ -158,7 +158,7 @@ echo "Installed KeePassXC Modern ($(git -C "$SRC_DIR" rev-parse --short HEAD)) -
 When `$HOME/src/keepassxc-modern/build-install` is already configured and your wrapper/`.desktop` files are up to date (re-run steps 5–6 above too whenever wrapper or `.desktop` setup changes):
 
 ````bash
-git -C "$HOME/src/keepassxc-modern" pull --ff-only origin feature/alternative-gui \
+git -C "$HOME/src/keepassxc-modern" pull --ff-only origin modern-ui \
   && cmake --build "$HOME/src/keepassxc-modern/build-install" -j"$(nproc)" \
   && cmake --install "$HOME/src/keepassxc-modern/build-install"
 ````
