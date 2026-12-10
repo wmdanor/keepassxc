@@ -87,6 +87,7 @@ jobs:
             qt6-l10n-tools \
             xvfb \
             xauth \
+            xclip \
             dbus-x11
 
       - name: Restore ccache
