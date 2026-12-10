@@ -26,6 +26,9 @@
 
 #include "cli/Utils.h"
 #include "config-keepassx.h"
+#ifdef KPXC_FEATURE_BROWSER
+#include "browser/BrowserService.h"
+#endif
 #include "core/Config.h"
 #include "core/Tools.h"
 #include "crypto/Crypto.h"
@@ -310,6 +313,9 @@ int main(int argc, char** argv)
     if (exitCode == RESTART_EXITCODE) {
         config()->sync();
         mainWindow.reset();
+#ifdef KPXC_FEATURE_BROWSER
+        BrowserService::stopIfInitialized();
+#endif
         QStringList restartArgs;
         if (parser.isSet(configOption)) {
             restartArgs << QStringLiteral("--config") << parser.value(configOption);
@@ -325,6 +331,10 @@ int main(int argc, char** argv)
         }
         QProcess::startDetached(QCoreApplication::applicationFilePath(), restartArgs);
     }
+
+#ifdef KPXC_FEATURE_BROWSER
+    BrowserService::stopIfInitialized();
+#endif
 
 #if defined(WITH_ASAN) && defined(WITH_LSAN)
     // do leak check here to prevent massive tail of end-of-process leak errors from third-party libraries

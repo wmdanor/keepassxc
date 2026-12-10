@@ -25,7 +25,14 @@
 #include "crypto/Crypto.h"
 #include "gui/UrlTools.h"
 
+#include <QDir>
+#include <QFile>
+#include <QFileInfo>
 #include <QJsonObject>
+#include <QLocalSocket>
+#include <QScopeGuard>
+#include <QSignalSpy>
+#include <QTemporaryDir>
 #include <QTest>
 
 #include <botan/sodium.h>
@@ -1377,4 +1384,55 @@ void TestBrowser::testBrowserHostCoalescedMessaging()
     result = browserHost.parseSocketData(fragmented7, 0);
     QVERIFY(result.length() == 1);
     QCOMPARE(result.first(), secondOriginalMessage);
+}
+
+void TestBrowser::testBrowserHostStaleSocketRecoveryAndCleanStop()
+{
+#if defined(Q_OS_UNIX) && !defined(Q_OS_MACOS)
+    QTemporaryDir runtimeDir;
+    QVERIFY(runtimeDir.isValid());
+    QVERIFY(QFile::setPermissions(runtimeDir.path(),
+                                  QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner));
+
+    const QByteArray prevRuntimeDir = qgetenv("XDG_RUNTIME_DIR");
+    const bool hadRuntimeDir = qEnvironmentVariableIsSet("XDG_RUNTIME_DIR");
+    qputenv("XDG_RUNTIME_DIR", runtimeDir.path().toUtf8());
+    const auto restoreRuntimeDir = qScopeGuard([&] {
+        if (hadRuntimeDir) {
+            qputenv("XDG_RUNTIME_DIR", prevRuntimeDir);
+        } else {
+            qunsetenv("XDG_RUNTIME_DIR");
+        }
+    });
+
+    const QString serverPath = BrowserShared::localServerPath();
+    {
+        QFile staleFile(serverPath);
+        QVERIFY(staleFile.open(QIODevice::WriteOnly));
+        staleFile.write("stale");
+        staleFile.close();
+    }
+    QVERIFY(QFileInfo::exists(serverPath));
+
+    BrowserHost host;
+    host.start();
+    QVERIFY(host.isListening());
+
+    QLocalSocket client;
+    QSignalSpy disconnectedSpy(&client, &QLocalSocket::disconnected);
+    client.connectToServer(serverPath);
+    QVERIFY(client.waitForConnected(2000));
+    QTRY_COMPARE(host.m_socketList.size(), 1);
+
+    host.parseMessage(R"({"action":"partial)", 99);
+    QVERIFY(!host.m_messageBuffer.isEmpty());
+
+    host.stop();
+    QVERIFY(!host.isListening());
+    QVERIFY(host.m_socketList.isEmpty());
+    QVERIFY(host.m_messageBuffer.isEmpty());
+    QTRY_VERIFY(disconnectedSpy.count() >= 1 || client.state() == QLocalSocket::UnconnectedState);
+#else
+    QSKIP("Stale Unix socket test only runs on Unix platforms.");
+#endif
 }

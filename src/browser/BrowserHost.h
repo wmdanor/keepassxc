@@ -28,6 +28,7 @@
 class QLocalServer;
 class QLocalSocket;
 class QString;
+class QTimer;
 
 class BrowserHost : public QObject
 {
@@ -39,6 +40,7 @@ public:
 
     void start();
     void stop();
+    bool isListening() const;
 
     void broadcastClientMessage(const QJsonObject& json);
     void sendClientMessage(QLocalSocket* socket, const QJsonObject& json);
@@ -50,6 +52,7 @@ private slots:
     void proxyConnected();
     void readProxyMessage();
     void proxyDisconnected();
+    void retryStart();
 
 private:
     void sendClientData(QLocalSocket* socket, const QString& data);
@@ -67,6 +70,9 @@ private:
     QPointer<QLocalServer> m_localServer;
     QList<QLocalSocket*> m_socketList;
     QMap<int, QByteArray> m_messageBuffer;
+    QTimer* m_retryTimer = nullptr;
+    int m_retryAttempts = 0;
+    bool m_wantListening = false;
 
     friend class TestBrowser;
 };
