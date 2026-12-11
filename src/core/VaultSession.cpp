@@ -17,6 +17,7 @@
 
 #include "VaultSession.h"
 
+#include "core/AsyncTask.h"
 #include "core/Base32.h"
 #include "core/Clock.h"
 #include "core/Config.h"
@@ -36,6 +37,7 @@
 #include "core/Resources.h"
 #include "core/Tools.h"
 #include "core/Totp.h"
+#include "format/KeePass2Writer.h"
 #include "keys/ChallengeResponseKey.h"
 #include "keys/FileKey.h"
 
@@ -46,8 +48,11 @@
 #include <QHash>
 #include <QJsonArray>
 #include <QJsonDocument>
+#include <QSaveFile>
+#include <QScopeGuard>
 #include <QScopedValueRollback>
 #include <QSet>
+#include <QSignalBlocker>
 #include <QUrl>
 
 #include <algorithm>
@@ -3347,21 +3352,77 @@ bool VaultSession::saveAs(const QString& filePath, QString* error)
 
 bool VaultSession::saveBackup(const QString& filePath, QString* error)
 {
-    if (!m_database || m_busy || filePath.trimmed().isEmpty()) {
+    if (!m_database || !m_database->isInitialized() || m_database->isSaving() || m_busy
+        || filePath.trimmed().isEmpty()) {
         setError(error, tr("The database is unavailable for backup."));
         return false;
     }
 
-    const bool wasModified = m_database->isModified();
     const QString origPath = m_database->filePath();
+    const QFileInfo targetInfo(filePath);
+    const QString realTargetPath = targetInfo.exists() ? targetInfo.canonicalFilePath() : targetInfo.absoluteFilePath();
+    if (realTargetPath.isEmpty()) {
+        setError(error, tr("The backup destination path is invalid."));
+        return false;
+    }
+    if (!origPath.isEmpty()) {
+        const QFileInfo origInfo(origPath);
+        const QString realOrigPath = origInfo.exists() ? origInfo.canonicalFilePath() : origInfo.absoluteFilePath();
+        if (!realOrigPath.isEmpty() && realOrigPath == realTargetPath) {
+            setError(error, tr("Backup destination cannot overwrite the currently open database file."));
+            return false;
+        }
+    }
+
+    const bool isNewFile = !QFile::exists(realTargetPath);
+    const bool wasModified = m_database->isModified();
+    const bool hadNonDataChanges = m_database->hasNonDataChanges();
+    const bool allowDirectWriteFallback = !config()->get(Config::UseAtomicSaves).toBool();
+
     bool saved = false;
+    QString writeError;
     {
         QScopedValueRollback<bool> busy(m_busy, true);
-        saved = m_database->saveAs(filePath, Database::DirectWrite, {}, error);
-        m_database->setFilePath(origPath);
-        if (wasModified) {
-            m_database->markAsModified();
-        }
+        m_database->setEmitModified(false);
+        const auto restoreDbState = qScopeGuard([&] {
+            if (!wasModified) {
+                const QSignalBlocker blocker(m_database.data());
+                m_database->markAsClean();
+                if (hadNonDataChanges) {
+                    m_database->markNonDataChange();
+                }
+            }
+            m_database->setEmitModified(true);
+        });
+
+        saved = AsyncTask::runAndWaitForFuture([&]() -> bool {
+            QSaveFile saveFile(realTargetPath);
+            saveFile.setDirectWriteFallback(allowDirectWriteFallback);
+            if (!saveFile.open(QIODevice::WriteOnly)) {
+                writeError = saveFile.errorString();
+                return false;
+            }
+            if (isNewFile) {
+                saveFile.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner);
+            }
+            KeePass2Writer writer;
+            if (!writer.writeDatabase(&saveFile, m_database.data()) || writer.hasError()) {
+                writeError = writer.errorString();
+                saveFile.cancelWriting();
+                return false;
+            }
+            if (!saveFile.commit()) {
+                writeError = saveFile.errorString();
+                return false;
+            }
+            if (isNewFile) {
+                QFile::setPermissions(realTargetPath, QFileDevice::ReadOwner | QFileDevice::WriteOwner);
+            }
+            return true;
+        });
+    }
+    if (!saved) {
+        setError(error, writeError.isEmpty() ? tr("Failed to write backup database.") : writeError);
     }
     if (std::exchange(m_lockPending, false)) {
         lock();
