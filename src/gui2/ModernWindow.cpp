@@ -936,6 +936,11 @@ ModernWindow::ModernWindow(bool allowScreenCapture)
 
 ModernWindow::~ModernWindow()
 {
+#ifdef KPXC_FEATURE_BROWSER
+    if (m_frontendHost) {
+        browserService()->connectFrontendHost(nullptr);
+    }
+#endif
 #ifdef KPXC_FEATURE_FDOSECRETS
     if (m_fdoSecretsPlugin) {
         delete m_fdoSecretsPlugin.data();
@@ -1598,18 +1603,37 @@ void ModernWindow::handleExternalDatabaseMutation()
 #ifdef KPXC_FEATURE_BROWSER
 void ModernWindow::performBrowserUnlock()
 {
-    if (m_session.isUnlocked() || m_session.isBusy() || m_unlocking) {
+    if (m_session.isUnlocked()) {
         return;
     }
-    if (!m_path.isEmpty()) {
+    if (m_unlocking) {
         m_pendingBrowserUnlock = true;
-        bringToFront();
-        setUnlockStatus(tr("Unlock database for browser extension…"), false);
-        if (m_password) {
-            m_password->setFocus();
-            m_password->selectAll();
+        return;
+    }
+    if (m_session.isBusy() || m_path.isEmpty()) {
+        if (m_frontendHost) {
+            m_frontendHost->emitDatabaseUnlockFinished(false);
         }
-    } else if (m_frontendHost) {
+        return;
+    }
+    m_pendingBrowserUnlock = true;
+    bringToFront();
+    setUnlockStatus(tr("Unlock database for browser extension…"), false);
+    if (m_password) {
+        m_password->setFocus();
+        m_password->selectAll();
+    }
+}
+
+void ModernWindow::cancelPendingBrowserUnlock()
+{
+    if (!std::exchange(m_pendingBrowserUnlock, false)) {
+        return;
+    }
+    if (m_status && !m_session.isUnlocked() && !m_unlocking) {
+        setUnlockStatus({}, false);
+    }
+    if (m_frontendHost) {
         m_frontendHost->emitDatabaseUnlockFinished(false);
     }
 }
@@ -1735,7 +1759,7 @@ void ModernWindow::handleDatabaseFileChanged(bool triggeredBySave)
 
 bool ModernWindow::isTrayIconEnabled() const
 {
-    return m_trayIcon && m_trayIcon->isVisible() && QSystemTrayIcon::isSystemTrayAvailable();
+    return m_trayIcon && m_trayIcon->isVisible();
 }
 
 void ModernWindow::updateTrayIcon()
@@ -1773,7 +1797,7 @@ void ModernWindow::updateTrayIcon()
         }
         m_trayIcon->show();
 
-        if (isTrayIconEnabled()) {
+        if (isTrayIconEnabled() && QSystemTrayIcon::isSystemTrayAvailable()) {
             m_trayIconAttempts = 0;
         } else if (m_trayIconAttempts < 5) {
             ++m_trayIconAttempts;
@@ -1852,6 +1876,12 @@ void ModernWindow::hideWindow()
     } else {
         showMinimized();
     }
+
+#ifdef KPXC_FEATURE_BROWSER
+    if (!m_session.isUnlocked()) {
+        cancelPendingBrowserUnlock();
+    }
+#endif
 
     if (config()->get(Config::Security_LockDatabaseMinimize).toBool() && m_session.isUnlocked()) {
         lock();
@@ -2264,6 +2294,15 @@ QWidget* ModernWindow::createUnlockPage()
             openDatabase(dbPath);
         }
     });
+#ifdef KPXC_FEATURE_BROWSER
+    auto* escapeUnlockShortcut = new QShortcut(QKeySequence(Qt::Key_Escape), scroll);
+    escapeUnlockShortcut->setContext(Qt::WidgetWithChildrenShortcut);
+    connect(escapeUnlockShortcut, &QShortcut::activated, this, [this] {
+        if (!m_session.isUnlocked() && m_pendingBrowserUnlock) {
+            cancelPendingBrowserUnlock();
+        }
+    });
+#endif
     return scroll;
 }
 
@@ -4507,10 +4546,8 @@ void ModernWindow::updateSession(bool unlocked)
     if (m_frontendHost) {
         if (unlocked && !m_wasUnlocked) {
             m_frontendHost->emitDatabaseUnlocked();
-            m_frontendHost->emitActiveDatabaseChanged();
         } else if (!unlocked && m_wasUnlocked) {
             m_frontendHost->emitDatabaseLocked();
-            m_frontendHost->emitActiveDatabaseChanged();
         }
     }
     m_wasUnlocked = unlocked;
@@ -8266,11 +8303,9 @@ void ModernWindow::clearEntryHistory(const QUuid& id)
 void ModernWindow::bringToFront()
 {
     m_minimizedToSystemTray = false;
-    if (isHidden()) {
-        show();
-    }
-    setWindowState(windowState() & ~Qt::WindowMinimized);
-    showNormal();
+    ensurePolished();
+    setWindowState((windowState() & ~Qt::WindowMinimized) | Qt::WindowActive);
+    show();
     raise();
     activateWindow();
 }
@@ -8287,6 +8322,11 @@ void ModernWindow::changeEvent(QEvent* event)
             updateEntries(m_currentEntryId);
         }
     } else if (event->type() == QEvent::WindowStateChange && isMinimized()) {
+#ifdef KPXC_FEATURE_BROWSER
+        if (!m_session.isUnlocked()) {
+            cancelPendingBrowserUnlock();
+        }
+#endif
         if (isTrayIconEnabled() && config()->get(Config::GUI_MinimizeToTray).toBool()) {
             event->ignore();
             m_minimizedToSystemTray = true;

@@ -111,12 +111,13 @@ private:
     void handleExternalDatabaseMutation();
     void handleDatabaseFileChanged(bool triggeredBySave);
     bool isTrayIconEnabled() const;
-    void updateTrayIcon();
+    Q_INVOKABLE void updateTrayIcon();
     void toggleWindow();
     void quitApplication();
     void trayIconTriggered(QSystemTrayIcon::ActivationReason reason);
 #ifdef KPXC_FEATURE_BROWSER
     void performBrowserUnlock();
+    void cancelPendingBrowserUnlock();
 #endif
 #ifdef KPXC_FEATURE_SSHAGENT
     void clearSshAgent();

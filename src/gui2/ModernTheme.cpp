@@ -1134,17 +1134,13 @@ namespace ModernTheme
                 "border-radius: 4px; color: %3; font-weight: 600; padding: 0px; }"
                 "QToolButton[role=\"templateRowIconBtn\"]:hover { background: %4; border-color: %2; }"
                 "QToolButton[role=\"templateRowIconBtn\"]:disabled { color: %5; }"
-                "QListWidget#templateManagerList { background: %6; border: none; outline: 0; }"
-                "QListWidget#templateManagerList::item { padding: 7px 10px; border-radius: 6px; margin: 1px 0px; }"
-                "QListWidget#templateManagerList::item:hover { background: %4; }"
-                "QListWidget#templateManagerList::item:selected { background: %7; color: %3; }")
+                "QListWidget#templateManagerList { background: %6; border: none; outline: 0; }")
                 .arg(c.paneBg.name(),
                      c.cardBorder.name(),
                      c.primaryText.name(),
                      c.hoverBg.name(),
                      c.infoText.name(),
-                     c.cardBg.name(),
-                     blend(c.accent, c.cardBg, c.dark ? 0.24 : 0.14).name());
+                     c.cardBg.name());
 
         return baseCss + controlsCss + strengthCss + phase3Css + autoTypeCss + tabCss + clipboardCss + syncCss
                + templateCss;

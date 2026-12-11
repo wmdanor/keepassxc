@@ -26,6 +26,8 @@
 #include "gui/GuiFrontend.h"
 #include "gui/PasswordGeneratorWidget.h"
 
+#include <QPointer>
+
 class QLocalSocket;
 
 typedef QPair<QString, QString> StringPair;
@@ -38,7 +40,7 @@ enum
 
 struct KeyPairMessage
 {
-    QLocalSocket* socket;
+    QPointer<QLocalSocket> socket;
     QString nonce;
     QString publicKey;
     QString secretKey;
@@ -69,9 +71,12 @@ class BrowserService : public QObject
 public:
     explicit BrowserService();
     static BrowserService* instance();
+    static void stopIfInitialized();
 
     void connectFrontendHost(GuiFrontendHost* host);
     void setEnabled(bool enabled);
+    bool isHostListening() const;
+    bool isBringToFrontRequested() const;
 
     QString getKey(const QString& id);
     QString storeKey(const QString& key);

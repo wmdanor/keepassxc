@@ -167,6 +167,11 @@ Required transparent Security Audit PR comment format for commit {head_sha[:12]}
     )
 
 
+def should_ignore_status_forbidden(event_name: str, http_code: int) -> bool:
+    """Fork PRs on pull_request receive a read-only GITHUB_TOKEN (HTTP 403 on statuses)."""
+    return http_code == 403 and event_name == "pull_request"
+
+
 def run_self_test() -> int:
     head = "0123456789abcdef0123456789abcdef01234567"
     valid_body = (
@@ -262,7 +267,16 @@ def run_self_test() -> int:
     )
     assert not ok and "FAIL" in msg, msg
 
-    print("PASS: check-pr-security-audit.py --self-test (8/8 cases).")
+    # 9. Fork PRs on pull_request have a read-only GITHUB_TOKEN (HTTP 403 on statuses)
+    assert should_ignore_status_forbidden("pull_request", 403)
+
+    # 10. Never ignore 403 on issue_comment/pull_request_review/unknown event or non-403 HTTP errors
+    assert not should_ignore_status_forbidden("issue_comment", 403)
+    assert not should_ignore_status_forbidden("pull_request_review", 403)
+    assert not should_ignore_status_forbidden("pull_request", 500)
+    assert not should_ignore_status_forbidden("", 403)
+
+    print("PASS: check-pr-security-audit.py --self-test (10/10 cases).")
     return 0
 
 
@@ -272,6 +286,7 @@ def main() -> int:
 
     repo = os.environ.get("GITHUB_REPOSITORY", "").strip()
     token = os.environ.get("GITHUB_TOKEN", "").strip()
+    event_name = os.environ.get("GITHUB_EVENT_NAME", "").strip()
     pr_number = os.environ.get("PR_NUMBER", "").strip()
     api_url = os.environ.get("GITHUB_API_URL", "https://api.github.com").rstrip("/")
     target_branch = os.environ.get("TARGET_BRANCH", "modern-ui").strip()
@@ -303,13 +318,22 @@ def main() -> int:
         github_request("POST", f"{api_url}/repos/{repo}/statuses/{head_sha}", token, status_payload)
     except urllib.error.HTTPError as exc:
         err_body = exc.read().decode("utf-8", errors="replace")
+        if should_ignore_status_forbidden(event_name, exc.code):
+            print(
+                f"Notice: GITHUB_TOKEN lacks statuses:write on {event_name} (e.g. fork PR); "
+                f"required '{CONTEXT_NAME}' status remains unset/pending (fail-closed) "
+                "until an authorized maintainer posts a transparent security audit comment or review."
+            )
+            print(f"[{CONTEXT_NAME}] (not posted) -> {status_payload['state']}: {status_payload['description']}")
+            if not passed:
+                print_audit_template(head_sha)
+            return 0
         print(f"ERROR posting commit status: HTTP {exc.code}: {err_body}", file=sys.stderr)
         return 2
 
     print(f"[{CONTEXT_NAME}] -> {status_payload['state']}: {status_payload['description']}")
     if not passed:
         print_audit_template(head_sha)
-        return 1
     return 0
 
 

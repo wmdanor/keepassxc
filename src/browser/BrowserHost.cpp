@@ -18,9 +18,11 @@
 #include "BrowserHost.h"
 #include "BrowserShared.h"
 
+#include <QDebug>
 #include <QJsonDocument>
 #include <QLocalServer>
 #include <QLocalSocket>
+#include <QTimer>
 
 #ifdef Q_OS_WIN
 #include <fcntl.h>
@@ -37,6 +39,10 @@ BrowserHost::BrowserHost(QObject* parent)
     m_localServer = new QLocalServer(this);
     m_localServer->setSocketOptions(QLocalServer::UserAccessOption);
     connect(m_localServer.data(), SIGNAL(newConnection()), this, SLOT(proxyConnected()));
+
+    m_retryTimer = new QTimer(this);
+    m_retryTimer->setSingleShot(true);
+    connect(m_retryTimer, &QTimer::timeout, this, &BrowserHost::retryStart);
 }
 
 BrowserHost::~BrowserHost()
@@ -46,21 +52,92 @@ BrowserHost::~BrowserHost()
 
 void BrowserHost::start()
 {
-    if (!m_localServer->isListening()) {
-        m_localServer->listen(BrowserShared::localServerPath());
+    m_wantListening = true;
+    if (m_retryTimer) {
+        m_retryTimer->stop();
     }
+    if (m_localServer->isListening()) {
+        m_retryAttempts = 0;
+        return;
+    }
+
+    const QString serverPath = BrowserShared::localServerPath();
+    if (m_localServer->listen(serverPath)) {
+        m_retryAttempts = 0;
+        return;
+    }
+
+    if (m_localServer->serverError() == QAbstractSocket::AddressInUseError) {
+        QLocalSocket probe;
+        probe.connectToServer(serverPath);
+        const bool alive = probe.waitForConnected(150);
+        if (alive) {
+            probe.disconnectFromServer();
+            probe.abort();
+            qWarning() << "BrowserHost: socket in use by another instance:" << serverPath;
+            if (m_wantListening && m_retryTimer && m_retryAttempts < 10) {
+                ++m_retryAttempts;
+                m_retryTimer->start(2000);
+            }
+            return;
+        }
+        const auto probeError = probe.error();
+        probe.abort();
+        if (probeError == QLocalSocket::ConnectionRefusedError || probeError == QLocalSocket::ServerNotFoundError
+            || probeError == QLocalSocket::PeerClosedError) {
+            QLocalServer::removeServer(serverPath);
+            if (m_localServer->listen(serverPath)) {
+                m_retryAttempts = 0;
+                return;
+            }
+        }
+    }
+
+    qWarning() << "BrowserHost: failed to listen on" << serverPath << m_localServer->errorString();
 }
 
 void BrowserHost::stop()
 {
+    m_wantListening = false;
+    m_retryAttempts = 0;
+    if (m_retryTimer) {
+        m_retryTimer->stop();
+    }
+
+    const auto sockets = m_socketList;
     m_socketList.clear();
-    m_localServer->close();
+    m_messageBuffer.clear();
+    for (auto* socket : sockets) {
+        if (!socket) {
+            continue;
+        }
+        socket->disconnect(this);
+        socket->disconnectFromServer();
+        socket->close();
+        socket->deleteLater();
+    }
+    if (m_localServer) {
+        m_localServer->close();
+    }
+}
+
+bool BrowserHost::isListening() const
+{
+    return m_localServer && m_localServer->isListening();
+}
+
+void BrowserHost::retryStart()
+{
+    if (m_wantListening && !isListening()) {
+        start();
+    }
 }
 
 void BrowserHost::proxyConnected()
 {
     auto socket = m_localServer->nextPendingConnection();
     if (socket) {
+        socket->setProperty("kpxcSocketDesc", static_cast<int>(socket->socketDescriptor()));
         m_socketList.append(socket);
         connect(socket, SIGNAL(readyRead()), this, SLOT(readProxyMessage()));
         connect(socket, SIGNAL(disconnected()), this, SLOT(proxyDisconnected()));
@@ -75,16 +152,23 @@ void BrowserHost::readProxyMessage()
     }
 
     socket->setReadBufferSize(BrowserShared::SOCKET_BUFFER_SIZE);
-    int socketDesc = socket->socketDescriptor();
-    if (socketDesc) {
+    int socketDesc = static_cast<int>(socket->socketDescriptor());
+    if (socketDesc > 0) {
+        socket->setProperty("kpxcSocketDesc", socketDesc);
         int max = BrowserShared::SOCKET_BUFFER_SIZE;
         setsockopt(socketDesc, SOL_SOCKET, SO_SNDBUF, reinterpret_cast<char*>(&max), sizeof(max));
+    } else {
+        socketDesc = socket->property("kpxcSocketDesc").toInt();
     }
 
     const auto messages = parseSocketData(socket->readAll(), socketDesc);
+    QPointer<QLocalSocket> guardedSocket(socket);
     for (const auto& message : messages) {
+        if (!guardedSocket || guardedSocket->state() != QLocalSocket::ConnectedState) {
+            break;
+        }
         if (!message.isEmpty()) {
-            emit clientMessageReceived(socket, message);
+            emit clientMessageReceived(guardedSocket.data(), message);
         }
     }
 }
@@ -92,7 +176,8 @@ void BrowserHost::readProxyMessage()
 void BrowserHost::broadcastClientMessage(const QJsonObject& json)
 {
     const auto reply(QJsonDocument(json).toJson(QJsonDocument::Compact));
-    for (const auto socket : m_socketList) {
+    const auto sockets = m_socketList;
+    for (const auto socket : sockets) {
         sendClientData(socket, reply);
     }
 }
@@ -218,5 +303,13 @@ BrowserHost::parseFragmentedMessage(const QByteArray& message, const int socketD
 void BrowserHost::proxyDisconnected()
 {
     auto socket = qobject_cast<QLocalSocket*>(QObject::sender());
+    if (!socket) {
+        return;
+    }
+    const int socketDesc = socket->property("kpxcSocketDesc").toInt();
+    if (socketDesc > 0) {
+        m_messageBuffer.remove(socketDesc);
+    }
     m_socketList.removeOne(socket);
+    socket->deleteLater();
 }

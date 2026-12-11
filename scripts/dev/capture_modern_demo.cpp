@@ -609,7 +609,8 @@ int main(int argc, char* argv[])
                                 list->setCurrentRow(0);
                             }
                         }
-                        pumpUi(60);
+                        pumpUi(80);
+                        rec.snap(mgr, outDir + QStringLiteral("/modern_18b_template_manager_light.png"));
                         if (auto* editTmplBtn =
                                 mgr->findChild<QPushButton*>(QStringLiteral("templateManagerEditButton"))) {
                             QTimer::singleShot(140, [&]() {

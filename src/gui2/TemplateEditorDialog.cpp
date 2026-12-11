@@ -27,6 +27,7 @@
 #include "gui2/ModernTheme.h"
 
 #include <QAction>
+#include <QApplication>
 #include <QComboBox>
 #include <QEvent>
 #include <QFormLayout>
@@ -37,11 +38,13 @@
 #include <QLineEdit>
 #include <QListWidget>
 #include <QMenu>
+#include <QPainter>
 #include <QPixmap>
 #include <QPlainTextEdit>
 #include <QPushButton>
 #include <QScrollArea>
 #include <QSet>
+#include <QStyledItemDelegate>
 #include <QToolButton>
 #include <QVBoxLayout>
 
@@ -49,6 +52,23 @@
 
 namespace
 {
+    enum TemplateListRole
+    {
+        TemplateNameRole = Qt::UserRole + 1,
+        TemplateFieldCountRole,
+        TemplateBuiltInRole,
+        TemplatePixmapRole
+    };
+
+    QColor blendColor(const QColor& a, const QColor& b, qreal weightA)
+    {
+        const qreal t = std::clamp(weightA, 0.0, 1.0);
+        return QColor::fromRgbF(a.redF() * t + b.redF() * (1.0 - t),
+                                a.greenF() * t + b.greenF() * (1.0 - t),
+                                a.blueF() * t + b.blueF() * (1.0 - t),
+                                a.alphaF() * t + b.alphaF() * (1.0 - t));
+    }
+
     QLabel* makeSectionLabel(const QString& text, QWidget* parent, const QString& role)
     {
         auto* label = new QLabel(text, parent);
@@ -115,6 +135,114 @@ namespace
         }
         return count;
     }
+
+    class TemplateListDelegate final : public QStyledItemDelegate
+    {
+    public:
+        explicit TemplateListDelegate(QObject* parent = nullptr)
+            : QStyledItemDelegate(parent)
+        {
+        }
+
+        void paint(QPainter* painter, const QStyleOptionViewItem& option, const QModelIndex& index) const override
+        {
+            painter->save();
+            painter->setRenderHint(QPainter::Antialiasing, true);
+
+            const auto c = ModernTheme::colors(QApplication::palette());
+            const bool selected = option.state.testFlag(QStyle::State_Selected);
+            const bool hovered = option.state.testFlag(QStyle::State_MouseOver);
+            const QRect itemRect = option.rect.adjusted(2, 2, -2, -2);
+
+            if (selected) {
+                const QColor fill = blendColor(c.accent, c.cardBg, c.dark ? 0.24 : 0.14);
+                const QColor border = blendColor(c.accent, c.cardBorder, 0.55);
+                painter->setPen(border);
+                painter->setBrush(fill);
+                painter->drawRoundedRect(itemRect, ModernTheme::RadiusControl, ModernTheme::RadiusControl);
+            } else if (hovered) {
+                painter->setPen(Qt::NoPen);
+                painter->setBrush(c.hoverBg);
+                painter->drawRoundedRect(itemRect, ModernTheme::RadiusControl, ModernTheme::RadiusControl);
+            }
+
+            const QRect contentRect = itemRect.adjusted(10, 6, -10, -6);
+
+            const int tileSize = 30;
+            const QRect tileRect(contentRect.left(), contentRect.center().y() - tileSize / 2, tileSize, tileSize);
+            painter->setPen(selected ? blendColor(c.accent, c.cardBorder, 0.45) : c.cardBorder);
+            painter->setBrush(c.pillBg);
+            painter->drawRoundedRect(tileRect, ModernTheme::RadiusControl, ModernTheme::RadiusControl);
+
+            const auto pixmap = index.data(TemplatePixmapRole).value<QPixmap>();
+            if (!pixmap.isNull()) {
+                const QPixmap scaled = pixmap.scaled(20, 20, Qt::KeepAspectRatio, Qt::SmoothTransformation);
+                const QPoint topLeft(tileRect.center().x() - scaled.width() / 2,
+                                     tileRect.center().y() - scaled.height() / 2);
+                painter->drawPixmap(topLeft, scaled);
+            }
+
+            const bool builtIn = index.data(TemplateBuiltInRole).toBool();
+            const QString originText =
+                builtIn ? TemplateManagerDialog::tr("Built-in") : TemplateManagerDialog::tr("Vault template");
+            auto badgeFont = option.font;
+            badgeFont.setPointSizeF(std::max(7.5, badgeFont.pointSizeF() - 1.2));
+            badgeFont.setWeight(QFont::DemiBold);
+            const QFontMetrics badgeFm(badgeFont);
+            const int badgeW = badgeFm.horizontalAdvance(originText) + 14;
+            const int badgeH = badgeFm.height() + 6;
+            const QRect badgeRect(contentRect.right() - badgeW, contentRect.center().y() - badgeH / 2, badgeW, badgeH);
+            painter->setPen(builtIn ? c.cardBorder : blendColor(c.accent, c.cardBorder, 0.45));
+            painter->setBrush(builtIn ? c.pillBg : blendColor(c.accent, c.pillBg, c.dark ? 0.22 : 0.12));
+            painter->drawRoundedRect(badgeRect, ModernTheme::RadiusControl, ModernTheme::RadiusControl);
+            painter->setFont(badgeFont);
+            painter->setPen(builtIn ? c.infoText : c.primaryText);
+            painter->drawText(badgeRect, Qt::AlignCenter, originText);
+
+            const int textLeft = tileRect.right() + 10;
+            const int textRight = badgeRect.left() - 10;
+            const int textWidth = std::max(0, textRight - textLeft);
+
+            const QString name = index.data(TemplateNameRole).toString();
+            const int fieldCount = index.data(TemplateFieldCountRole).toInt();
+            const QString subtitle = TemplateManagerDialog::tr("%1 field(s)").arg(fieldCount);
+
+            auto nameFont = option.font;
+            nameFont.setWeight(QFont::DemiBold);
+            const QFontMetrics nameFm(nameFont);
+
+            auto subFont = option.font;
+            subFont.setPointSizeF(std::max(7.5, subFont.pointSizeF() - 0.8));
+            const QFontMetrics subFm(subFont);
+
+            const int subtitleW = subFm.horizontalAdvance(subtitle);
+            const int nameMaxW = std::max(0, textWidth - subtitleW - 10);
+
+            painter->setFont(nameFont);
+            painter->setPen(c.primaryText);
+            const QString elidedName = nameFm.elidedText(name, Qt::ElideRight, nameMaxW);
+            const QRect nameRect(textLeft, contentRect.top(), nameMaxW, contentRect.height());
+            painter->drawText(nameRect, Qt::AlignLeft | Qt::AlignVCenter, elidedName);
+
+            const int usedNameW = std::min(nameMaxW, nameFm.horizontalAdvance(elidedName));
+            const int subLeft = textLeft + usedNameW + 10;
+            const int subWidth = std::max(0, textRight - subLeft);
+            if (subWidth > 0) {
+                painter->setFont(subFont);
+                painter->setPen(c.infoText);
+                const QRect subRect(subLeft, contentRect.top(), subWidth, contentRect.height());
+                painter->drawText(
+                    subRect, Qt::AlignLeft | Qt::AlignVCenter, subFm.elidedText(subtitle, Qt::ElideRight, subWidth));
+            }
+
+            painter->restore();
+        }
+
+        QSize sizeHint(const QStyleOptionViewItem& option, const QModelIndex& /*index*/) const override
+        {
+            return QSize(option.rect.width(), std::max(44, option.fontMetrics.height() + 24));
+        }
+    };
 } // namespace
 
 TemplateEditorDialog::TemplateEditorDialog(VaultSession* session,
@@ -738,7 +866,10 @@ TemplateManagerDialog::TemplateManagerDialog(VaultSession* session, QWidget* par
 
     m_list = new QListWidget(listCard);
     m_list->setObjectName(QStringLiteral("templateManagerList"));
-    m_list->setIconSize(QSize(22, 22));
+    m_list->setItemDelegate(new TemplateListDelegate(m_list));
+    m_list->setUniformItemSizes(true);
+    m_list->setSpacing(2);
+    m_list->viewport()->setMouseTracking(true);
     m_list->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
     m_list->setSelectionMode(QAbstractItemView::SingleSelection);
     listLayout->addWidget(m_list);
@@ -829,9 +960,12 @@ void TemplateManagerDialog::refreshTemplates(const QString& selectTemplateId)
         const int fieldCount = countSelectableFields(tmpl.fields);
         const QString origin = tmpl.builtIn ? tr("Built-in default") : tr("Vault template");
         const QString text = QStringLiteral("%1  —  %2 (%3)").arg(tmpl.name, tr("%1 field(s)").arg(fieldCount), origin);
-        auto* item =
-            new QListWidgetItem(QIcon(templatePreviewPixmap(m_session, tmpl.iconNumber, tmpl.iconUuid)), text, m_list);
+        auto* item = new QListWidgetItem(text, m_list);
         item->setData(Qt::UserRole, tmpl.id);
+        item->setData(TemplateNameRole, tmpl.name);
+        item->setData(TemplateFieldCountRole, fieldCount);
+        item->setData(TemplateBuiltInRole, tmpl.builtIn);
+        item->setData(TemplatePixmapRole, templatePreviewPixmap(m_session, tmpl.iconNumber, tmpl.iconUuid));
         if (!selectTemplateId.isEmpty() && tmpl.id == selectTemplateId) {
             selectRow = i;
         }

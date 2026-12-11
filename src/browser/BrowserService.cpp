@@ -49,6 +49,7 @@
 #include <QLocalSocket>
 #include <QLocale>
 #include <QProgressDialog>
+#include <QScopedValueRollback>
 #include <QStringView>
 #include <QUrl>
 
@@ -98,6 +99,13 @@ BrowserService* BrowserService::instance()
     return s_browserService;
 }
 
+void BrowserService::stopIfInitialized()
+{
+    if (s_browserService.exists()) {
+        s_browserService->setEnabled(false);
+    }
+}
+
 void BrowserService::connectFrontendHost(GuiFrontendHost* host)
 {
     if (m_frontendHost == host) {
@@ -123,10 +131,16 @@ void BrowserService::connectFrontendHost(GuiFrontendHost* host)
 
 QWidget* BrowserService::dialogParentWidget() const
 {
-    if (m_currentDatabaseWidget) {
-        return m_currentDatabaseWidget;
+    QWidget* candidate = m_currentDatabaseWidget ? static_cast<QWidget*>(m_currentDatabaseWidget.data())
+                                                 : (m_frontendHost ? m_frontendHost->window() : nullptr);
+    if (!candidate) {
+        return nullptr;
     }
-    return m_frontendHost ? m_frontendHost->window() : nullptr;
+    QWidget* topWindow = candidate->window();
+    if (topWindow && !topWindow->isVisible()) {
+        return nullptr;
+    }
+    return candidate;
 }
 
 void BrowserService::setEnabled(bool enabled)
@@ -141,6 +155,16 @@ void BrowserService::setEnabled(bool enabled)
     } else {
         m_browserHost->stop();
     }
+}
+
+bool BrowserService::isHostListening() const
+{
+    return m_browserHost && m_browserHost->isListening();
+}
+
+bool BrowserService::isBringToFrontRequested() const
+{
+    return m_bringToFrontRequested;
 }
 
 bool BrowserService::isDatabaseOpened() const
@@ -342,14 +366,16 @@ QJsonObject BrowserService::createNewGroup(const QString& groupName,
         return result;
     }
 
-    m_dialogActive = true;
-    auto dialogResult = MessageBox::warning(dialogParentWidget(),
-                                            tr("KeePassXC - Create a new group"),
-                                            tr("A request for creating a new group \"%1\" has been received.\n"
-                                               "Do you want to create this group?\n")
-                                                .arg(groupName),
-                                            MessageBox::Yes | MessageBox::No);
-    m_dialogActive = false;
+    MessageBox::Button dialogResult = MessageBox::No;
+    {
+        const QScopedValueRollback<bool> dialogGuard(m_dialogActive, true);
+        dialogResult = MessageBox::warning(dialogParentWidget(),
+                                           tr("KeePassXC - Create a new group"),
+                                           tr("A request for creating a new group \"%1\" has been received.\n"
+                                              "Do you want to create this group?\n")
+                                               .arg(groupName),
+                                           MessageBox::Yes | MessageBox::No);
+    }
     if (dialogResult != MessageBox::Yes) {
         return {};
     }
@@ -537,7 +563,7 @@ QList<Entry*> BrowserService::confirmEntries(QList<EntryItem>& entriesToConfirm,
         return db ? db->rootGroup()->findEntryByUuid(entryItem.entryUuid, true) : nullptr;
     };
 
-    m_dialogActive = true;
+    const QScopedValueRollback<bool> dialogGuard(m_dialogActive, true);
     updateWindowState();
     BrowserAccessControlDialog accessControlDialog(dialogParentWidget());
 
@@ -594,7 +620,6 @@ QList<Entry*> BrowserService::confirmEntries(QList<EntryItem>& entriesToConfirm,
 
     // Re-hide the application if it wasn't visible before
     hideWindow();
-    m_dialogActive = false;
 
     return allowedEntries;
 }
@@ -649,12 +674,12 @@ QString BrowserService::storeKey(const QString& key)
         return {};
     }
 
+    const QScopedValueRollback<bool> dialogGuard(m_dialogActive, true);
     bool contains;
     auto dialogResult = MessageBox::Cancel;
     QString id;
 
     do {
-        m_dialogActive = true;
         QInputDialog keyDialog(dialogParentWidget());
         connectCloseSignals(keyDialog);
         keyDialog.setWindowTitle(tr("KeePassXC - New key association request"));
@@ -670,7 +695,6 @@ QString BrowserService::storeKey(const QString& key)
 
         auto ok = keyDialog.exec();
         id = keyDialog.textValue();
-        m_dialogActive = false;
 
         if (ok != QDialog::Accepted || id.isEmpty() || !isDatabaseOpened()) {
             hideWindow();
@@ -716,6 +740,10 @@ QJsonObject BrowserService::showPasskeysRegisterPrompt(const QJsonObject& public
                                                        const QString& groupName,
                                                        const StringPairList& keyList)
 {
+    if (m_dialogActive) {
+        return getPasskeyError(ERROR_PASSKEYS_REQUEST_CANCELED);
+    }
+
     auto db = selectedDatabase();
     if (!db) {
         return getPasskeyError(ERROR_KEEPASS_DATABASE_NOT_OPENED);
@@ -742,12 +770,21 @@ QJsonObject BrowserService::showPasskeysRegisterPrompt(const QJsonObject& public
 
     const auto existingEntries = getPasskeyEntriesWithUserHandle(rpId, userId, keyList);
 
-    raiseWindow();
-    BrowserPasskeysConfirmationDialog confirmDialog(dialogParentWidget());
-    connectCloseSignals(confirmDialog);
-    confirmDialog.registerCredential(username, rpId, existingEntries, timeout);
+    int dialogResult = QDialog::Rejected;
+    bool passkeyUpdated = false;
+    QPointer<Entry> selectedEntry;
+    {
+        const QScopedValueRollback<bool> dialogGuard(m_dialogActive, true);
+        raiseWindow();
+        BrowserPasskeysConfirmationDialog confirmDialog(dialogParentWidget());
+        connectCloseSignals(confirmDialog);
+        confirmDialog.registerCredential(username, rpId, existingEntries, timeout);
 
-    auto dialogResult = confirmDialog.exec();
+        dialogResult = confirmDialog.exec();
+        passkeyUpdated = confirmDialog.isPasskeyUpdated();
+        selectedEntry = confirmDialog.getSelectedEntry();
+    }
+
     if (dialogResult == QDialog::Accepted) {
         const auto publicKeyCredentials =
             browserPasskeys()->buildRegisterPublicKeyCredential(credentialCreationOptions);
@@ -758,9 +795,8 @@ QJsonObject BrowserService::showPasskeysRegisterPrompt(const QJsonObject& public
         }
 
         const auto rpName = publicKeyOptions["rp"]["name"].toString();
-        if (confirmDialog.isPasskeyUpdated()) {
+        if (passkeyUpdated) {
             // If no entry is selected, show the import dialog for manual entry selection
-            auto selectedEntry = confirmDialog.getSelectedEntry();
             if (!selectedEntry) {
                 PasskeyImporter passkeyImporter(dialogParentWidget());
                 const auto result = passkeyImporter.showImportDialog(db,
@@ -817,6 +853,10 @@ QJsonObject BrowserService::showPasskeysAuthenticationPrompt(const QJsonObject& 
                                                              const QString& origin,
                                                              const StringPairList& keyList)
 {
+    if (m_dialogActive) {
+        return getPasskeyError(ERROR_PASSKEYS_REQUEST_CANCELED);
+    }
+
     auto db = getDatabase();
     if (!db) {
         return getPasskeyError(ERROR_KEEPASS_DATABASE_NOT_OPENED);
@@ -838,6 +878,7 @@ QJsonObject BrowserService::showPasskeysAuthenticationPrompt(const QJsonObject& 
 
     const auto timeout = publicKeyOptions["timeout"].toInt();
 
+    const QScopedValueRollback<bool> dialogGuard(m_dialogActive, true);
     raiseWindow();
     BrowserPasskeysConfirmationDialog confirmDialog(dialogParentWidget());
     connectCloseSignals(confirmDialog);
@@ -933,7 +974,7 @@ void BrowserService::addPasskeyToEntry(Entry* entry,
 
     // Ask confirmation if entry already contains a Passkey
     if (entry->hasPasskey()) {
-        m_dialogActive = true;
+        const QScopedValueRollback<bool> dialogGuard(m_dialogActive, true);
         if (MessageBox::question(dialogParentWidget(),
                                  tr("KeePassXC - Update passkey"),
                                  tr("Entry already has a passkey.\nDo you want to overwrite the passkey in %1 - %2?")
@@ -941,7 +982,6 @@ void BrowserService::addPasskeyToEntry(Entry* entry,
                                  MessageBox::Overwrite | MessageBox::Cancel,
                                  MessageBox::Cancel)
             != MessageBox::Overwrite) {
-            m_dialogActive = false;
             return;
         }
     }
@@ -958,7 +998,6 @@ void BrowserService::addPasskeyToEntry(Entry* entry,
     entry->addTag(tr("Passkey"));
 
     entry->endUpdate();
-    m_dialogActive = false;
     if (m_frontendHost) {
         m_frontendHost->notifyDatabaseMutated();
     }
@@ -1050,10 +1089,10 @@ bool BrowserService::updateEntry(const EntryParameters& entryParameters, const Q
     bool result = false;
     if (username.compare(entryParameters.login, Qt::CaseSensitive) != 0
         || entry->password().compare(entryParameters.password, Qt::CaseSensitive) != 0) {
+        const QScopedValueRollback<bool> dialogGuard(m_dialogActive, true);
         MessageBox::Button dialogResult = MessageBox::No;
         if (!browserSettings()->alwaysAllowUpdate()) {
             raiseWindow();
-            m_dialogActive = true;
             dialogResult = MessageBox::question(dialogParentWidget(),
                                                 tr("KeePassXC - Update Entry"),
                                                 tr("Do you want to update the information in %1 - %2?")
@@ -1075,7 +1114,6 @@ bool BrowserService::updateEntry(const EntryParameters& entryParameters, const Q
         hideWindow();
     }
 
-    m_dialogActive = false;
     if (result && m_frontendHost) {
         m_frontendHost->notifyDatabaseMutated();
     }
@@ -1098,14 +1136,16 @@ bool BrowserService::deleteEntry(const QString& uuid)
         return false;
     }
 
-    m_dialogActive = true;
-    auto dialogResult = MessageBox::warning(dialogParentWidget(),
-                                            tr("KeePassXC - Delete entry"),
-                                            tr("A request for deleting entry \"%1\" has been received.\n"
-                                               "Do you want to delete the entry?\n")
-                                                .arg(entry->title()),
-                                            MessageBox::Yes | MessageBox::No);
-    m_dialogActive = false;
+    MessageBox::Button dialogResult = MessageBox::No;
+    {
+        const QScopedValueRollback<bool> dialogGuard(m_dialogActive, true);
+        dialogResult = MessageBox::warning(dialogParentWidget(),
+                                           tr("KeePassXC - Delete entry"),
+                                           tr("A request for deleting entry \"%1\" has been received.\n"
+                                              "Do you want to delete the entry?\n")
+                                               .arg(entry->title()),
+                                           MessageBox::Yes | MessageBox::No);
+    }
     if (dialogResult != MessageBox::Yes) {
         return false;
     }
@@ -1994,9 +2034,11 @@ void BrowserService::frontendActiveDatabaseChanged()
 
 void BrowserService::frontendUnlockDialogFinished(bool accepted)
 {
-    if (!accepted && m_bringToFrontRequested) {
+    if (m_bringToFrontRequested) {
         m_bringToFrontRequested = false;
-        hideWindow();
+        if (!accepted && (!m_frontendHost || (!m_frontendHost->isHidden() && !m_frontendHost->isMinimized()))) {
+            hideWindow();
+        }
     }
 }
 
@@ -2013,6 +2055,9 @@ void BrowserService::processClientMessage(QLocalSocket* socket, const QJsonObjec
     }
 
     const auto& action = m_browserClients.value(clientID);
+    QPointer<QLocalSocket> guardedSocket(socket);
     auto response = action->processClientMessage(socket, message);
-    m_browserHost->sendClientMessage(socket, response);
+    if (guardedSocket) {
+        m_browserHost->sendClientMessage(guardedSocket.data(), response);
+    }
 }

@@ -310,6 +310,7 @@ private slots:
     void testTemplateCreateEditCustomizeAndSaveFromEntry();
     void testRemoteSyncStateUnitAndCorruptConfig();
     void testSecurityPlainTextLockAndLockedShortcuts();
+    void testBrowserReliabilityTrayCloseAndTemplateListLayout();
 
 private:
     QString createDisposableVault(const QString& filename, QUuid* entryUuid = nullptr);
@@ -4674,6 +4675,174 @@ void TestModernGui::testSecurityPlainTextLockAndLockedShortcuts()
         closeBtn->click();
     });
     manageTemplatesAction->trigger();
+}
+
+void TestModernGui::testBrowserReliabilityTrayCloseAndTemplateListLayout()
+{
+    const auto origShowTray = config()->get(Config::GUI_ShowTrayIcon);
+    const auto origMinClose = config()->get(Config::GUI_MinimizeOnClose);
+    const auto origMinTray = config()->get(Config::GUI_MinimizeToTray);
+    const bool origQuitOnLastClosed = QApplication::quitOnLastWindowClosed();
+#ifdef KPXC_FEATURE_BROWSER
+    const bool origBrowserUnlock = browserSettings()->unlockDatabase();
+#endif
+    const auto restoreConfig = qScopeGuard([&] {
+        config()->set(Config::GUI_ShowTrayIcon, origShowTray);
+        config()->set(Config::GUI_MinimizeOnClose, origMinClose);
+        config()->set(Config::GUI_MinimizeToTray, origMinTray);
+        QMetaObject::invokeMethod(m_window.get(), "updateTrayIcon", Qt::DirectConnection);
+        QApplication::setQuitOnLastWindowClosed(origQuitOnLastClosed);
+#ifdef KPXC_FEATURE_BROWSER
+        browserSettings()->setUnlockDatabase(origBrowserUnlock);
+#endif
+    });
+
+    const auto path = createDisposableVault(QStringLiteral("browser-tray-template.kdbx"));
+    QVERIFY(!path.isEmpty());
+
+    auto* host = GuiFrontendHost::activeHost();
+    QVERIFY(host);
+
+    // 1. Unlock/Lock emit databaseUnlocked/databaseLocked without duplicate activeDatabaseChanged notifications
+    {
+        QSignalSpy unlockedSpy(host, &GuiFrontendHost::databaseUnlocked);
+        QSignalSpy lockedSpy(host, &GuiFrontendHost::databaseLocked);
+        QSignalSpy activeChangedSpy(host, &GuiFrontendHost::activeDatabaseChanged);
+
+        m_window->openDatabase(path, QStringLiteral("disposable"));
+        auto* pages = m_window->findChild<QStackedWidget*>();
+        QVERIFY(pages);
+        QTRY_COMPARE(pages->currentIndex(), 1);
+
+        QCOMPARE(unlockedSpy.count(), 1);
+        QCOMPARE(activeChangedSpy.count(), 0);
+
+        auto* lockBtn = m_window->findChild<QPushButton*>(QStringLiteral("lockButton"));
+        QVERIFY(lockBtn);
+        lockBtn->click();
+        QTRY_COMPARE(pages->currentIndex(), 0);
+        QCOMPARE(lockedSpy.count(), 1);
+        QCOMPARE(activeChangedSpy.count(), 0);
+    }
+
+#ifdef KPXC_FEATURE_BROWSER
+    // 2. Browser unlock cancellation via Escape clears pending bringToFront state so retries keep working
+    {
+        browserSettings()->setUnlockDatabase(true);
+        auto* pages = m_window->findChild<QStackedWidget*>();
+        auto* statusLabel = m_window->findChild<QLabel*>(QStringLiteral("unlockStatusLabel"));
+        QVERIFY(pages && statusLabel);
+        QCOMPARE(pages->currentIndex(), 0);
+
+        QLineEdit* pwEdit = nullptr;
+        for (auto* edit : m_window->findChildren<QLineEdit*>()) {
+            if (edit->echoMode() == QLineEdit::Password && edit->objectName().isEmpty()) {
+                pwEdit = edit;
+                break;
+            }
+        }
+        QVERIFY(pwEdit);
+
+        QSignalSpy unlockFinishedSpy(host, &GuiFrontendHost::databaseUnlockFinished);
+        QVERIFY(!browserService()->openDatabase(true));
+        QTRY_VERIFY(browserService()->isBringToFrontRequested());
+        QTRY_VERIFY(statusLabel->isVisible());
+
+        pwEdit->setFocus();
+        QTest::keyClick(pwEdit, Qt::Key_Escape);
+        QTRY_COMPARE(unlockFinishedSpy.count(), 1);
+        QCOMPARE(unlockFinishedSpy.takeFirst().at(0).toBool(), false);
+        QVERIFY(!browserService()->isBringToFrontRequested());
+        QTRY_VERIFY(!statusLabel->isVisible());
+
+        // Second request must still fire cleanly and complete on real unlock
+        QVERIFY(!browserService()->openDatabase(true));
+        QTRY_VERIFY(browserService()->isBringToFrontRequested());
+        pwEdit->setText(QStringLiteral("disposable"));
+        QTest::keyClick(pwEdit, Qt::Key_Return);
+        QTRY_COMPARE(pages->currentIndex(), 1);
+        QTRY_COMPARE(unlockFinishedSpy.count(), 1);
+        QCOMPARE(unlockFinishedSpy.takeFirst().at(0).toBool(), true);
+        QVERIFY(!browserService()->isBringToFrontRequested());
+    }
+#else
+    {
+        m_window->openDatabase(path, QStringLiteral("disposable"));
+        auto* pages = m_window->findChild<QStackedWidget*>();
+        QVERIFY(pages);
+        QTRY_COMPARE(pages->currentIndex(), 1);
+    }
+#endif
+
+    // 3. TemplateManagerDialog list uses custom QStyledItemDelegate with non-overlapping item rects
+    {
+        auto* newTmplBtn = m_window->findChild<QPushButton*>(QStringLiteral("newTemplateButton"));
+        QVERIFY(newTmplBtn && newTmplBtn->menu());
+        QMetaObject::invokeMethod(newTmplBtn->menu(), "aboutToShow", Qt::DirectConnection);
+        auto* manageAct = newTmplBtn->menu()->findChild<QAction*>(QStringLiteral("actionManageTemplates"));
+        QVERIFY(manageAct);
+
+        bool checkedLayout = false;
+        handleModalDialogByName(QStringLiteral("templateManagerDialog"), [&checkedLayout](QDialog* mgr) {
+            auto* list = mgr->findChild<QListWidget*>(QStringLiteral("templateManagerList"));
+            auto* closeBtn = mgr->findChild<QPushButton*>(QStringLiteral("templateManagerCloseButton"));
+            QVERIFY(list && closeBtn);
+            QVERIFY(list->uniformItemSizes());
+            QVERIFY(qobject_cast<QStyledItemDelegate*>(list->itemDelegate()) != nullptr);
+            QVERIFY(list->count() >= 4);
+
+            list->setCurrentRow(1);
+            QApplication::processEvents();
+
+            for (int i = 0; i < list->count(); ++i) {
+                const QRect rect = list->visualItemRect(list->item(i));
+                QVERIFY(rect.height() >= 40);
+                if (i + 1 < list->count()) {
+                    const QRect nextRect = list->visualItemRect(list->item(i + 1));
+                    QVERIFY2(rect.bottom() < nextRect.top(),
+                             qPrintable(QStringLiteral("Overlap between row %1 (%2) and row %3 (%4)")
+                                            .arg(i)
+                                            .arg(rect.bottom())
+                                            .arg(i + 1)
+                                            .arg(nextRect.top())));
+                }
+            }
+            checkedLayout = true;
+            closeBtn->click();
+        });
+        manageAct->trigger();
+        QVERIFY(checkedLayout);
+    }
+
+    // 4. Tray + MinimizeOnClose parity
+    QApplication::setQuitOnLastWindowClosed(true);
+    config()->set(Config::GUI_ShowTrayIcon, true);
+    config()->set(Config::GUI_MinimizeOnClose, true);
+    config()->set(Config::GUI_MinimizeToTray, true);
+    QVERIFY(QMetaObject::invokeMethod(m_window.get(), "updateTrayIcon", Qt::DirectConnection));
+
+    auto* trayIcon = m_window->findChild<QSystemTrayIcon*>();
+    QVERIFY(trayIcon);
+    if (trayIcon->isVisible()) {
+        QVERIFY(!QApplication::quitOnLastWindowClosed());
+        QVERIFY(!m_window->close());
+        QTRY_VERIFY(m_window->isHidden());
+        QVERIFY(host->isMinimizedToSystemTray());
+        QVERIFY(host->isDatabaseOpened());
+
+        auto* toggleAction = m_window->findChild<QAction*>(QStringLiteral("actionTrayToggle"));
+        QVERIFY(toggleAction);
+        toggleAction->trigger();
+        QTRY_VERIFY(m_window->isVisible());
+        QVERIFY(!host->isMinimizedToSystemTray());
+
+        auto* quitAction = m_window->findChild<QAction*>(QStringLiteral("actionQuit"));
+        QVERIFY(quitAction);
+        quitAction->trigger();
+        QTRY_VERIFY(!m_window->isVisible());
+        QTRY_VERIFY(!host->isDatabaseOpened());
+        QVERIFY(QApplication::quitOnLastWindowClosed());
+    }
 }
 
 #include "TestModernGui.moc"
