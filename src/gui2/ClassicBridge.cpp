@@ -543,7 +543,7 @@ namespace ClassicBridge
             }
         }
 
-        auto* mergeDialog = new MergeDialog(srcDb, db, parent);
+        QPointer<MergeDialog> mergeDialog = new MergeDialog(srcDb, db, parent);
         bool mergedChanges = false;
         bool mergeCompleted = false;
         QObject::connect(mergeDialog, &MergeDialog::databaseMerged, mergeDialog, [&](bool dbChanged) {
@@ -551,7 +551,11 @@ namespace ClassicBridge
             mergeCompleted = true;
         });
 
-        if (mergeDialog->exec() != QDialog::Accepted && !mergeCompleted) {
+        const int mergeRc = mergeDialog->exec();
+        if (mergeDialog) {
+            mergeDialog->close();
+        }
+        if (!db->isInitialized() || (mergeRc != QDialog::Accepted && !mergeCompleted)) {
             return false;
         }
         if (changed) {
@@ -580,7 +584,7 @@ namespace ClassicBridge
         if (error) {
             error->clear();
         }
-        if (!db || !confirmPlaintextExport(parent)) {
+        if (!db || !db->isInitialized() || !confirmPlaintextExport(parent) || !db->isInitialized()) {
             return false;
         }
 
@@ -588,7 +592,7 @@ namespace ClassicBridge
                                                             QObject::tr("Export database to CSV file"),
                                                             FileDialog::getLastDir(QStringLiteral("csv")),
                                                             QStringLiteral("%1 (*.csv)").arg(QObject::tr("CSV file")));
-        if (fileName.isEmpty()) {
+        if (fileName.isEmpty() || !db->isInitialized()) {
             return false;
         }
 
@@ -621,19 +625,21 @@ namespace ClassicBridge
         return true;
     }
 
-    void
+    QDialog*
     exportDatabaseHtml(QWidget* parent, const QSharedPointer<Database>& db, std::function<void(const QString&)> onError)
     {
-        if (!db) {
-            return;
+        if (!db || !db->isInitialized()) {
+            return nullptr;
         }
         auto* exportDialog = new ExportDialog(db, parent);
+        exportDialog->setObjectName(QStringLiteral("classicHtmlExportDialog"));
         if (onError) {
             QObject::connect(exportDialog, &ExportDialog::exportFailed, exportDialog, [onError](const QString& reason) {
                 onError(reason);
             });
         }
         exportDialog->open();
+        return exportDialog;
     }
 
     bool exportDatabaseXml(QWidget* parent, const QSharedPointer<Database>& db, QString* error)
@@ -641,7 +647,7 @@ namespace ClassicBridge
         if (error) {
             error->clear();
         }
-        if (!db || !confirmPlaintextExport(parent)) {
+        if (!db || !db->isInitialized() || !confirmPlaintextExport(parent) || !db->isInitialized()) {
             return false;
         }
 
@@ -649,7 +655,7 @@ namespace ClassicBridge
                                                             QObject::tr("Export database to XML file"),
                                                             FileDialog::getLastDir(QStringLiteral("xml")),
                                                             QStringLiteral("%1 (*.xml)").arg(QObject::tr("XML file")));
-        if (fileName.isEmpty()) {
+        if (fileName.isEmpty() || !db->isInitialized()) {
             return false;
         }
 
