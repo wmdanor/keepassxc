@@ -1,7 +1,7 @@
 name: "Transparent Security Audit Gate"
 
 on:
-  pull_request_target:
+  pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
     branches:
       - modern-ui
@@ -18,9 +18,9 @@ permissions:
 
 jobs:
   audit-gate:
-    name: Transparent Security Audit Gate
+    name: Sync Security Audit Status
     if: github.event_name != 'issue_comment' || github.event.issue.pull_request != null
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
       # Intentionally check out only trusted base branch scripts; never untrusted PR head code.
@@ -33,6 +33,7 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_EVENT_NAME: ${{ github.event_name }}
           PR_NUMBER: ${{ github.event.pull_request.number || github.event.issue.number }}
           TARGET_BRANCH: modern-ui
         run: python3 scripts/dev/check-pr-security-audit.py
