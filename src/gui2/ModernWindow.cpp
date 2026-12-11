@@ -108,6 +108,7 @@
 #include <QProgressBar>
 #include <QPushButton>
 #include <QResizeEvent>
+#include <QSaveFile>
 #include <QScopeGuard>
 #include <QScopedValueRollback>
 #include <QScrollArea>
@@ -7981,23 +7982,60 @@ void ModernWindow::attachFileToEntry(const QUuid& id)
     }
 }
 
+QString ModernWindow::suggestedAttachmentSavePath(const QString& key, const QString& baseDir)
+{
+    QString normalized = key;
+    normalized.replace(QLatin1Char('\\'), QLatin1Char('/'));
+    normalized.remove(QChar::Null);
+    normalized.remove(QLatin1Char('\r'));
+    normalized.remove(QLatin1Char('\n'));
+
+    while (normalized.endsWith(QLatin1Char('/'))) {
+        normalized.chop(1);
+    }
+
+    QString safeName = Tools::cleanFilename(QFileInfo(normalized).fileName());
+    if (safeName.isEmpty() || safeName == QLatin1String(".") || safeName == QLatin1String("..")) {
+        safeName = QStringLiteral("attachment");
+    }
+
+    const QString resolvedDir = baseDir.isEmpty() ? FileDialog::getLastDir(QStringLiteral("attachments")) : baseDir;
+    if (resolvedDir.isEmpty()) {
+        return safeName;
+    }
+    return QDir(resolvedDir).filePath(safeName);
+}
+
 void ModernWindow::saveAttachmentToFile(const QUuid& id, const QString& key)
 {
     if (!m_session.isUnlocked() || m_session.isBusy() || id.isNull() || key.isEmpty()) {
         return;
     }
     const auto data = m_session.attachmentData(id, key);
-    const auto destPath = QFileDialog::getSaveFileName(this, tr("Save attachment"), key);
+    const auto destPath = fileDialog()->getSaveFileName(this, tr("Save attachment"), suggestedAttachmentSavePath(key));
     if (destPath.isEmpty()) {
         return;
     }
-    QFile out(destPath);
-    if (!out.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+    FileDialog::saveLastDir(QStringLiteral("attachments"), destPath, true);
+
+    QSaveFile out(destPath);
+    out.setDirectWriteFallback(!config()->get(Config::UseAtomicSaves).toBool());
+    if (!out.open(QIODevice::WriteOnly)) {
         statusBar()->showMessage(tr("Could not write file: %1").arg(out.errorString()), 5000);
         return;
     }
-    out.write(data);
-    out.close();
+    out.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner);
+    if (out.write(data) != data.size()) {
+        const QString err = out.errorString();
+        out.cancelWriting();
+        statusBar()->showMessage(tr("Could not write file: %1").arg(err), 5000);
+        return;
+    }
+    if (!out.commit()) {
+        statusBar()->showMessage(tr("Could not write file: %1").arg(out.errorString()), 5000);
+        return;
+    }
+    QFile::setPermissions(destPath, QFileDevice::ReadOwner | QFileDevice::WriteOwner);
     statusBar()->showMessage(tr("Saved \"%1\".").arg(QFileInfo(destPath).fileName()), 3000);
 }
 

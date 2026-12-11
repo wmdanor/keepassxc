@@ -55,10 +55,13 @@
 #include "networking/UpdateChecker.h"
 #endif
 
+#include <botan/mem_ops.h>
+
 #include <QDialog>
 #include <QFile>
 #include <QFileInfo>
 #include <QPointer>
+#include <QSaveFile>
 #include <QScopeGuard>
 #include <QTimer>
 #include <QVBoxLayout>
@@ -590,13 +593,31 @@ namespace ClassicBridge
         }
 
         FileDialog::saveLastDir(QStringLiteral("csv"), fileName, true);
+        QSaveFile saveFile(fileName);
+        saveFile.setDirectWriteFallback(!config()->get(Config::UseAtomicSaves).toBool());
+        if (!saveFile.open(QIODevice::WriteOnly)) {
+            if (error) {
+                *error = QObject::tr("Writing the CSV file failed: %1").arg(saveFile.errorString());
+            }
+            return false;
+        }
+        saveFile.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner);
+
         CsvExporter csvExporter;
-        if (!csvExporter.exportDatabase(fileName, db)) {
+        if (!csvExporter.exportDatabase(&saveFile, db)) {
+            saveFile.cancelWriting();
             if (error) {
                 *error = QObject::tr("Writing the CSV file failed: %1").arg(csvExporter.errorString());
             }
             return false;
         }
+        if (!saveFile.commit()) {
+            if (error) {
+                *error = QObject::tr("Writing the CSV file failed: %1").arg(saveFile.errorString());
+            }
+            return false;
+        }
+        QFile::setPermissions(fileName, QFileDevice::ReadOwner | QFileDevice::WriteOwner);
         return true;
     }
 
@@ -634,6 +655,13 @@ namespace ClassicBridge
 
         FileDialog::saveLastDir(QStringLiteral("xml"), fileName, true);
         QByteArray xmlData;
+        const auto scrubXml = qScopeGuard([&xmlData] {
+            if (!xmlData.isEmpty()) {
+                Botan::secure_scrub_memory(xmlData.data(), static_cast<size_t>(xmlData.size()));
+                xmlData.clear();
+            }
+        });
+
         QString extractError;
         if (!db->extract(xmlData, &extractError)) {
             if (error) {
@@ -642,19 +670,31 @@ namespace ClassicBridge
             return false;
         }
 
-        QFile file(fileName);
-        if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+        QSaveFile saveFile(fileName);
+        saveFile.setDirectWriteFallback(!config()->get(Config::UseAtomicSaves).toBool());
+        if (!saveFile.open(QIODevice::WriteOnly)) {
             if (error) {
-                *error = QObject::tr("Writing the XML file failed: %1").arg(file.errorString());
+                *error = QObject::tr("Writing the XML file failed: %1").arg(saveFile.errorString());
             }
             return false;
         }
-        if (file.write(xmlData) != xmlData.size()) {
+        saveFile.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner);
+
+        if (saveFile.write(xmlData) != xmlData.size()) {
+            const QString writeErr = saveFile.errorString();
+            saveFile.cancelWriting();
             if (error) {
-                *error = QObject::tr("Writing the XML file failed: %1").arg(file.errorString());
+                *error = QObject::tr("Writing the XML file failed: %1").arg(writeErr);
             }
             return false;
         }
+        if (!saveFile.commit()) {
+            if (error) {
+                *error = QObject::tr("Writing the XML file failed: %1").arg(saveFile.errorString());
+            }
+            return false;
+        }
+        QFile::setPermissions(fileName, QFileDevice::ReadOwner | QFileDevice::WriteOwner);
         return true;
     }
 

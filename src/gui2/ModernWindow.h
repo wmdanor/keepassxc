@@ -76,6 +76,7 @@ public:
     void bringToFront();
     void minimizeOrHide();
     void hideWindow();
+    static QString suggestedAttachmentSavePath(const QString& key, const QString& baseDir = {});
 
 protected:
     bool eventFilter(QObject* obj, QEvent* event) override;

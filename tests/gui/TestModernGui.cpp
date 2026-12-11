@@ -34,6 +34,7 @@
 #include "gui/Application.h"
 #include "gui/ApplicationSettingsWidget.h"
 #include "gui/Clipboard.h"
+#include "gui/FileDialog.h"
 #include "gui/GuiFrontend.h"
 #include "gui/Icons.h"
 #include "gui/MergeDialog.h"
@@ -111,6 +112,9 @@
 #include <QTreeWidget>
 
 #include <memory>
+#ifdef Q_OS_UNIX
+#include <sys/stat.h>
+#endif
 
 namespace
 {
@@ -311,6 +315,7 @@ private slots:
     void testRemoteSyncStateUnitAndCorruptConfig();
     void testSecurityPlainTextLockAndLockedShortcuts();
     void testBrowserReliabilityTrayCloseAndTemplateListLayout();
+    void testExportAndAttachmentPermissionsAndPathSanitization();
 
 private:
     QString createDisposableVault(const QString& filename, QUuid* entryUuid = nullptr);
@@ -4842,6 +4847,128 @@ void TestModernGui::testBrowserReliabilityTrayCloseAndTemplateListLayout()
         QTRY_VERIFY(!m_window->isVisible());
         QTRY_VERIFY(!host->isDatabaseOpened());
         QVERIFY(QApplication::quitOnLastWindowClosed());
+    }
+}
+
+void TestModernGui::testExportAndAttachmentPermissionsAndPathSanitization()
+{
+#ifdef Q_OS_UNIX
+    const mode_t prevUmask = ::umask(0022);
+    const auto restoreUmask = qScopeGuard([prevUmask] { ::umask(prevUmask); });
+#endif
+
+    // 1. SEC-006: suggestedAttachmentSavePath strips relative/absolute traversal and control characters
+    const QString safeBase = m_dir.filePath(QStringLiteral("safe-attachments"));
+    QVERIFY(QDir().mkpath(safeBase));
+    QCOMPARE(ModernWindow::suggestedAttachmentSavePath(QStringLiteral("../../.ssh/authorized_keys"), safeBase),
+             QDir(safeBase).filePath(QStringLiteral("authorized_keys")));
+    QCOMPARE(ModernWindow::suggestedAttachmentSavePath(QStringLiteral("..\\..\\evil.bat"), safeBase),
+             QDir(safeBase).filePath(QStringLiteral("evil.bat")));
+    QCOMPARE(ModernWindow::suggestedAttachmentSavePath(QStringLiteral("/etc/passwd"), safeBase),
+             QDir(safeBase).filePath(QStringLiteral("passwd")));
+    QCOMPARE(ModernWindow::suggestedAttachmentSavePath(QStringLiteral("../.."), safeBase),
+             QDir(safeBase).filePath(QStringLiteral("attachment")));
+    QCOMPARE(ModernWindow::suggestedAttachmentSavePath(QStringLiteral("."), safeBase),
+             QDir(safeBase).filePath(QStringLiteral("attachment")));
+    QCOMPARE(ModernWindow::suggestedAttachmentSavePath(QStringLiteral("///"), safeBase),
+             QDir(safeBase).filePath(QStringLiteral("attachment")));
+
+    // 2. Build a vault containing a traversal-named confidential attachment and verify 0600 export permissions
+    const auto vaultPath = m_dir.filePath(QStringLiteral("sec006-007-exports.kdbx"));
+    const QString traversalKey = QStringLiteral("../../.ssh/id_ed25519");
+    const QByteArray secretKeyBytes = QByteArrayLiteral("-----BEGIN OPENSSH PRIVATE KEY-----\nSECRET\n");
+    {
+        Database db;
+        QVERIFY(db.setKey(m_key));
+        auto* entry = new Entry();
+        entry->setUuid(QUuid::createUuid());
+        entry->setTitle(QStringLiteral("SSH Bastion"));
+        entry->setUsername(QStringLiteral("ops"));
+        entry->setPassword(QStringLiteral("ExportSecret!42"));
+        entry->setNotes(QStringLiteral("Confidential recovery note"));
+        entry->attachments()->set(traversalKey, secretKeyBytes);
+        entry->setGroup(db.rootGroup());
+
+        QString err;
+        QVERIFY2(db.saveAs(vaultPath, Database::Atomic, {}, &err), qPrintable(err));
+    }
+
+    m_window->openDatabase(vaultPath, QStringLiteral("disposable"));
+    auto* pages = m_window->findChild<QStackedWidget*>();
+    QVERIFY(pages);
+    QTRY_COMPARE(pages->currentIndex(), 1);
+
+    const auto exportedAttachmentPath = m_dir.filePath(QStringLiteral("exported-id_ed25519"));
+    auto* saveAttBtn = m_window->findChild<QPushButton*>(QStringLiteral("viewAttachmentSave_%1").arg(traversalKey));
+    QVERIFY(saveAttBtn);
+    fileDialog()->setNextFileName(exportedAttachmentPath);
+    saveAttBtn->click();
+    QApplication::processEvents();
+
+    QFile savedAtt(exportedAttachmentPath);
+    QVERIFY(savedAtt.open(QIODevice::ReadOnly));
+    QCOMPARE(savedAtt.readAll(), secretKeyBytes);
+    savedAtt.close();
+
+#ifdef Q_OS_UNIX
+    const auto groupOtherMask = QFileDevice::ReadGroup | QFileDevice::WriteGroup | QFileDevice::ExeGroup
+                                | QFileDevice::ReadOther | QFileDevice::WriteOther | QFileDevice::ExeOther;
+    QCOMPARE(int(QFileInfo(exportedAttachmentPath).permissions() & groupOtherMask), 0);
+#endif
+
+    // 3. SEC-007: Export to CSV and XML via Vault menu -> 0600 permissions enforced even over pre-existing 0644 files
+    auto* vaultBtn = m_window->findChild<QPushButton*>(QStringLiteral("vaultMenuButton"));
+    QVERIFY(vaultBtn && vaultBtn->menu());
+    QAction* exportCsvAction = nullptr;
+    QAction* exportXmlAction = nullptr;
+    for (auto* menu : vaultBtn->menu()->findChildren<QMenu*>()) {
+        for (auto* act : menu->actions()) {
+            if (act->text().contains(QStringLiteral("CSV"))) {
+                exportCsvAction = act;
+            } else if (act->text().contains(QStringLiteral("XML"))) {
+                exportXmlAction = act;
+            }
+        }
+    }
+    QVERIFY(exportCsvAction && exportXmlAction);
+
+    const auto csvPath = m_dir.filePath(QStringLiteral("vault-export.csv"));
+    const auto xmlPath = m_dir.filePath(QStringLiteral("vault-export.xml"));
+    for (const auto& preExisting : {csvPath, xmlPath}) {
+        QFile seed(preExisting);
+        QVERIFY(seed.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        seed.write("old");
+        seed.close();
+        QFile::setPermissions(preExisting,
+                              QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ReadGroup
+                                  | QFileDevice::ReadOther);
+    }
+
+    for (const auto& pair : {qMakePair(exportCsvAction, csvPath), qMakePair(exportXmlAction, xmlPath)}) {
+        bool confirmedExport = false;
+        handleNextMessageBox([&confirmedExport](QMessageBox* box) {
+            for (auto* btn : box->buttons()) {
+                if (box->buttonRole(btn) == QMessageBox::YesRole) {
+                    confirmedExport = true;
+                    btn->click();
+                    return;
+                }
+            }
+            QFAIL("Expected YesRole button in plaintext export confirmation");
+        });
+        fileDialog()->setNextFileName(pair.second);
+        pair.first->trigger();
+        QApplication::processEvents();
+        QVERIFY(confirmedExport);
+
+        QFile exported(pair.second);
+        QVERIFY(exported.open(QIODevice::ReadOnly));
+        const QByteArray payload = exported.readAll();
+        QVERIFY(payload.contains("ExportSecret!42"));
+        exported.close();
+#ifdef Q_OS_UNIX
+        QCOMPARE(int(QFileInfo(pair.second).permissions() & groupOtherMask), 0);
+#endif
     }
 }
 
