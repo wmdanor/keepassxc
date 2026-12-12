@@ -317,6 +317,7 @@ private slots:
     void testBrowserReliabilityTrayCloseAndTemplateListLayout();
     void testExportAndAttachmentPermissionsAndPathSanitization();
     void testLockClosesAndScrubsAllOpenModalVaultDialogs();
+    void testTier2PlainTextEscapingAndAutoTypeLockPurge();
 
 private:
     QString createDisposableVault(const QString& filename, QUuid* entryUuid = nullptr);
@@ -5165,6 +5166,209 @@ void TestModernGui::testLockClosesAndScrubsAllOpenModalVaultDialogs()
         QTRY_VERIFY(mergeGuard.isNull());
         QTRY_VERIFY(weakDb.isNull());
         QVERIFY(QApplication::activeModalWidget() == nullptr);
+    }
+}
+
+void TestModernGui::testTier2PlainTextEscapingAndAutoTypeLockPurge()
+{
+    const auto origAutoReload = config()->get(Config::AutoReloadOnChange);
+    const auto restoreConfig = qScopeGuard([&] {
+        config()->set(Config::AutoReloadOnChange, origAutoReload);
+        AutoTypeQuickDialog::clearRecentState();
+    });
+
+    const QString htmlEntryTitle = QStringLiteral("<b style=\"color:red\"><img src=\"x\">CloneMe</b>");
+    const QString vaultPath = m_dir.filePath(QStringLiteral("sec005-<img src=x><b style=color:red>ext.kdbx"));
+    {
+        Database db;
+        QString err;
+        auto* entry = new Entry();
+        entry->setUuid(QUuid::createUuid());
+        entry->setGroup(db.rootGroup());
+        entry->setTitle(htmlEntryTitle);
+        entry->setUsername(QStringLiteral("sec005-user"));
+        entry->setPassword(QStringLiteral("Sec005Secret!9"));
+        entry->setUrl(QStringLiteral("https://sec005.example"));
+        QVERIFY(db.setKey(m_key));
+        QVERIFY2(db.saveAs(vaultPath, Database::Atomic, {}, &err), qPrintable(err));
+    }
+
+    m_window->openDatabase(vaultPath, QStringLiteral("disposable"));
+    auto* pages = m_window->findChild<QStackedWidget*>();
+    QVERIFY(pages);
+    QTRY_COMPARE(pages->currentIndex(), 1);
+
+    auto* host = GuiFrontendHost::activeHost();
+    QVERIFY(host && host->isDatabaseOpened());
+
+    // 1. SEC-005 (#8): cloneEntryInteractive subtitle enforces Qt::PlainText on entry titles with HTML tags
+    {
+        auto* moreBtn = m_window->findChild<QPushButton*>(QStringLiteral("viewMoreButton"));
+        QVERIFY(moreBtn && moreBtn->menu());
+        auto* cloneOptAct = moreBtn->menu()->findChild<QAction*>(QStringLiteral("actionCloneWithOptions"));
+        QVERIFY(cloneOptAct && cloneOptAct->isEnabled());
+
+        bool sawCloneDialog = false;
+        handleModalDialogByName(QStringLiteral("cloneEntryDialog"), [&](QDialog* dlg) {
+            auto* subtitle = dlg->findChild<QLabel*>(QStringLiteral("cloneDialogSubtitle"));
+            QVERIFY(subtitle);
+            QCOMPARE(subtitle->textFormat(), Qt::PlainText);
+            QVERIFY(subtitle->text().contains(htmlEntryTitle));
+            sawCloneDialog = true;
+            dlg->reject();
+        });
+        cloneOptAct->trigger();
+        QApplication::processEvents();
+        QVERIFY(sawCloneDialog);
+    }
+
+    // 2. SEC-005 (#8): IconPickerDialog title, selection, and status labels enforce Qt::PlainText
+    {
+        m_window->findChild<QPushButton*>(QStringLiteral("viewEditButton"))->click();
+        auto* editor = m_window->findChild<EntryEditorWidget*>();
+        QVERIFY(editor);
+        auto* iconBtn = editor->findChild<QPushButton*>(QStringLiteral("editorIconButton"));
+        auto* cancelBtn = editor->findChild<QPushButton*>(QStringLiteral("editorCancel"));
+        QVERIFY(iconBtn && cancelBtn);
+
+        bool sawPicker = false;
+        handleModalDialogByName(QStringLiteral("iconPickerDialog"), [&](QDialog* dlg) {
+            auto* picker = qobject_cast<IconPickerDialog*>(dlg);
+            auto* selLabel = dlg->findChild<QLabel*>(QStringLiteral("iconPickerSelection"));
+            auto* statusLabel = dlg->findChild<QLabel*>(QStringLiteral("iconPickerStatus"));
+            QVERIFY(picker && selLabel && statusLabel);
+            QCOMPARE(selLabel->textFormat(), Qt::PlainText);
+            QCOMPARE(statusLabel->textFormat(), Qt::PlainText);
+            for (const auto* lbl : dlg->findChildren<QLabel*>()) {
+                if (!lbl->text().isEmpty()) {
+                    QCOMPARE(lbl->textFormat(), Qt::PlainText);
+                }
+            }
+
+            QString importErr;
+            QVERIFY(!picker->importCustomIconFromFile(m_dir.filePath(QStringLiteral("<b>missing.png")), &importErr));
+            QVERIFY(statusLabel->isVisible());
+            QCOMPARE(statusLabel->textFormat(), Qt::PlainText);
+            sawPicker = true;
+            dlg->reject();
+        });
+        iconBtn->click();
+        QApplication::processEvents();
+        QVERIFY(sawPicker);
+        cancelBtn->click();
+        QTRY_VERIFY(!m_window->findChild<EntryEditorWidget*>());
+    }
+
+    // 3. SEC-005 (#8): handleDatabaseFileChanged HTML-escapes vault filename in both RichText MessageBox prompts
+    {
+        config()->set(Config::AutoReloadOnChange, false);
+        auto activeDb = host->activeDatabase();
+        QVERIFY(activeDb);
+
+        bool sawNonDirtyPrompt = false;
+        QString nonDirtyPromptText;
+        handleNextMessageBox([&](QMessageBox* box) {
+            sawNonDirtyPrompt = true;
+            nonDirtyPromptText = box->text();
+            for (auto* btn : box->buttons()) {
+                if (box->buttonRole(btn) == QMessageBox::NoRole) {
+                    btn->click();
+                    return;
+                }
+            }
+            box->reject();
+        });
+        QVERIFY(QMetaObject::invokeMethod(
+            activeDb.data(), "databaseFileChanged", Qt::DirectConnection, Q_ARG(bool, false)));
+        QVERIFY(sawNonDirtyPrompt);
+        QVERIFY(nonDirtyPromptText.contains(QStringLiteral("&lt;img src=x&gt;&lt;b style=color:red&gt;ext.kdbx")));
+        QVERIFY(!nonDirtyPromptText.contains(QStringLiteral("<img src=x>")));
+
+        bool sawDirtySavePrompt = false;
+        QString dirtySavePromptText;
+        handleNextMessageBox([&](QMessageBox* box) {
+            sawDirtySavePrompt = true;
+            dirtySavePromptText = box->text();
+            for (auto* btn : box->buttons()) {
+                if (box->buttonRole(btn) == QMessageBox::RejectRole) {
+                    btn->click();
+                    return;
+                }
+            }
+            box->reject();
+        });
+        QVERIFY(
+            QMetaObject::invokeMethod(activeDb.data(), "databaseFileChanged", Qt::DirectConnection, Q_ARG(bool, true)));
+        QVERIFY(sawDirtySavePrompt);
+        QVERIFY(dirtySavePromptText.contains(QStringLiteral("&lt;img src=x&gt;&lt;b style=color:red&gt;ext.kdbx")));
+        QVERIFY(!dirtySavePromptText.contains(QStringLiteral("<img src=x>")));
+    }
+
+    // 4. SEC-008 (#11) & SEC-009 (#15): AutoTypeQuickDialog enforces Qt::PlainText + escaped tooltip,
+    //    closes & drops QSharedPointer<Database> on lock, and never repopulates s_recentState via hideEvent()
+    {
+        AutoTypeQuickDialog::clearRecentState();
+        const QString spoofWindowTitle = QStringLiteral("<b style=\"color:red\"><img src=\"x\">SpoofBank</b>");
+
+        QWeakPointer<Database> weakDb;
+        QPointer<AutoTypeQuickDialog> dlgGuard;
+        {
+            auto activeDb = host->activeDatabase();
+            QVERIFY(activeDb);
+            weakDb = activeDb;
+            auto* entry = activeDb->rootGroup()->entries().value(0, nullptr);
+            QVERIFY(entry);
+
+            QList<QPair<Entry*, QString>> matches{{entry, entry->defaultAutoTypeSequence()}};
+            auto* rawDialog = host->createAutoTypeDialog(
+                matches, {activeDb}, {}, spoofWindowTitle, QString(), [](const QPair<Entry*, QString>&, bool) {});
+            auto* dlg = qobject_cast<AutoTypeQuickDialog*>(rawDialog);
+            QVERIFY(dlg);
+            dlgGuard = dlg;
+
+            auto* contextLabel = dlg->findChild<QLabel*>(QStringLiteral("autoTypeWindowContextLabel"));
+            auto* searchInput = dlg->findChild<QLineEdit*>(QStringLiteral("autoTypeSearchInput"));
+            QVERIFY(contextLabel && searchInput);
+            QCOMPARE(contextLabel->textFormat(), Qt::PlainText);
+            QVERIFY(contextLabel->toolTip().contains(QStringLiteral("&lt;b")));
+            QVERIFY(!contextLabel->toolTip().contains(QStringLiteral("<img")));
+            for (const auto* lbl : dlg->findChildren<QLabel*>()) {
+                QCOMPARE(lbl->textFormat(), Qt::PlainText);
+            }
+
+            dlg->show();
+            QApplication::processEvents();
+            QVERIFY(dlg->isVisible());
+            searchInput->setText(QStringLiteral("TopSecretSearchQuery"));
+            QApplication::processEvents();
+        }
+
+        // Trigger lock while AutoTypeQuickDialog is still open on screen
+        emit kpxcApp->lockRequested();
+        QApplication::processEvents();
+
+        QCOMPARE(pages->currentIndex(), 0);
+        QTRY_VERIFY(dlgGuard.isNull());
+        QTRY_VERIFY(weakDb.isNull());
+
+        // Re-unlock within recent-state TTL and confirm "TopSecretSearchQuery" was NOT saved on lock
+        m_window->openDatabase(vaultPath, QStringLiteral("disposable"));
+        QTRY_COMPARE(pages->currentIndex(), 1);
+        auto reopenedDb = host->activeDatabase();
+        QVERIFY(reopenedDb);
+        auto* reopenedEntry = reopenedDb->rootGroup()->entries().value(0, nullptr);
+        QVERIFY(reopenedEntry);
+
+        QList<QPair<Entry*, QString>> reopenedMatches{{reopenedEntry, reopenedEntry->defaultAutoTypeSequence()}};
+        auto* freshRaw = host->createAutoTypeDialog(
+            reopenedMatches, {reopenedDb}, {}, spoofWindowTitle, QString(), [](const QPair<Entry*, QString>&, bool) {});
+        QPointer<AutoTypeQuickDialog> freshDlg(qobject_cast<AutoTypeQuickDialog*>(freshRaw));
+        QVERIFY(freshDlg);
+        auto* freshSearch = freshDlg->findChild<QLineEdit*>(QStringLiteral("autoTypeSearchInput"));
+        QVERIFY(freshSearch);
+        QVERIFY2(freshSearch->text().isEmpty(), qPrintable(freshSearch->text()));
+        freshDlg->close();
+        QTRY_VERIFY(freshDlg.isNull());
     }
 }
 

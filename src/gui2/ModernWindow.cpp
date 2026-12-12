@@ -787,13 +787,14 @@ ModernWindow::ModernWindow(bool allowScreenCapture)
     hostCallbacks.lockDatabase = [this]() { lock(); };
     hostCallbacks.notifyDatabaseMutated = [this]() { scheduleExternalMutationRefresh(); };
     hostCallbacks.createAutoTypeDialog =
-        [](const QList<QPair<Entry*, QString>>& matches,
-           const QList<QSharedPointer<Database>>& dbs,
-           const QPair<Entry*, QString>& lastMatch,
-           const QString& windowTitle,
-           const QString& search,
-           std::function<void(const QPair<Entry*, QString>&, bool)> onMatchActivated) -> QDialog* {
+        [this](const QList<QPair<Entry*, QString>>& matches,
+               const QList<QSharedPointer<Database>>& dbs,
+               const QPair<Entry*, QString>& lastMatch,
+               const QString& windowTitle,
+               const QString& search,
+               std::function<void(const QPair<Entry*, QString>&, bool)> onMatchActivated) -> QDialog* {
         auto* dialog = new AutoTypeQuickDialog();
+        connect(this, &ModernWindow::vaultLocking, dialog, &AutoTypeQuickDialog::abortOnLock);
         dialog->setMatches(matches, dbs, lastMatch, windowTitle, search, std::move(onMatchActivated));
         return dialog;
     };
@@ -904,6 +905,7 @@ ModernWindow::ModernWindow(bool allowScreenCapture)
     clipLayout->setSpacing(6);
     m_clipboardCountdownLabel = new QLabel(m_clipboardCountdownWidget);
     m_clipboardCountdownLabel->setObjectName(QStringLiteral("clipboardCountdownLabel"));
+    m_clipboardCountdownLabel->setTextFormat(Qt::PlainText);
     m_clipboardCountdownBar = new QProgressBar(m_clipboardCountdownWidget);
     m_clipboardCountdownBar->setObjectName(QStringLiteral("clipboardCountdownBar"));
     m_clipboardCountdownBar->setRange(0, 100);
@@ -1660,16 +1662,20 @@ void ModernWindow::handleDatabaseFileChanged(bool triggeredBySave)
     {
         QScopedValueRollback<bool> reloading(m_reloading, true);
 
+        const auto escapedFileName = QFileInfo(m_path).fileName().toHtmlEscaped();
         if (!triggeredBySave && !config()->get(Config::AutoReloadOnChange).toBool()) {
             QScopedValueRollback<bool> confirming(m_confirming, true);
-            const auto choice = MessageBox::question(
-                this,
-                tr("File has changed"),
-                QStringLiteral("%1.\n%2").arg(
-                    tr("The database file \"%1\" was modified externally").arg(QFileInfo(m_path).fileName()),
-                    tr("Do you want to load the changes?")),
-                MessageBox::Yes | MessageBox::No,
-                MessageBox::Yes);
+            const auto choice =
+                MessageBox::question(this,
+                                     tr("File has changed"),
+                                     QStringLiteral("%1.\n%2").arg(
+                                         tr("The database file \"%1\" was modified externally").arg(escapedFileName),
+                                         tr("Do you want to load the changes?")),
+                                     MessageBox::Yes | MessageBox::No,
+                                     MessageBox::Yes);
+            if (!m_session.isUnlocked()) {
+                return;
+            }
             if (choice == MessageBox::No) {
                 db->markAsModified();
                 updateSaveAction();
@@ -1681,13 +1687,12 @@ void ModernWindow::handleDatabaseFileChanged(bool triggeredBySave)
         bool skipReload = false;
         if (triggeredBySave || m_session.hasChanges() || db->hasNonDataChanges()) {
             QScopedValueRollback<bool> confirming(m_confirming, true);
-            const auto fileName = QFileInfo(m_path).fileName();
             auto message = tr("The database file \"%1\" was modified externally.<br>"
                               "How would you like to proceed?<br><br>"
                               "Merge all changes<br>"
                               "Ignore the changes on disk until save<br>"
                               "Discard unsaved changes")
-                               .arg(fileName);
+                               .arg(escapedFileName);
             auto buttons = MessageBox::Merge | MessageBox::Discard | MessageBox::Ignore | MessageBox::Cancel;
             if (triggeredBySave) {
                 message = tr("The database file \"%1\" was modified externally.<br>"
@@ -1695,11 +1700,14 @@ void ModernWindow::handleDatabaseFileChanged(bool triggeredBySave)
                              "Merge all changes then save<br>"
                              "Overwrite the changes on disk<br>"
                              "Discard unsaved changes")
-                              .arg(fileName);
+                              .arg(escapedFileName);
                 buttons = MessageBox::Merge | MessageBox::Discard | MessageBox::Overwrite | MessageBox::Cancel;
             }
 
             const auto choice = MessageBox::question(this, tr("Reload database"), message, buttons, MessageBox::Merge);
+            if (!m_session.isUnlocked()) {
+                return;
+            }
             if (choice == MessageBox::Cancel) {
                 db->markAsModified();
                 updateSaveAction();
@@ -3621,7 +3629,7 @@ void ModernWindow::mergeFromDatabase()
         statusBar()->showMessage(message, 5000);
     } else if (!merged && !message.isEmpty()) {
         statusBar()->showMessage(message, 6000);
-        MessageBox::warning(this, tr("Merge Failed"), message);
+        MessageBox::warning(this, tr("Merge Failed"), message.toHtmlEscaped());
     }
 }
 
@@ -3851,7 +3859,7 @@ void ModernWindow::showSyncErrorDetails()
     const QString profile = m_lastSyncErrorProfile.isEmpty() ? m_activeSyncProfile : m_lastSyncErrorProfile;
     const QString msg =
         profile.isEmpty() ? m_bannerFullError : tr("Remote sync '%1' failed:\n%2").arg(profile, m_bannerFullError);
-    MessageBox::warning(this, tr("Remote Sync Failed"), msg);
+    MessageBox::warning(this, tr("Remote Sync Failed"), msg.toHtmlEscaped());
 }
 
 void ModernWindow::openGeneratorDialog()
@@ -4631,6 +4639,7 @@ void ModernWindow::updateSession(bool unlocked)
             m_frontendHost->emitDatabaseUnlocked();
         } else if (!unlocked && m_wasUnlocked) {
             m_frontendHost->emitDatabaseLocked();
+            AutoTypeQuickDialog::clearRecentState();
         }
     }
     m_wasUnlocked = unlocked;
@@ -7894,7 +7903,7 @@ void ModernWindow::createTemplateInteractive(QWidget* dialogParent)
     QString error;
     const auto createdId = m_session.createTemplate(dlg.templateEdit(), &error);
     if (createdId.isNull()) {
-        MessageBox::warning(this, tr("Unable to Create Template"), error);
+        MessageBox::warning(this, tr("Unable to Create Template"), error.toHtmlEscaped());
         return;
     }
 
@@ -7956,13 +7965,13 @@ void ModernWindow::editTemplateInteractive(const QString& templateId, QWidget* d
     if (matched->builtIn || targetUuid.isNull()) {
         targetUuid = m_session.materializeBuiltInTemplate(matched->id, &error);
         if (targetUuid.isNull()) {
-            MessageBox::warning(this, tr("Unable to Customize Template"), error);
+            MessageBox::warning(this, tr("Unable to Customize Template"), error.toHtmlEscaped());
             return;
         }
     }
 
     if (!m_session.updateTemplate(targetUuid, dlg.templateEdit(), &error)) {
-        MessageBox::warning(this, tr("Unable to Update Template"), error);
+        MessageBox::warning(this, tr("Unable to Update Template"), error.toHtmlEscaped());
         return;
     }
 
@@ -8012,7 +8021,7 @@ void ModernWindow::saveEntryAsTemplateInteractive(const QUuid& entryId)
     QString error;
     const auto createdId = m_session.createTemplate(dlg.templateEdit(), &error);
     if (createdId.isNull()) {
-        MessageBox::warning(this, tr("Unable to Save Template"), error);
+        MessageBox::warning(this, tr("Unable to Save Template"), error.toHtmlEscaped());
         return;
     }
 
@@ -8902,6 +8911,8 @@ void ModernWindow::cloneEntryInteractive(const QUuid& id)
     layout->setSpacing(10);
 
     auto* subtitle = new QLabel(tr("Choose options for cloning \"%1\":").arg(entryTitle), &dlg);
+    subtitle->setObjectName(QStringLiteral("cloneDialogSubtitle"));
+    subtitle->setTextFormat(Qt::PlainText);
     subtitle->setWordWrap(true);
     layout->addWidget(subtitle);
 
