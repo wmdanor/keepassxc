@@ -108,8 +108,11 @@ IconPickerDialog::IconPickerDialog(VaultSession* session,
     auto* headingCol = new QVBoxLayout;
     headingCol->setSpacing(2);
     auto* titleLabel = new QLabel(tr("Choose Icon"), this);
+    titleLabel->setTextFormat(Qt::PlainText);
     titleLabel->setProperty("role", QStringLiteral("entryTitle"));
     m_selectionLabel = new QLabel(this);
+    m_selectionLabel->setObjectName(QStringLiteral("iconPickerSelection"));
+    m_selectionLabel->setTextFormat(Qt::PlainText);
     m_selectionLabel->setProperty("role", QStringLiteral("infoText"));
     headingCol->addWidget(titleLabel);
     headingCol->addWidget(m_selectionLabel);
@@ -219,6 +222,7 @@ IconPickerDialog::IconPickerDialog(VaultSession* session,
 
     m_statusLabel = new QLabel(this);
     m_statusLabel->setObjectName(QStringLiteral("iconPickerStatus"));
+    m_statusLabel->setTextFormat(Qt::PlainText);
     m_statusLabel->setProperty("role", QStringLiteral("infoText"));
     m_statusLabel->setWordWrap(true);
     m_statusLabel->setVisible(false);
