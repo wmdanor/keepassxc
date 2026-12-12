@@ -76,6 +76,10 @@ public:
     void bringToFront();
     void minimizeOrHide();
     void hideWindow();
+    static QString suggestedAttachmentSavePath(const QString& key, const QString& baseDir = {});
+
+signals:
+    void vaultLocking();
 
 protected:
     bool eventFilter(QObject* obj, QEvent* event) override;
@@ -135,6 +139,7 @@ private:
     void saveLastDatabase();
     void unlock(const QString& password);
     void lock();
+    void dismissVaultDialogsOnLock();
     bool save();
     bool saveAs();
     bool saveBackup();
@@ -313,6 +318,7 @@ private:
     QPointer<QDialog> m_aboutDialog;
     QPointer<QDialog> m_updateCheckDialog;
     QPointer<QDialog> m_totpQrDialog;
+    QPointer<QDialog> m_htmlExportDialog;
     QTimer m_totpTimer;
     QTimer m_externalMutationTimer;
 

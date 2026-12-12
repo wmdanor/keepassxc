@@ -87,6 +87,7 @@ private slots:
     void testBackupCloneOrderAndBatchTags();
     void testCreateUpdateMaterializeAndSaveEntryAsTemplate();
     void testSecurityAndTemplateValidationRegressions();
+    void testSaveBackupPreservesBlockHashWatcherAndSubsequentSave();
 
 private:
     QTemporaryDir m_dir;
@@ -2542,6 +2543,107 @@ void TestVaultSession::testSecurityAndTemplateValidationRegressions()
     lockedTmpl.name = QStringLiteral("Blocked");
     QVERIFY(session.createTemplate(lockedTmpl, &error).isNull());
     QVERIFY(!session.save(&error));
+}
+
+void TestVaultSession::testSaveBackupPreservesBlockHashWatcherAndSubsequentSave()
+{
+    const auto origPath = m_dir.filePath(QStringLiteral("sec002-live.kdbx"));
+    const auto backupCleanPath = m_dir.filePath(QStringLiteral("sec002-backup-clean.kdbx"));
+    const auto backupDirtyPath = m_dir.filePath(QStringLiteral("sec002-backup-dirty.kdbx"));
+    const auto backupWatchPath = m_dir.filePath(QStringLiteral("sec002-backup-watch.kdbx"));
+
+    QUuid entryId;
+    {
+        Database db;
+        QVERIFY(db.setKey(m_key));
+        auto* entry = new Entry();
+        entry->setUuid(QUuid::createUuid());
+        entry->setTitle(QStringLiteral("Backup Regression"));
+        entry->setUsername(QStringLiteral("bob"));
+        entry->setPassword(QStringLiteral("InitialPass!1"));
+        entry->setGroup(db.rootGroup());
+        entryId = entry->uuid();
+
+        QString err;
+        QVERIFY2(db.saveAs(origPath, Database::Atomic, {}, &err), qPrintable(err));
+    }
+
+    VaultSession session;
+    QString error;
+    QVERIFY2(session.unlock(origPath, QStringLiteral("disposable"), {}, &error), qPrintable(error));
+    QVERIFY(!session.hasChanges());
+
+    const auto liveDb = session.legacyDatabase();
+    QVERIFY(liveDb);
+    const QByteArray initialBlockHash = liveDb->fileBlockHash();
+    QVERIFY(!initialBlockHash.isEmpty());
+
+    QSignalSpy filePathSpy(liveDb.data(), &Database::filePathChanged);
+    QSignalSpy savedSpy(liveDb.data(), &Database::databaseSaved);
+    QSignalSpy fileChangedSpy(liveDb.data(), &Database::databaseFileChanged);
+
+    // 1. Overwriting the currently open live database path via saveBackup() must be rejected
+    QVERIFY(!session.saveBackup(origPath, &error));
+    QVERIFY(!error.isEmpty());
+
+    // 2. Saving a backup from a clean vault preserves clean state, filePath, and m_fileBlockHash (and sets 0600)
+    QVERIFY2(session.saveBackup(backupCleanPath, &error), qPrintable(error));
+    QCOMPARE(session.filePath(), origPath);
+    QVERIFY(!session.hasChanges());
+    QCOMPARE(liveDb->fileBlockHash(), initialBlockHash);
+    QCOMPARE(filePathSpy.count(), 0);
+    QCOMPARE(savedSpy.count(), 0);
+#ifdef Q_OS_UNIX
+    const auto backupPerms = QFileInfo(backupCleanPath).permissions();
+    QCOMPARE(
+        int(backupPerms
+            & (QFileDevice::ReadGroup | QFileDevice::WriteGroup | QFileDevice::ReadOther | QFileDevice::WriteOther)),
+        0);
+#endif
+
+    // 3. Edit an entry, save another backup while dirty, then save() the live database -> must succeed without conflict
+    VaultSession::EntryEdit edit;
+    edit.standardFields.insert(EntryAttributes::TitleKey, QStringLiteral("Backup Regression"));
+    edit.standardFields.insert(EntryAttributes::UserNameKey, QStringLiteral("bob"));
+    edit.standardFields.insert(EntryAttributes::PasswordKey, QStringLiteral("UpdatedPass!2"));
+    QVERIFY2(session.updateEntry(entryId, edit, &error), qPrintable(error));
+    QVERIFY(session.hasChanges());
+
+    QVERIFY2(session.saveBackup(backupDirtyPath, &error), qPrintable(error));
+    QVERIFY(session.hasChanges());
+    QCOMPARE(liveDb->fileBlockHash(), initialBlockHash);
+
+    QVERIFY2(session.save(&error), qPrintable(error));
+    QVERIFY(!session.hasChanges());
+    QCOMPARE(fileChangedSpy.count(), 0);
+
+    {
+        Database verifyLive;
+        QVERIFY2(verifyLive.open(origPath, m_key, &error), qPrintable(error));
+        const auto* liveEntry = verifyLive.rootGroup()->findEntryByUuid(entryId);
+        QVERIFY(liveEntry);
+        QCOMPARE(liveEntry->password(), QStringLiteral("UpdatedPass!2"));
+
+        Database verifyBackup;
+        QVERIFY2(verifyBackup.open(backupDirtyPath, m_key, &error), qPrintable(error));
+        const auto* backedEntry = verifyBackup.rootGroup()->findEntryByUuid(entryId);
+        QVERIFY(backedEntry);
+        QCOMPARE(backedEntry->password(), QStringLiteral("UpdatedPass!2"));
+    }
+
+    // 4. FileWatcher remains active on origPath after saveBackup()
+    QVERIFY2(session.saveBackup(backupWatchPath, &error), qPrintable(error));
+    fileChangedSpy.clear();
+    {
+        Database externalWriter;
+        QVERIFY2(externalWriter.open(origPath, m_key, &error), qPrintable(error));
+        auto* extEntry = externalWriter.rootGroup()->findEntryByUuid(entryId);
+        QVERIFY(extEntry);
+        extEntry->setPassword(QStringLiteral("ExternalPass!3"));
+        QVERIFY2(externalWriter.save(Database::Atomic, {}, &error), qPrintable(error));
+    }
+    QTRY_VERIFY(fileChangedSpy.count() >= 1);
+    QCOMPARE(fileChangedSpy.first().at(0).toBool(), false);
 }
 
 #include "TestVaultSession.moc"

@@ -108,6 +108,7 @@
 #include <QProgressBar>
 #include <QPushButton>
 #include <QResizeEvent>
+#include <QSaveFile>
 #include <QScopeGuard>
 #include <QScopedValueRollback>
 #include <QScrollArea>
@@ -3185,15 +3186,7 @@ void ModernWindow::lock()
     if (std::exchange(m_pendingBrowserUnlock, false) && m_frontendHost) {
         m_frontendHost->emitDatabaseUnlockFinished(false);
     }
-    if (m_generatorDialog) {
-        if (auto* panel = m_generatorDialog->findChild<PasswordGeneratorPanel*>()) {
-            panel->clearSecrets();
-        }
-        m_generatorDialog->reject();
-    }
-    delete m_dbSettingsDialog;
-    delete m_reportsDialog;
-    delete m_totpQrDialog;
+    dismissVaultDialogsOnLock();
     cancelEdit(true);
     m_totpTimer.stop();
     m_totpEntryId = QUuid();
@@ -3226,6 +3219,89 @@ void ModernWindow::lock()
     if (discarded) {
         setUnlockStatus(tr("The database locked with unsaved changes. Those changes were discarded."), true);
     }
+}
+
+void ModernWindow::dismissVaultDialogsOnLock()
+{
+    for (auto* menu : findChildren<QMenu*>()) {
+        if (menu && menu->isVisible()) {
+            menu->close();
+        }
+    }
+
+    if (m_generatorDialog) {
+        if (auto* panel = m_generatorDialog->findChild<PasswordGeneratorPanel*>()) {
+            panel->clearSecrets();
+        }
+        m_generatorDialog->reject();
+    }
+
+    emit vaultLocking();
+
+    const auto isAppLevelDialog = [this](const QWidget* widget) {
+        for (const QWidget* cur = widget; cur && cur != this; cur = cur->parentWidget()) {
+            if (cur == m_appSettingsDialog || cur == m_aboutDialog || cur == m_updateCheckDialog) {
+                return true;
+            }
+        }
+        return false;
+    };
+
+    const auto rawDialogs = findChildren<QDialog*>();
+    QList<QPointer<QDialog>> dialogGuards;
+    dialogGuards.reserve(rawDialogs.size());
+    for (auto* dlg : rawDialogs) {
+        if (dlg && !isAppLevelDialog(dlg)) {
+            dialogGuards.append(QPointer<QDialog>(dlg));
+        }
+    }
+
+    // Unwind innermost nested modal dialogs first before closing outer dialogs.
+    for (int i = dialogGuards.size() - 1; i >= 0; --i) {
+        QDialog* dlg = dialogGuards.at(i).data();
+        if (!dlg) {
+            continue;
+        }
+        for (auto* edit : dlg->findChildren<QPlainTextEdit*>()) {
+            edit->clear();
+        }
+        for (auto* line : dlg->findChildren<QLineEdit*>()) {
+            if (line->echoMode() != QLineEdit::Normal) {
+                line->clear();
+            }
+        }
+        const bool deleteOnClose = dlg->testAttribute(Qt::WA_DeleteOnClose);
+        QPointer<QDialog> stillAlive(dlg);
+        dlg->reject();
+        if (deleteOnClose && stillAlive) {
+            stillAlive->close();
+        }
+    }
+
+    const QWidget* activeModal = QApplication::activeModalWidget();
+    const auto safeDeleteTracked = [activeModal](QPointer<QDialog>& tracked) {
+        if (!tracked) {
+            return;
+        }
+        bool modalInside = false;
+        for (const QWidget* cur = activeModal; cur; cur = cur->parentWidget()) {
+            if (cur == tracked.data()) {
+                modalInside = true;
+                break;
+            }
+        }
+        if (modalInside) {
+            tracked->close();
+            tracked->deleteLater();
+        } else {
+            delete tracked.data();
+        }
+    };
+
+    safeDeleteTracked(m_dbSettingsDialog);
+    safeDeleteTracked(m_reportsDialog);
+    safeDeleteTracked(m_totpQrDialog);
+    safeDeleteTracked(m_htmlExportDialog);
 }
 
 bool ModernWindow::save()
@@ -3908,9 +3984,16 @@ void ModernWindow::exportHtml()
     if (!m_session.isUnlocked() || m_session.isBusy()) {
         return;
     }
-    ClassicBridge::exportDatabaseHtml(this, m_session.legacyDatabase(), [this](const QString& error) {
-        statusBar()->showMessage(tr("Export failed: %1").arg(error), 5000);
-    });
+    if (m_htmlExportDialog) {
+        m_htmlExportDialog->showNormal();
+        m_htmlExportDialog->raise();
+        m_htmlExportDialog->activateWindow();
+        return;
+    }
+    m_htmlExportDialog =
+        ClassicBridge::exportDatabaseHtml(this, m_session.legacyDatabase(), [this](const QString& error) {
+            statusBar()->showMessage(tr("Export failed: %1").arg(error), 5000);
+        });
 }
 
 void ModernWindow::exportXml()
@@ -6765,7 +6848,11 @@ void ModernWindow::openEditorIconPicker()
     }
     IconPickerDialog dlg(
         &m_session, m_editor->selectedIconNumber(), m_editor->selectedIconUuid(), m_editor->currentUrl(), this);
+    connect(this, &ModernWindow::vaultLocking, &dlg, &QDialog::reject);
     const auto accepted = (dlg.exec() == QDialog::Accepted);
+    if (!m_session.isUnlocked()) {
+        return;
+    }
     if (dlg.customIconsModified()) {
         m_customIconCache.clear();
         m_resolvedIconCache.clear();
@@ -6890,6 +6977,13 @@ void ModernWindow::showTotpQrDialog(const QUuid& id)
     });
     connect(copyBtn, &QPushButton::clicked, dlg, [uri] { clipboard()->setText(uri); });
     connect(closeBtn, &QPushButton::clicked, dlg, &QDialog::accept);
+    connect(this, &ModernWindow::vaultLocking, dlg, [dlg, uriLabel] {
+        if (uriLabel) {
+            uriLabel->clear();
+        }
+        dlg->reject();
+        dlg->close();
+    });
 
     dlg->show();
 }
@@ -6946,12 +7040,13 @@ void ModernWindow::createGroupInteractive(const QUuid& parentGroupId)
     updateIconPreview();
     connect(iconPickButton, &QPushButton::clicked, &dlg, [&] {
         IconPickerDialog picker(&m_session, selectedIconNumber, selectedIconUuid, {}, &dlg);
-        if (picker.exec() == QDialog::Accepted) {
+        connect(this, &ModernWindow::vaultLocking, &picker, &QDialog::reject);
+        if (picker.exec() == QDialog::Accepted && m_session.isUnlocked()) {
             selectedIconNumber = picker.selectedIconNumber();
             selectedIconUuid = picker.selectedIconUuid();
             updateIconPreview();
         }
-        if (picker.customIconsModified()) {
+        if (m_session.isUnlocked() && picker.customIconsModified()) {
             m_customIconCache.clear();
             m_resolvedIconCache.clear();
             updateSaveAction();
@@ -6987,6 +7082,7 @@ void ModernWindow::createGroupInteractive(const QUuid& parentGroupId)
     layout->addLayout(buttons);
 
     connect(cancelBtn, &QPushButton::clicked, &dlg, &QDialog::reject);
+    connect(this, &ModernWindow::vaultLocking, &dlg, &QDialog::reject);
     connect(okBtn, &QPushButton::clicked, &dlg, [&] {
         if (nameEdit->text().trimmed().isEmpty()) {
             errorLabel->setText(tr("Group name cannot be empty."));
@@ -6998,7 +7094,7 @@ void ModernWindow::createGroupInteractive(const QUuid& parentGroupId)
     });
 
     nameEdit->setFocus();
-    if (dlg.exec() != QDialog::Accepted) {
+    if (dlg.exec() != QDialog::Accepted || !m_session.isUnlocked()) {
         return;
     }
 
@@ -7095,13 +7191,14 @@ void ModernWindow::editGroupInteractive(const QUuid& groupId)
     updateIconPreview();
     connect(iconPickButton, &QPushButton::clicked, &dlg, [&] {
         IconPickerDialog picker(&m_session, selectedIconNumber, selectedIconUuid, {}, &dlg);
-        if (picker.exec() == QDialog::Accepted) {
+        connect(this, &ModernWindow::vaultLocking, &picker, &QDialog::reject);
+        if (picker.exec() == QDialog::Accepted && m_session.isUnlocked()) {
             selectedIconNumber = picker.selectedIconNumber();
             selectedIconUuid = picker.selectedIconUuid();
             iconModified = true;
             updateIconPreview();
         }
-        if (picker.customIconsModified()) {
+        if (m_session.isUnlocked() && picker.customIconsModified()) {
             m_customIconCache.clear();
             m_resolvedIconCache.clear();
             updateSaveAction();
@@ -7260,6 +7357,7 @@ void ModernWindow::editGroupInteractive(const QUuid& groupId)
     layout->addLayout(buttons);
 
     connect(cancelBtn, &QPushButton::clicked, &dlg, &QDialog::reject);
+    connect(this, &ModernWindow::vaultLocking, &dlg, &QDialog::reject);
     connect(okBtn, &QPushButton::clicked, &dlg, [&] {
         if (nameEdit->text().trimmed().isEmpty()) {
             tabs->setCurrentIndex(0);
@@ -7286,7 +7384,7 @@ void ModernWindow::editGroupInteractive(const QUuid& groupId)
 
     nameEdit->setFocus();
     nameEdit->selectAll();
-    if (dlg.exec() != QDialog::Accepted) {
+    if (dlg.exec() != QDialog::Accepted || !m_session.isUnlocked()) {
         return;
     }
 
@@ -7503,7 +7601,8 @@ void ModernWindow::moveGroupInteractive(const QUuid& groupId)
 
     connect(cancelBtn, &QPushButton::clicked, &dlg, &QDialog::reject);
     connect(moveBtn, &QPushButton::clicked, &dlg, &QDialog::accept);
-    if (dlg.exec() != QDialog::Accepted || targetCombo->count() == 0) {
+    connect(this, &ModernWindow::vaultLocking, &dlg, &QDialog::reject);
+    if (dlg.exec() != QDialog::Accepted || !m_session.isUnlocked() || targetCombo->count() == 0) {
         return;
     }
 
@@ -7778,7 +7877,11 @@ void ModernWindow::createTemplateInteractive(QWidget* dialogParent)
                              tr("Stored in your database's Templates group"),
                              tr("Create Template"),
                              dialogParent ? dialogParent : this);
+    connect(this, &ModernWindow::vaultLocking, &dlg, &QDialog::reject);
     const int rc = dlg.exec();
+    if (!m_session.isUnlocked()) {
+        return;
+    }
     if (dlg.customIconsModified()) {
         m_customIconCache.clear();
         m_resolvedIconCache.clear();
@@ -7834,7 +7937,11 @@ void ModernWindow::editTemplateInteractive(const QString& templateId, QWidget* d
                                               : tr("Updates all entries linked to this template");
     TemplateEditorDialog dlg(
         &m_session, *initial, heading, subtitle, tr("Save Template"), dialogParent ? dialogParent : this);
+    connect(this, &ModernWindow::vaultLocking, &dlg, &QDialog::reject);
     const int rc = dlg.exec();
+    if (!m_session.isUnlocked()) {
+        return;
+    }
     if (dlg.customIconsModified()) {
         m_customIconCache.clear();
         m_resolvedIconCache.clear();
@@ -7888,7 +7995,11 @@ void ModernWindow::saveEntryAsTemplateInteractive(const QUuid& entryId)
                              tr("Copies the entry's structure while omitting passwords, secrets, and notes"),
                              tr("Create Template"),
                              this);
+    connect(this, &ModernWindow::vaultLocking, &dlg, &QDialog::reject);
     const int rc = dlg.exec();
+    if (!m_session.isUnlocked()) {
+        return;
+    }
     if (dlg.customIconsModified()) {
         m_customIconCache.clear();
         m_resolvedIconCache.clear();
@@ -7929,8 +8040,12 @@ void ModernWindow::openTemplateManager()
     connect(&dlg, &TemplateManagerDialog::useTemplateRequested, this, [&requestedTemplateId](const QString& id) {
         requestedTemplateId = id;
     });
+    connect(this, &ModernWindow::vaultLocking, &dlg, &QDialog::reject);
 
     dlg.exec();
+    if (!m_session.isUnlocked()) {
+        return;
+    }
 
     if (dlg.customIconsModified()) {
         m_customIconCache.clear();
@@ -7981,23 +8096,60 @@ void ModernWindow::attachFileToEntry(const QUuid& id)
     }
 }
 
+QString ModernWindow::suggestedAttachmentSavePath(const QString& key, const QString& baseDir)
+{
+    QString normalized = key;
+    normalized.replace(QLatin1Char('\\'), QLatin1Char('/'));
+    normalized.remove(QChar::Null);
+    normalized.remove(QLatin1Char('\r'));
+    normalized.remove(QLatin1Char('\n'));
+
+    while (normalized.endsWith(QLatin1Char('/'))) {
+        normalized.chop(1);
+    }
+
+    QString safeName = Tools::cleanFilename(QFileInfo(normalized).fileName());
+    if (safeName.isEmpty() || safeName == QLatin1String(".") || safeName == QLatin1String("..")) {
+        safeName = QStringLiteral("attachment");
+    }
+
+    const QString resolvedDir = baseDir.isEmpty() ? FileDialog::getLastDir(QStringLiteral("attachments")) : baseDir;
+    if (resolvedDir.isEmpty()) {
+        return safeName;
+    }
+    return QDir(resolvedDir).filePath(safeName);
+}
+
 void ModernWindow::saveAttachmentToFile(const QUuid& id, const QString& key)
 {
     if (!m_session.isUnlocked() || m_session.isBusy() || id.isNull() || key.isEmpty()) {
         return;
     }
     const auto data = m_session.attachmentData(id, key);
-    const auto destPath = QFileDialog::getSaveFileName(this, tr("Save attachment"), key);
-    if (destPath.isEmpty()) {
+    const auto destPath = fileDialog()->getSaveFileName(this, tr("Save attachment"), suggestedAttachmentSavePath(key));
+    if (destPath.isEmpty() || !m_session.isUnlocked()) {
         return;
     }
-    QFile out(destPath);
-    if (!out.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+    FileDialog::saveLastDir(QStringLiteral("attachments"), destPath, true);
+
+    QSaveFile out(destPath);
+    out.setDirectWriteFallback(!config()->get(Config::UseAtomicSaves).toBool());
+    if (!out.open(QIODevice::WriteOnly)) {
         statusBar()->showMessage(tr("Could not write file: %1").arg(out.errorString()), 5000);
         return;
     }
-    out.write(data);
-    out.close();
+    out.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner);
+    if (out.write(data) != data.size()) {
+        const QString err = out.errorString();
+        out.cancelWriting();
+        statusBar()->showMessage(tr("Could not write file: %1").arg(err), 5000);
+        return;
+    }
+    if (!out.commit()) {
+        statusBar()->showMessage(tr("Could not write file: %1").arg(out.errorString()), 5000);
+        return;
+    }
+    QFile::setPermissions(destPath, QFileDevice::ReadOwner | QFileDevice::WriteOwner);
     statusBar()->showMessage(tr("Saved \"%1\".").arg(QFileInfo(destPath).fileName()), 3000);
 }
 
@@ -8025,26 +8177,31 @@ void ModernWindow::previewAttachment(const QUuid& id, const QString& key)
     layout->setSpacing(10);
     layout->addWidget(wrapLabel(key, &dlg, QStringLiteral("paneTitle")));
 
+    QLabel* previewImgLabel = nullptr;
+    QPlainTextEdit* previewEditor = nullptr;
     if (!image.isNull()) {
         auto* scroll = new QScrollArea(&dlg);
         scroll->setWidgetResizable(true);
         scroll->setFrameShape(QFrame::NoFrame);
-        auto* imgLabel = new QLabel(scroll);
-        imgLabel->setAlignment(Qt::AlignCenter);
+        previewImgLabel = new QLabel(scroll);
+        previewImgLabel->setAlignment(Qt::AlignCenter);
         auto pix = QPixmap::fromImage(image);
+        image = QImage();
         if (pix.width() > 500 || pix.height() > 320) {
             pix = pix.scaled(500, 320, Qt::KeepAspectRatio, Qt::SmoothTransformation);
         }
-        imgLabel->setPixmap(pix);
-        scroll->setWidget(imgLabel);
+        previewImgLabel->setPixmap(pix);
+        scroll->setWidget(previewImgLabel);
         layout->addWidget(scroll, 1);
     } else {
-        auto* editor = new QPlainTextEdit(&dlg);
-        editor->setObjectName(QStringLiteral("attachmentPreviewText"));
-        editor->setReadOnly(true);
-        editor->setFont(QFontDatabase::systemFont(QFontDatabase::FixedFont));
-        editor->setPlainText(text);
-        layout->addWidget(editor, 1);
+        previewEditor = new QPlainTextEdit(&dlg);
+        previewEditor->setObjectName(QStringLiteral("attachmentPreviewText"));
+        previewEditor->setReadOnly(true);
+        previewEditor->setFont(QFontDatabase::systemFont(QFontDatabase::FixedFont));
+        previewEditor->setPlainText(text);
+        text.fill(QChar(0));
+        text.clear();
+        layout->addWidget(previewEditor, 1);
     }
 
     auto* buttons = new QHBoxLayout;
@@ -8062,6 +8219,15 @@ void ModernWindow::previewAttachment(const QUuid& id, const QString& key)
 
     connect(saveBtn, &QPushButton::clicked, &dlg, [this, id, key] { saveAttachmentToFile(id, key); });
     connect(closeBtn, &QPushButton::clicked, &dlg, &QDialog::accept);
+    connect(this, &ModernWindow::vaultLocking, &dlg, [&dlg, previewImgLabel, previewEditor] {
+        if (previewEditor) {
+            previewEditor->clear();
+        }
+        if (previewImgLabel) {
+            previewImgLabel->clear();
+        }
+        dlg.reject();
+    });
     dlg.exec();
 }
 
@@ -8206,7 +8372,13 @@ void ModernWindow::viewHistorySnapshot(const QUuid& id, int historyIndex)
 
     connect(closeBtn, &QPushButton::clicked, &dlg, &QDialog::reject);
     connect(restoreBtn, &QPushButton::clicked, &dlg, &QDialog::accept);
-    if (dlg.exec() == QDialog::Accepted && canRestoreHere) {
+    connect(this, &ModernWindow::vaultLocking, &dlg, [&dlg] {
+        for (auto* lbl : dlg.findChildren<QLabel*>()) {
+            lbl->clear();
+        }
+        dlg.reject();
+    });
+    if (dlg.exec() == QDialog::Accepted && canRestoreHere && m_session.isUnlocked()) {
         restoreHistoryRevision(id, historyIndex);
     }
 }
@@ -8401,17 +8573,10 @@ void ModernWindow::closeEvent(QCloseEvent* event)
         config()->set(Config::GUI_ModernSplitterState, m_splitter->saveState());
     }
     saveLastDatabase();
-    if (m_generatorDialog) {
-        if (auto* panel = m_generatorDialog->findChild<PasswordGeneratorPanel*>()) {
-            panel->clearSecrets();
-        }
-        m_generatorDialog->reject();
-    }
+    dismissVaultDialogsOnLock();
     delete m_appSettingsDialog;
-    delete m_dbSettingsDialog;
-    delete m_reportsDialog;
     delete m_aboutDialog;
-    delete m_totpQrDialog;
+    delete m_updateCheckDialog;
     cancelEdit(true);
     m_totpTimer.stop();
     clipboard()->clearCopiedText();
@@ -8758,9 +8923,10 @@ void ModernWindow::cloneEntryInteractive(const QUuid& id)
     auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dlg);
     connect(buttons, &QDialogButtonBox::accepted, &dlg, &QDialog::accept);
     connect(buttons, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
+    connect(this, &ModernWindow::vaultLocking, &dlg, &QDialog::reject);
     layout->addWidget(buttons);
 
-    if (dlg.exec() != QDialog::Accepted) {
+    if (dlg.exec() != QDialog::Accepted || !m_session.isUnlocked()) {
         return;
     }
 

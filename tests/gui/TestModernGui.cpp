@@ -34,6 +34,7 @@
 #include "gui/Application.h"
 #include "gui/ApplicationSettingsWidget.h"
 #include "gui/Clipboard.h"
+#include "gui/FileDialog.h"
 #include "gui/GuiFrontend.h"
 #include "gui/Icons.h"
 #include "gui/MergeDialog.h"
@@ -111,6 +112,9 @@
 #include <QTreeWidget>
 
 #include <memory>
+#ifdef Q_OS_UNIX
+#include <sys/stat.h>
+#endif
 
 namespace
 {
@@ -311,6 +315,8 @@ private slots:
     void testRemoteSyncStateUnitAndCorruptConfig();
     void testSecurityPlainTextLockAndLockedShortcuts();
     void testBrowserReliabilityTrayCloseAndTemplateListLayout();
+    void testExportAndAttachmentPermissionsAndPathSanitization();
+    void testLockClosesAndScrubsAllOpenModalVaultDialogs();
 
 private:
     QString createDisposableVault(const QString& filename, QUuid* entryUuid = nullptr);
@@ -4842,6 +4848,323 @@ void TestModernGui::testBrowserReliabilityTrayCloseAndTemplateListLayout()
         QTRY_VERIFY(!m_window->isVisible());
         QTRY_VERIFY(!host->isDatabaseOpened());
         QVERIFY(QApplication::quitOnLastWindowClosed());
+    }
+}
+
+void TestModernGui::testExportAndAttachmentPermissionsAndPathSanitization()
+{
+#ifdef Q_OS_UNIX
+    const mode_t prevUmask = ::umask(0022);
+    const auto restoreUmask = qScopeGuard([prevUmask] { ::umask(prevUmask); });
+#endif
+
+    // 1. SEC-006: suggestedAttachmentSavePath strips relative/absolute traversal and control characters
+    const QString safeBase = m_dir.filePath(QStringLiteral("safe-attachments"));
+    QVERIFY(QDir().mkpath(safeBase));
+    QCOMPARE(ModernWindow::suggestedAttachmentSavePath(QStringLiteral("../../.ssh/authorized_keys"), safeBase),
+             QDir(safeBase).filePath(QStringLiteral("authorized_keys")));
+    QCOMPARE(ModernWindow::suggestedAttachmentSavePath(QStringLiteral("..\\..\\evil.bat"), safeBase),
+             QDir(safeBase).filePath(QStringLiteral("evil.bat")));
+    QCOMPARE(ModernWindow::suggestedAttachmentSavePath(QStringLiteral("/etc/passwd"), safeBase),
+             QDir(safeBase).filePath(QStringLiteral("passwd")));
+    QCOMPARE(ModernWindow::suggestedAttachmentSavePath(QStringLiteral("../.."), safeBase),
+             QDir(safeBase).filePath(QStringLiteral("attachment")));
+    QCOMPARE(ModernWindow::suggestedAttachmentSavePath(QStringLiteral("."), safeBase),
+             QDir(safeBase).filePath(QStringLiteral("attachment")));
+    QCOMPARE(ModernWindow::suggestedAttachmentSavePath(QStringLiteral("///"), safeBase),
+             QDir(safeBase).filePath(QStringLiteral("attachment")));
+
+    // 2. Build a vault containing a traversal-named confidential attachment and verify 0600 export permissions
+    const auto vaultPath = m_dir.filePath(QStringLiteral("sec006-007-exports.kdbx"));
+    const QString traversalKey = QStringLiteral("../../.ssh/id_ed25519");
+    const QByteArray secretKeyBytes = QByteArrayLiteral("-----BEGIN OPENSSH PRIVATE KEY-----\nSECRET\n");
+    {
+        Database db;
+        QVERIFY(db.setKey(m_key));
+        auto* entry = new Entry();
+        entry->setUuid(QUuid::createUuid());
+        entry->setTitle(QStringLiteral("SSH Bastion"));
+        entry->setUsername(QStringLiteral("ops"));
+        entry->setPassword(QStringLiteral("ExportSecret!42"));
+        entry->setNotes(QStringLiteral("Confidential recovery note"));
+        entry->attachments()->set(traversalKey, secretKeyBytes);
+        entry->setGroup(db.rootGroup());
+
+        QString err;
+        QVERIFY2(db.saveAs(vaultPath, Database::Atomic, {}, &err), qPrintable(err));
+    }
+
+    m_window->openDatabase(vaultPath, QStringLiteral("disposable"));
+    auto* pages = m_window->findChild<QStackedWidget*>();
+    QVERIFY(pages);
+    QTRY_COMPARE(pages->currentIndex(), 1);
+
+    const auto exportedAttachmentPath = m_dir.filePath(QStringLiteral("exported-id_ed25519"));
+    auto* saveAttBtn = m_window->findChild<QPushButton*>(QStringLiteral("viewAttachmentSave_%1").arg(traversalKey));
+    QVERIFY(saveAttBtn);
+    fileDialog()->setNextFileName(exportedAttachmentPath);
+    saveAttBtn->click();
+    QApplication::processEvents();
+
+    QFile savedAtt(exportedAttachmentPath);
+    QVERIFY(savedAtt.open(QIODevice::ReadOnly));
+    QCOMPARE(savedAtt.readAll(), secretKeyBytes);
+    savedAtt.close();
+
+#ifdef Q_OS_UNIX
+    const auto groupOtherMask = QFileDevice::ReadGroup | QFileDevice::WriteGroup | QFileDevice::ExeGroup
+                                | QFileDevice::ReadOther | QFileDevice::WriteOther | QFileDevice::ExeOther;
+    QCOMPARE(int(QFileInfo(exportedAttachmentPath).permissions() & groupOtherMask), 0);
+#endif
+
+    // 3. SEC-007: Export to CSV and XML via Vault menu -> 0600 permissions enforced even over pre-existing 0644 files
+    auto* vaultBtn = m_window->findChild<QPushButton*>(QStringLiteral("vaultMenuButton"));
+    QVERIFY(vaultBtn && vaultBtn->menu());
+    QAction* exportCsvAction = nullptr;
+    QAction* exportXmlAction = nullptr;
+    for (auto* menu : vaultBtn->menu()->findChildren<QMenu*>()) {
+        for (auto* act : menu->actions()) {
+            if (act->text().contains(QStringLiteral("CSV"))) {
+                exportCsvAction = act;
+            } else if (act->text().contains(QStringLiteral("XML"))) {
+                exportXmlAction = act;
+            }
+        }
+    }
+    QVERIFY(exportCsvAction && exportXmlAction);
+
+    const auto csvPath = m_dir.filePath(QStringLiteral("vault-export.csv"));
+    const auto xmlPath = m_dir.filePath(QStringLiteral("vault-export.xml"));
+    for (const auto& preExisting : {csvPath, xmlPath}) {
+        QFile seed(preExisting);
+        QVERIFY(seed.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        seed.write("old");
+        seed.close();
+        QFile::setPermissions(preExisting,
+                              QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ReadGroup
+                                  | QFileDevice::ReadOther);
+    }
+
+    for (const auto& pair : {qMakePair(exportCsvAction, csvPath), qMakePair(exportXmlAction, xmlPath)}) {
+        bool confirmedExport = false;
+        handleNextMessageBox([&confirmedExport](QMessageBox* box) {
+            for (auto* btn : box->buttons()) {
+                if (box->buttonRole(btn) == QMessageBox::YesRole) {
+                    confirmedExport = true;
+                    btn->click();
+                    return;
+                }
+            }
+            QFAIL("Expected YesRole button in plaintext export confirmation");
+        });
+        fileDialog()->setNextFileName(pair.second);
+        pair.first->trigger();
+        QApplication::processEvents();
+        QVERIFY(confirmedExport);
+
+        QFile exported(pair.second);
+        QVERIFY(exported.open(QIODevice::ReadOnly));
+        const QByteArray payload = exported.readAll();
+        QVERIFY(payload.contains("ExportSecret!42"));
+        exported.close();
+#ifdef Q_OS_UNIX
+        QCOMPARE(int(QFileInfo(pair.second).permissions() & groupOtherMask), 0);
+#endif
+    }
+}
+
+void TestModernGui::testLockClosesAndScrubsAllOpenModalVaultDialogs()
+{
+    const auto vaultPath = m_dir.filePath(QStringLiteral("sec004-modal-lock.kdbx"));
+    const auto mergeSrcPath = m_dir.filePath(QStringLiteral("sec004-merge-src.kdbx"));
+    {
+        Database db;
+        QVERIFY(db.setKey(m_key));
+        auto* entry = new Entry();
+        entry->setUuid(QUuid::createUuid());
+        entry->setTitle(QStringLiteral("Modal Lock Target"));
+        entry->setUsername(QStringLiteral("alice"));
+        entry->setPassword(QStringLiteral("OldHistorySecret!1"));
+        entry->attachments()->set(QStringLiteral("recovery.txt"), QByteArrayLiteral("RECOVERY-SECRET-7788"));
+        entry->setGroup(db.rootGroup());
+
+        entry->beginUpdate();
+        entry->setPassword(QStringLiteral("CurrentSecret!2"));
+        entry->endUpdate();
+
+        QString err;
+        QVERIFY2(db.saveAs(vaultPath, Database::Atomic, {}, &err), qPrintable(err));
+    }
+    {
+        Database mergeDb;
+        QVERIFY(mergeDb.setKey(m_key));
+        auto* extra = new Entry();
+        extra->setUuid(QUuid::createUuid());
+        extra->setTitle(QStringLiteral("Incoming Merge Entry"));
+        extra->setPassword(QStringLiteral("MergeSecret!3"));
+        extra->setGroup(mergeDb.rootGroup());
+
+        QString err;
+        QVERIFY2(mergeDb.saveAs(mergeSrcPath, Database::Atomic, {}, &err), qPrintable(err));
+    }
+
+    auto* pages = m_window->findChild<QStackedWidget*>();
+    auto* host = GuiFrontendHost::activeHost();
+    QVERIFY(pages && host);
+
+    // 1. ExportDialog (HTML export opened via ExportDialog::open()) closes and drops QSharedPointer<const Database> on
+    // lock
+    {
+        m_window->openDatabase(vaultPath, QStringLiteral("disposable"));
+        QTRY_COMPARE(pages->currentIndex(), 1);
+        QWeakPointer<Database> weakDb(host->activeDatabase());
+        QVERIFY(!weakDb.isNull());
+
+        auto* vaultBtn = m_window->findChild<QPushButton*>(QStringLiteral("vaultMenuButton"));
+        QVERIFY(vaultBtn && vaultBtn->menu());
+        QAction* exportHtmlAction = nullptr;
+        for (auto* menu : vaultBtn->menu()->findChildren<QMenu*>()) {
+            for (auto* act : menu->actions()) {
+                if (act->text().contains(QStringLiteral("HTML"))) {
+                    exportHtmlAction = act;
+                    break;
+                }
+            }
+        }
+        QVERIFY(exportHtmlAction);
+        exportHtmlAction->trigger();
+
+        QTRY_VERIFY(m_window->findChild<QDialog*>(QStringLiteral("classicHtmlExportDialog")) != nullptr);
+        QPointer<QDialog> htmlExportDlg = m_window->findChild<QDialog*>(QStringLiteral("classicHtmlExportDialog"));
+        QVERIFY(htmlExportDlg && htmlExportDlg->isVisible());
+
+        emit kpxcApp->lockRequested();
+        QApplication::processEvents();
+
+        QTRY_COMPARE(pages->currentIndex(), 0);
+        QTRY_VERIFY(htmlExportDlg.isNull());
+        QTRY_VERIFY(weakDb.isNull());
+    }
+
+    // 2. attachmentPreviewDialog (nested exec()) scrubs attachmentPreviewText and closes immediately on lock
+    {
+        m_window->openDatabase(vaultPath, QStringLiteral("disposable"));
+        QTRY_COMPARE(pages->currentIndex(), 1);
+
+        auto* previewBtn = m_window->findChild<QPushButton*>(QStringLiteral("viewAttachmentPreview_recovery.txt"));
+        QVERIFY(previewBtn && previewBtn->isEnabled());
+
+        bool sawPreviewBeforeLock = false;
+        QString scrubbedTextSnapshot = QStringLiteral("UNSET");
+        handleModalDialogByName(QStringLiteral("attachmentPreviewDialog"), [&](QDialog* dlg) {
+            auto* previewText = dlg->findChild<QPlainTextEdit*>(QStringLiteral("attachmentPreviewText"));
+            QVERIFY(previewText);
+            QCOMPARE(previewText->toPlainText(), QStringLiteral("RECOVERY-SECRET-7788"));
+            sawPreviewBeforeLock = true;
+            emit kpxcApp->lockRequested();
+            scrubbedTextSnapshot = previewText->toPlainText();
+        });
+        previewBtn->click();
+        QApplication::processEvents();
+
+        QVERIFY(sawPreviewBeforeLock);
+        QVERIFY(scrubbedTextSnapshot.isEmpty());
+        QCOMPARE(pages->currentIndex(), 0);
+        QVERIFY(QApplication::activeModalWidget() == nullptr);
+    }
+
+    // 3. historySnapshotDialog with revealed secret scrubs labels and closes without restoring on lock
+    {
+        m_window->openDatabase(vaultPath, QStringLiteral("disposable"));
+        QTRY_COMPARE(pages->currentIndex(), 1);
+
+        auto* viewHistBtn = m_window->findChild<QPushButton*>(QStringLiteral("viewHistoryView_0"));
+        QVERIFY(viewHistBtn);
+
+        bool sawRevealedHistory = false;
+        QString postLockLabelText = QStringLiteral("UNSET");
+        handleModalDialogByName(QStringLiteral("historySnapshotDialog"), [&](QDialog* dlg) {
+            auto* pwLabel = dlg->findChild<QLabel*>(QStringLiteral("historyField_Password"));
+            auto* revealBtn = dlg->findChild<QPushButton*>(QStringLiteral("historyReveal_Password"));
+            QVERIFY(pwLabel && revealBtn);
+            revealBtn->click();
+            QCOMPARE(pwLabel->text(), QStringLiteral("OldHistorySecret!1"));
+            sawRevealedHistory = true;
+            emit kpxcApp->lockRequested();
+            postLockLabelText = pwLabel->text();
+        });
+        viewHistBtn->click();
+        QApplication::processEvents();
+
+        QVERIFY(sawRevealedHistory);
+        QVERIFY(postLockLabelText.isEmpty());
+        QCOMPARE(pages->currentIndex(), 0);
+        QVERIFY(QApplication::activeModalWidget() == nullptr);
+    }
+
+    // 4. Nested modal stack (TemplateManagerDialog -> TemplateEditorDialog) unwinds innermost-first cleanly on lock
+    {
+        m_window->openDatabase(vaultPath, QStringLiteral("disposable"));
+        QTRY_COMPARE(pages->currentIndex(), 1);
+
+        auto* newTmplBtn = m_window->findChild<QPushButton*>(QStringLiteral("newTemplateButton"));
+        QVERIFY(newTmplBtn && newTmplBtn->menu());
+        QMetaObject::invokeMethod(newTmplBtn->menu(), "aboutToShow", Qt::DirectConnection);
+        auto* manageAct = newTmplBtn->menu()->findChild<QAction*>(QStringLiteral("actionManageTemplates"));
+        QVERIFY(manageAct);
+
+        bool lockedInsideNestedEditor = false;
+        handleModalDialogByName(QStringLiteral("templateManagerDialog"), [&](QDialog* mgr) {
+            auto* list = mgr->findChild<QListWidget*>(QStringLiteral("templateManagerList"));
+            auto* editBtn = mgr->findChild<QPushButton*>(QStringLiteral("templateManagerEditButton"));
+            QVERIFY(list && editBtn && list->count() > 0);
+            list->setCurrentRow(0);
+
+            handleModalDialogByName(QStringLiteral("templateEditorDialog"), [&](QDialog* ed) {
+                QVERIFY(ed->isVisible());
+                lockedInsideNestedEditor = true;
+                emit kpxcApp->lockRequested();
+            });
+            editBtn->click();
+        });
+        manageAct->trigger();
+        QApplication::processEvents();
+
+        QVERIFY(lockedInsideNestedEditor);
+        QCOMPARE(pages->currentIndex(), 0);
+        QVERIFY(QApplication::activeModalWidget() == nullptr);
+    }
+
+    // 5. MergeDialog (nested exec() holding source & target QSharedPointer<Database>) closes and releases DB on lock
+    {
+        m_window->openDatabase(vaultPath, QStringLiteral("disposable"));
+        QTRY_COMPARE(pages->currentIndex(), 1);
+        QWeakPointer<Database> weakDb(host->activeDatabase());
+        QVERIFY(!weakDb.isNull());
+
+        auto* syncBtn = m_window->findChild<QPushButton*>(QStringLiteral("syncButton"));
+        QVERIFY(syncBtn && syncBtn->menu());
+        QMetaObject::invokeMethod(syncBtn->menu(), "aboutToShow", Qt::DirectConnection);
+        auto* mergeAct = syncBtn->menu()->findChild<QAction*>(QStringLiteral("actionMergeDatabase"));
+        QVERIFY(mergeAct);
+
+        bool sawMergeDialog = false;
+        QPointer<QDialog> mergeGuard;
+        handleNextModalDialog([&](QDialog* dlg) {
+            QVERIFY(qobject_cast<MergeDialog*>(dlg) != nullptr);
+            mergeGuard = dlg;
+            sawMergeDialog = true;
+            emit kpxcApp->lockRequested();
+        });
+        fileDialog()->setNextFileName(mergeSrcPath);
+        mergeAct->trigger();
+        QApplication::processEvents();
+
+        QVERIFY(sawMergeDialog);
+        QCOMPARE(pages->currentIndex(), 0);
+        QTRY_VERIFY(mergeGuard.isNull());
+        QTRY_VERIFY(weakDb.isNull());
+        QVERIFY(QApplication::activeModalWidget() == nullptr);
     }
 }
 

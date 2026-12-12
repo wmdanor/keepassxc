@@ -81,9 +81,9 @@ namespace ClassicBridge
                                QString* message);
 
     bool exportDatabaseCsv(QWidget* parent, const QSharedPointer<Database>& db, QString* error);
-    void exportDatabaseHtml(QWidget* parent,
-                            const QSharedPointer<Database>& db,
-                            std::function<void(const QString&)> onError);
+    QDialog* exportDatabaseHtml(QWidget* parent,
+                                const QSharedPointer<Database>& db,
+                                std::function<void(const QString&)> onError);
     bool exportDatabaseXml(QWidget* parent, const QSharedPointer<Database>& db, QString* error);
 
     QDialog* createAboutDialog(QWidget* parent);
