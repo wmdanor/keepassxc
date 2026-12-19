@@ -434,6 +434,21 @@ namespace
         return code;
     }
 
+    // QMessageBox::question() auto-detects rich text, so vault-controlled strings (entry/group names) containing
+    // markup would be rendered as HTML. Use this for any prompt interpolating vault data.
+    QMessageBox::StandardButton plainTextQuestion(QWidget* parent,
+                                                  const QString& title,
+                                                  const QString& text,
+                                                  QMessageBox::StandardButtons buttons,
+                                                  QMessageBox::StandardButton defaultButton,
+                                                  QMessageBox::Icon icon = QMessageBox::Question)
+    {
+        QMessageBox box(icon, title, text, buttons, parent);
+        box.setTextFormat(Qt::PlainText);
+        box.setDefaultButton(defaultButton);
+        return static_cast<QMessageBox::StandardButton>(box.exec());
+    }
+
     QString entryDisplayTitle(const VaultSession::EntryDetails& details)
     {
         for (const auto& field : details.fields) {
@@ -1029,13 +1044,14 @@ ModernWindow::ModernWindow(bool allowScreenCapture)
     hostCallbacks.lockDatabase = [this]() { lock(); };
     hostCallbacks.notifyDatabaseMutated = [this]() { scheduleExternalMutationRefresh(); };
     hostCallbacks.createAutoTypeDialog =
-        [](const QList<QPair<Entry*, QString>>& matches,
-           const QList<QSharedPointer<Database>>& dbs,
-           const QPair<Entry*, QString>& lastMatch,
-           const QString& windowTitle,
-           const QString& search,
-           std::function<void(const QPair<Entry*, QString>&, bool)> onMatchActivated) -> QDialog* {
+        [this](const QList<QPair<Entry*, QString>>& matches,
+               const QList<QSharedPointer<Database>>& dbs,
+               const QPair<Entry*, QString>& lastMatch,
+               const QString& windowTitle,
+               const QString& search,
+               std::function<void(const QPair<Entry*, QString>&, bool)> onMatchActivated) -> QDialog* {
         auto* dialog = new AutoTypeQuickDialog();
+        connect(this, &ModernWindow::vaultLocking, dialog, &AutoTypeQuickDialog::abortOnLock);
         dialog->setMatches(matches, dbs, lastMatch, windowTitle, search, std::move(onMatchActivated));
         return dialog;
     };
@@ -1185,6 +1201,7 @@ ModernWindow::ModernWindow(bool allowScreenCapture)
     clipLayout->setSpacing(6);
     m_clipboardCountdownLabel = new QLabel(m_clipboardCountdownWidget);
     m_clipboardCountdownLabel->setObjectName(QStringLiteral("clipboardCountdownLabel"));
+    m_clipboardCountdownLabel->setTextFormat(Qt::PlainText);
     m_clipboardCountdownBar = new QProgressBar(m_clipboardCountdownWidget);
     m_clipboardCountdownBar->setObjectName(QStringLiteral("clipboardCountdownBar"));
     m_clipboardCountdownBar->setRange(0, 100);
@@ -2050,16 +2067,20 @@ void ModernWindow::handleDatabaseFileChanged(bool triggeredBySave)
     {
         QScopedValueRollback<bool> reloading(m_reloading, true);
 
+        const auto escapedFileName = QFileInfo(m_path).fileName().toHtmlEscaped();
         if (!triggeredBySave && !config()->get(Config::AutoReloadOnChange).toBool()) {
             QScopedValueRollback<bool> confirming(m_confirming, true);
-            const auto choice = MessageBox::question(
-                this,
-                tr("File has changed"),
-                QStringLiteral("%1.\n%2").arg(
-                    tr("The database file \"%1\" was modified externally").arg(QFileInfo(m_path).fileName()),
-                    tr("Do you want to load the changes?")),
-                MessageBox::Yes | MessageBox::No,
-                MessageBox::Yes);
+            const auto choice =
+                MessageBox::question(this,
+                                     tr("File has changed"),
+                                     QStringLiteral("%1.\n%2").arg(
+                                         tr("The database file \"%1\" was modified externally").arg(escapedFileName),
+                                         tr("Do you want to load the changes?")),
+                                     MessageBox::Yes | MessageBox::No,
+                                     MessageBox::Yes);
+            if (!m_session.isUnlocked()) {
+                return;
+            }
             if (choice == MessageBox::No) {
                 db->markAsModified();
                 updateSaveAction();
@@ -2071,13 +2092,12 @@ void ModernWindow::handleDatabaseFileChanged(bool triggeredBySave)
         bool skipReload = false;
         if (triggeredBySave || m_session.hasChanges() || db->hasNonDataChanges()) {
             QScopedValueRollback<bool> confirming(m_confirming, true);
-            const auto fileName = QFileInfo(m_path).fileName();
             auto message = tr("The database file \"%1\" was modified externally.<br>"
                               "How would you like to proceed?<br><br>"
                               "Merge all changes<br>"
                               "Ignore the changes on disk until save<br>"
                               "Discard unsaved changes")
-                               .arg(fileName);
+                               .arg(escapedFileName);
             auto buttons = MessageBox::Merge | MessageBox::Discard | MessageBox::Ignore | MessageBox::Cancel;
             if (triggeredBySave) {
                 message = tr("The database file \"%1\" was modified externally.<br>"
@@ -2085,11 +2105,14 @@ void ModernWindow::handleDatabaseFileChanged(bool triggeredBySave)
                              "Merge all changes then save<br>"
                              "Overwrite the changes on disk<br>"
                              "Discard unsaved changes")
-                              .arg(fileName);
+                              .arg(escapedFileName);
                 buttons = MessageBox::Merge | MessageBox::Discard | MessageBox::Overwrite | MessageBox::Cancel;
             }
 
             const auto choice = MessageBox::question(this, tr("Reload database"), message, buttons, MessageBox::Merge);
+            if (!m_session.isUnlocked()) {
+                return;
+            }
             if (choice == MessageBox::Cancel) {
                 db->markAsModified();
                 updateSaveAction();
@@ -3251,7 +3274,7 @@ void ModernWindow::rebuildRecentDatabasesMenu()
         const QFileInfo fi(dbPath);
         auto* action = m_recentMenu->addAction(QStringLiteral("%1 — %2").arg(fi.fileName(), dbPath));
         action->setObjectName(QStringLiteral("actionRecentDatabase_%1").arg(i));
-        action->setToolTip(dbPath);
+        action->setToolTip(ModernTheme::plainToolTip(dbPath));
         connect(action, &QAction::triggered, this, [this, dbPath] { openDatabase(dbPath); });
     }
     m_recentMenu->addSeparator();
@@ -3281,7 +3304,7 @@ void ModernWindow::refreshRecentDatabases()
         const QFileInfo fi(dbPath);
         auto* item = new QListWidgetItem(QStringLiteral("%1\n%2").arg(fi.fileName(), dbPath), m_recentList);
         item->setData(Qt::UserRole, dbPath);
-        item->setToolTip(dbPath);
+        item->setToolTip(ModernTheme::plainToolTip(dbPath));
         item->setIcon(icons()->icon(QStringLiteral("database-lock")));
     }
     m_recentSection->setVisible(!existing.isEmpty());
@@ -4146,7 +4169,7 @@ void ModernWindow::mergeFromDatabase()
         statusBar()->showMessage(message, 5000);
     } else if (!merged && !message.isEmpty()) {
         statusBar()->showMessage(message, 6000);
-        MessageBox::warning(this, tr("Merge Failed"), message);
+        MessageBox::warning(this, tr("Merge Failed"), message.toHtmlEscaped());
     }
 }
 
@@ -4297,8 +4320,9 @@ void ModernWindow::updateSyncUi()
     if (m_syncButton->text() != buttonText) {
         m_syncButton->setText(buttonText);
     }
-    if (m_syncButton->toolTip() != tooltip) {
-        m_syncButton->setToolTip(tooltip);
+    const auto safeTooltip = ModernTheme::plainToolTip(tooltip);
+    if (m_syncButton->toolTip() != safeTooltip) {
+        m_syncButton->setToolTip(safeTooltip);
     }
     if (m_syncButton->property("syncState").toString() != stateStr) {
         m_syncButton->setProperty("syncState", stateStr);
@@ -4393,7 +4417,7 @@ void ModernWindow::showSyncErrorDetails()
     const QString profile = m_lastSyncErrorProfile.isEmpty() ? m_activeSyncProfile : m_lastSyncErrorProfile;
     const QString msg =
         profile.isEmpty() ? m_bannerFullError : tr("Remote sync '%1' failed:\n%2").arg(profile, m_bannerFullError);
-    MessageBox::warning(this, tr("Remote Sync Failed"), msg);
+    MessageBox::warning(this, tr("Remote Sync Failed"), msg.toHtmlEscaped());
 }
 
 void ModernWindow::openGeneratorDialog()
@@ -4742,7 +4766,7 @@ void ModernWindow::refreshGroups(const QUuid& selectGroupId)
                 hasOverlayBadge = true;
                 const auto shareLabel = KeeShare::sharingLabel(rawGroup);
                 if (!shareLabel.isEmpty()) {
-                    item->setToolTip(0, shareLabel);
+                    item->setToolTip(0, ModernTheme::plainToolTip(shareLabel));
                 }
             }
         }
@@ -5472,6 +5496,7 @@ void ModernWindow::updateSession(bool unlocked)
             m_frontendHost->emitDatabaseUnlocked();
         } else if (!unlocked && m_wasUnlocked) {
             m_frontendHost->emitDatabaseLocked();
+            AutoTypeQuickDialog::clearRecentState();
         }
     }
     m_wasUnlocked = unlocked;
@@ -7230,20 +7255,10 @@ namespace
                                          Callback&& callback)
     {
         QByteArray raw = session.attachmentData(id, attName);
-        const auto rawGuard = qScopeGuard([&raw] {
-            if (!raw.isEmpty()) {
-                raw.fill('\0');
-            }
-            raw.clear();
-        });
+        const auto rawGuard = qScopeGuard([&raw] { VaultSession::scrubSecret(raw); });
         QStringDecoder decoder(QStringDecoder::Utf8);
         QString pem = decoder.decode(raw);
-        const auto pemGuard = qScopeGuard([&pem] {
-            if (!pem.isEmpty()) {
-                pem.fill(QChar(0));
-            }
-            pem.clear();
-        });
+        const auto pemGuard = qScopeGuard([&pem] { VaultSession::scrubSecret(pem); });
         const bool isValidText = !decoder.hasError() && !raw.contains('\0') && !pem.trimmed().isEmpty();
         callback(pem, isValidText, raw.size());
     }
@@ -7549,7 +7564,7 @@ void ModernWindow::startEditEntry(const QUuid& id, bool focusCustomFields)
                                          m_editorContainer,
                                          initialSecrets);
     for (auto it = initialSecrets.begin(); it != initialSecrets.end(); ++it) {
-        it.value().fill(QChar(0));
+        VaultSession::scrubSecret(it.value());
     }
     initialSecrets.clear();
     m_editor = editor;
@@ -8015,12 +8030,12 @@ void ModernWindow::deleteOrRecycleEntry(const QUuid& id)
     if (!permanent) {
         if (!config()->get(Config::Security_NoConfirmMoveEntryToRecycleBin).toBool()) {
             QScopedValueRollback<bool> confirming(m_confirming, true);
-            const auto choice = QMessageBox::question(this,
-                                                      tr("Move to Recycle Bin"),
-                                                      tr("Move \"%1\" to the Recycle Bin?").arg(title),
-                                                      QMessageBox::Yes | QMessageBox::Cancel,
-                                                      QMessageBox::Yes);
-            if (choice != QMessageBox::Yes) {
+            const auto choice = plainTextQuestion(this,
+                                                  tr("Move to Recycle Bin"),
+                                                  tr("Move \"%1\" to the Recycle Bin?").arg(title),
+                                                  QMessageBox::Yes | QMessageBox::Cancel,
+                                                  QMessageBox::Yes);
+            if (choice != QMessageBox::Yes || !m_session.isUnlocked()) {
                 return;
             }
         }
@@ -8048,6 +8063,7 @@ void ModernWindow::deleteOrRecycleEntry(const QUuid& id)
                 tr("Permanently delete \"%1\"?\n\n%n other entry(s) reference this entry.", "", refs).arg(title),
                 QMessageBox::Cancel,
                 this);
+            box.setTextFormat(Qt::PlainText);
             auto* overwriteButton = box.addButton(tr("Overwrite references & delete"), QMessageBox::AcceptRole);
             auto* keepButton = box.addButton(tr("Delete anyway"), QMessageBox::DestructiveRole);
             box.setDefaultButton(QMessageBox::Cancel);
@@ -8060,12 +8076,11 @@ void ModernWindow::deleteOrRecycleEntry(const QUuid& id)
                 return;
             }
         } else {
-            const auto choice =
-                QMessageBox::question(this,
-                                      tr("Delete permanently"),
-                                      tr("Permanently delete \"%1\"? This cannot be undone.").arg(title),
-                                      QMessageBox::Yes | QMessageBox::Cancel,
-                                      QMessageBox::Cancel);
+            const auto choice = plainTextQuestion(this,
+                                                  tr("Delete permanently"),
+                                                  tr("Permanently delete \"%1\"? This cannot be undone.").arg(title),
+                                                  QMessageBox::Yes | QMessageBox::Cancel,
+                                                  QMessageBox::Cancel);
             if (choice != QMessageBox::Yes) {
                 return;
             }
@@ -9354,12 +9369,12 @@ void ModernWindow::deleteOrRecycleGroup(const QUuid& groupId)
     if (!permanent) {
         QScopedValueRollback<bool> confirming(m_confirming, true);
         const auto choice =
-            QMessageBox::question(this,
-                                  tr("Move Group to Recycle Bin"),
-                                  tr("Move \"%1\" and all its contents to the Recycle Bin?").arg(group.name),
-                                  QMessageBox::Yes | QMessageBox::Cancel,
-                                  QMessageBox::Cancel);
-        if (choice != QMessageBox::Yes) {
+            plainTextQuestion(this,
+                              tr("Move Group to Recycle Bin"),
+                              tr("Move \"%1\" and all its contents to the Recycle Bin?").arg(group.name),
+                              QMessageBox::Yes | QMessageBox::Cancel,
+                              QMessageBox::Cancel);
+        if (choice != QMessageBox::Yes || !m_session.isUnlocked()) {
             return;
         }
         if (m_activeSmartFilter == VaultSession::SmartFilter::None && m_currentGroupId == groupId) {
@@ -9371,13 +9386,14 @@ void ModernWindow::deleteOrRecycleGroup(const QUuid& groupId)
         }
     } else {
         QScopedValueRollback<bool> confirming(m_confirming, true);
-        const auto choice = QMessageBox::warning(
+        const auto choice = plainTextQuestion(
             this,
             tr("Delete Group Permanently"),
             tr("Permanently delete \"%1\" and all its entries? This cannot be undone.").arg(group.name),
             QMessageBox::Yes | QMessageBox::Cancel,
-            QMessageBox::Cancel);
-        if (choice != QMessageBox::Yes) {
+            QMessageBox::Cancel,
+            QMessageBox::Warning);
+        if (choice != QMessageBox::Yes || !m_session.isUnlocked()) {
             return;
         }
         if (m_activeSmartFilter == VaultSession::SmartFilter::None && m_currentGroupId == groupId) {
@@ -9594,7 +9610,7 @@ void ModernWindow::createTemplateInteractive(QWidget* dialogParent)
     QString error;
     const auto createdId = m_session.createTemplate(dlg.templateEdit(), &error);
     if (createdId.isNull()) {
-        MessageBox::warning(this, tr("Unable to Create Template"), error);
+        MessageBox::warning(this, tr("Unable to Create Template"), error.toHtmlEscaped());
         return;
     }
 
@@ -9656,13 +9672,13 @@ void ModernWindow::editTemplateInteractive(const QString& templateId, QWidget* d
     if (matched->builtIn || targetUuid.isNull()) {
         targetUuid = m_session.materializeBuiltInTemplate(matched->id, &error);
         if (targetUuid.isNull()) {
-            MessageBox::warning(this, tr("Unable to Customize Template"), error);
+            MessageBox::warning(this, tr("Unable to Customize Template"), error.toHtmlEscaped());
             return;
         }
     }
 
     if (!m_session.updateTemplate(targetUuid, dlg.templateEdit(), &error)) {
-        MessageBox::warning(this, tr("Unable to Update Template"), error);
+        MessageBox::warning(this, tr("Unable to Update Template"), error.toHtmlEscaped());
         return;
     }
 
@@ -9712,7 +9728,7 @@ void ModernWindow::saveEntryAsTemplateInteractive(const QUuid& entryId)
     QString error;
     const auto createdId = m_session.createTemplate(dlg.templateEdit(), &error);
     if (createdId.isNull()) {
-        MessageBox::warning(this, tr("Unable to Save Template"), error);
+        MessageBox::warning(this, tr("Unable to Save Template"), error.toHtmlEscaped());
         return;
     }
 
@@ -9899,8 +9915,7 @@ void ModernWindow::previewAttachment(const QUuid& id, const QString& key)
         previewEditor->setReadOnly(true);
         previewEditor->setFont(QFontDatabase::systemFont(QFontDatabase::FixedFont));
         previewEditor->setPlainText(text);
-        text.fill(QChar(0));
-        text.clear();
+        VaultSession::scrubSecret(text);
         layout->addWidget(previewEditor, 1);
     }
 
@@ -10661,6 +10676,8 @@ void ModernWindow::cloneEntryInteractive(const QUuid& id)
     layout->setSpacing(10);
 
     auto* subtitle = new QLabel(tr("Choose options for cloning \"%1\":").arg(entryTitle), &dlg);
+    subtitle->setObjectName(QStringLiteral("cloneDialogSubtitle"));
+    subtitle->setTextFormat(Qt::PlainText);
     subtitle->setWordWrap(true);
     layout->addWidget(subtitle);
 
