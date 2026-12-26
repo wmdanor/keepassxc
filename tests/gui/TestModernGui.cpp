@@ -429,6 +429,7 @@ private slots:
     void testSyncDetailedStatusStates();
     void testSyncServerFileMissing();
     void testSyncChangeListPrivacyAndSafety();
+    void testSyncSameSecondConcurrentEditsConverge();
     void testSyncChangeListRecycledIsDeleted();
     void testSyncChangeListPersistsAcrossNoOpAutoSync();
     void testSyncChangeListDownloadOnlyTarget();
@@ -11400,6 +11401,139 @@ void TestModernGui::testSyncChangeListSanitizesFormatAndSurrogates()
     const QString expectedTruncated = QString(59, QLatin1Char('A')) + QString::fromUcs4(U"\U0001F511") + QChar(0x2026);
     QVERIFY2(listText.contains(QStringLiteral("Added (received): ") + expectedTruncated), qPrintable(listText));
     QVERIFY2(listText.contains(QStringLiteral("Added (received): (Untitled entry)")), qPrintable(listText));
+}
+
+void TestModernGui::testSyncSameSecondConcurrentEditsConverge()
+{
+    ClockResetGuard clockGuard;
+    auto* clock = new MockClock(QDateTime(QDate(2026, 7, 10), QTime(12, 0, 0), Qt::UTC));
+    MockClock::setup(clock);
+
+    const bool oldAutoSave = config()->get(Config::AutoSaveAfterEveryChange).toBool();
+    const auto cleanup = qScopeGuard([oldAutoSave] {
+        config()->set(Config::AutoSaveAfterEveryChange, oldAutoSave);
+        config()->remove(Config::GUI_RemoteSyncState);
+        config()->sync();
+    });
+    config()->set(Config::AutoSaveAfterEveryChange, false);
+    config()->remove(Config::GUI_RemoteSyncState);
+
+    const auto serverPath = m_dir.filePath(QStringLiteral("same-sec-server.kdbx"));
+    const auto localPath = m_dir.filePath(QStringLiteral("same-sec-local.kdbx"));
+    const QUuid sharedUuid = QUuid::createUuid();
+    const QUuid unlimitedUuid = QUuid::createUuid();
+
+    auto baseDb = QSharedPointer<Database>::create();
+    QVERIFY(baseDb->setKey(m_key));
+    baseDb->metadata()->setHistoryMaxItems(-1);
+    {
+        auto* shared = new Entry;
+        shared->setUuid(sharedUuid);
+        shared->setTitle(QStringLiteral("Shared Account"));
+        shared->setPassword(QStringLiteral("initial-pass"));
+        shared->setGroup(baseDb->rootGroup());
+
+        auto* histEntry = new Entry;
+        histEntry->setUuid(unlimitedUuid);
+        histEntry->setTitle(QStringLiteral("Unlimited History Entry"));
+        histEntry->setPassword(QStringLiteral("v0"));
+        histEntry->setGroup(baseDb->rootGroup());
+    }
+    addSyncTarget(baseDb, serverPath, false);
+    QString err;
+    QVERIFY2(baseDb->saveAs(localPath, Database::Atomic, {}, &err), qPrintable(err));
+    QVERIFY(QFile::copy(localPath, serverPath));
+
+    // 1. Concurrent same-second edits on Shared Account (exact same UTC second on local and server)
+    clock->advanceSecond(60);
+    {
+        Database serverDb;
+        QVERIFY2(serverDb.open(serverPath, m_key, &err), qPrintable(err));
+        auto* shared = serverDb.rootGroup()->findEntryByUuid(sharedUuid);
+        QVERIFY(shared);
+        shared->beginUpdate();
+        shared->setPassword(QStringLiteral("server-same-second"));
+        shared->endUpdate();
+        QVERIFY2(serverDb.save(Database::Atomic, {}, &err), qPrintable(err));
+    }
+    {
+        Database localDb;
+        QVERIFY2(localDb.open(localPath, m_key, &err), qPrintable(err));
+        auto* shared = localDb.rootGroup()->findEntryByUuid(sharedUuid);
+        QVERIFY(shared);
+        shared->beginUpdate();
+        shared->setPassword(QStringLiteral("desktop-same-second"));
+        shared->endUpdate();
+        QVERIFY2(localDb.save(Database::Atomic, {}, &err), qPrintable(err));
+    }
+
+    // 2. Older desktop edit + newer server edit with historyMaxItems == -1 (unlimited)
+    clock->advanceSecond(30);
+    {
+        Database localDb;
+        QVERIFY2(localDb.open(localPath, m_key, &err), qPrintable(err));
+        auto* entry = localDb.rootGroup()->findEntryByUuid(unlimitedUuid);
+        QVERIFY(entry);
+        entry->beginUpdate();
+        entry->setPassword(QStringLiteral("desktop-older-edit"));
+        entry->endUpdate();
+        QVERIFY2(localDb.save(Database::Atomic, {}, &err), qPrintable(err));
+    }
+    clock->advanceSecond(30);
+    {
+        Database serverDb;
+        QVERIFY2(serverDb.open(serverPath, m_key, &err), qPrintable(err));
+        auto* entry = serverDb.rootGroup()->findEntryByUuid(unlimitedUuid);
+        QVERIFY(entry);
+        entry->beginUpdate();
+        entry->setPassword(QStringLiteral("server-newer-edit"));
+        entry->endUpdate();
+        QVERIFY2(serverDb.save(Database::Atomic, {}, &err), qPrintable(err));
+    }
+
+    auto* syncButton = m_window->findChild<QPushButton*>(QStringLiteral("syncButton"));
+    auto* pages = m_window->findChild<QStackedWidget*>();
+    QVERIFY(syncButton && pages);
+
+    m_window->openDatabase(localPath, QStringLiteral("disposable"));
+    QTRY_COMPARE(pages->currentIndex(), 1);
+    syncButton->click();
+    QCOMPARE(RemoteSyncState::loadForDatabase(localPath).lastProfile, QStringLiteral("Server"));
+
+    // Reload both files from disk and verify convergence + zero data loss
+    Database finalLocal;
+    Database finalServer;
+    QVERIFY2(finalLocal.open(localPath, m_key, &err), qPrintable(err));
+    QVERIFY2(finalServer.open(serverPath, m_key, &err), qPrintable(err));
+
+    const Entry* localShared = finalLocal.rootGroup()->findEntryByUuid(sharedUuid);
+    const Entry* serverShared = finalServer.rootGroup()->findEntryByUuid(sharedUuid);
+    QVERIFY(localShared && serverShared);
+    QCOMPARE(localShared->password(), serverShared->password());
+    QVERIFY(localShared->password() == QStringLiteral("server-same-second")
+            || localShared->password() == QStringLiteral("desktop-same-second"));
+    const QString losingPassword = (localShared->password() == QStringLiteral("server-same-second"))
+                                       ? QStringLiteral("desktop-same-second")
+                                       : QStringLiteral("server-same-second");
+    auto hasHistoryPassword = [](const Entry* entry, const QString& pwd) {
+        for (const Entry* hist : entry->historyItems()) {
+            if (hist->password() == pwd) {
+                return true;
+            }
+        }
+        return false;
+    };
+    QVERIFY(hasHistoryPassword(localShared, losingPassword));
+    QVERIFY(hasHistoryPassword(serverShared, losingPassword));
+
+    // Verify older desktop edit was uploaded to server history despite historyMaxItems == -1
+    const Entry* localUnlimited = finalLocal.rootGroup()->findEntryByUuid(unlimitedUuid);
+    const Entry* serverUnlimited = finalServer.rootGroup()->findEntryByUuid(unlimitedUuid);
+    QVERIFY(localUnlimited && serverUnlimited);
+    QCOMPARE(localUnlimited->password(), QStringLiteral("server-newer-edit"));
+    QCOMPARE(serverUnlimited->password(), QStringLiteral("server-newer-edit"));
+    QVERIFY(hasHistoryPassword(localUnlimited, QStringLiteral("desktop-older-edit")));
+    QVERIFY(hasHistoryPassword(serverUnlimited, QStringLiteral("desktop-older-edit")));
 }
 
 #include "TestModernGui.moc"

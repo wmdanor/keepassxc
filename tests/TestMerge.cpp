@@ -1453,6 +1453,253 @@ void TestMerge::testMergeModified()
     QTRY_VERIFY(!modifiedSignalSpy.empty());
 }
 
+void TestMerge::testSameSecondConcurrentEditConvergesBothDirections()
+{
+    QScopedPointer<Database> baseDb(createTestDatabase());
+    const QUuid entryUuid = baseDb->rootGroup()->findEntryByPath("entry1")->uuid();
+
+    // Two independent pairs to test both merge directions (A->B and B->A) from the same base
+    QScopedPointer<Database> dbA1(
+        createTestDatabaseStructureClone(baseDb.data(), Entry::CloneIncludeHistory, Group::CloneIncludeEntries));
+    QScopedPointer<Database> dbB1(
+        createTestDatabaseStructureClone(baseDb.data(), Entry::CloneIncludeHistory, Group::CloneIncludeEntries));
+    QScopedPointer<Database> dbA2(
+        createTestDatabaseStructureClone(baseDb.data(), Entry::CloneIncludeHistory, Group::CloneIncludeEntries));
+    QScopedPointer<Database> dbB2(
+        createTestDatabaseStructureClone(baseDb.data(), Entry::CloneIncludeHistory, Group::CloneIncludeEntries));
+
+    // Advance to a single UTC second T1 shared by both concurrent edits
+    const QDateTime conflictTime = m_clock->advanceSecond(10);
+
+    auto applyEdit = [&](Database* db, const QString& password, const QString& notes) {
+        Entry* entry = db->rootGroup()->findEntryByUuid(entryUuid);
+        QVERIFY(entry != nullptr);
+        entry->beginUpdate();
+        entry->setPassword(password);
+        entry->setNotes(notes);
+        entry->endUpdate();
+        QCOMPARE(Clock::serialized(entry->timeInfo().lastModificationTime()), Clock::serialized(conflictTime));
+    };
+
+    applyEdit(dbA1.data(), QStringLiteral("alpha-pass"), QStringLiteral("alpha-notes"));
+    applyEdit(dbA2.data(), QStringLiteral("alpha-pass"), QStringLiteral("alpha-notes"));
+    applyEdit(dbB1.data(), QStringLiteral("beta-pass"), QStringLiteral("beta-notes"));
+    applyEdit(dbB2.data(), QStringLiteral("beta-pass"), QStringLiteral("beta-notes"));
+
+    // Direction 1: A -> B
+    Merger mergeAToB(dbA1.data(), dbB1.data());
+    const auto changesAToB = mergeAToB.merge();
+    QVERIFY(!changesAToB.isEmpty());
+
+    // Direction 2: B -> A
+    Merger mergeBToA(dbB2.data(), dbA2.data());
+    const auto changesBToA = mergeBToA.merge();
+    QVERIFY(!changesBToA.isEmpty());
+
+    const Entry* merged1 = dbB1->rootGroup()->findEntryByUuid(entryUuid);
+    const Entry* merged2 = dbA2->rootGroup()->findEntryByUuid(entryUuid);
+    QVERIFY(merged1 && merged2);
+
+    // Both merge directions must converge to the exact same winner and identical history
+    QCOMPARE(merged1->password(), merged2->password());
+    QCOMPARE(merged1->notes(), merged2->notes());
+    QVERIFY(merged1->password() == QStringLiteral("alpha-pass") || merged1->password() == QStringLiteral("beta-pass"));
+
+    const QString loserPassword = (merged1->password() == QStringLiteral("alpha-pass")) ? QStringLiteral("beta-pass")
+                                                                                        : QStringLiteral("alpha-pass");
+
+    // History contains initial backup + pre-edit backup + losing same-second edit = 3 items
+    QCOMPARE(merged1->historyItems().count(), 3);
+    QCOMPARE(merged2->historyItems().count(), 3);
+    for (int i = 0; i < 3; ++i) {
+        QVERIFY(merged1->historyItems().at(i)->equals(merged2->historyItems().at(i), CompareItemIgnoreMilliseconds));
+    }
+
+    bool foundLoserInHistory = false;
+    for (const Entry* hist : merged1->historyItems()) {
+        if (hist->password() == loserPassword
+            && Clock::serialized(hist->timeInfo().lastModificationTime()) == Clock::serialized(conflictTime)) {
+            foundLoserInHistory = true;
+            break;
+        }
+    }
+    QVERIFY(foundLoserInHistory);
+
+    // Subsequent merges in either direction must be idempotent (no spurious changes)
+    Merger idempotent1(dbA2.data(), dbB1.data());
+    QVERIFY(idempotent1.merge().isEmpty());
+    Merger idempotent2(dbB1.data(), dbA2.data());
+    QVERIFY(idempotent2.merge().isEmpty());
+
+    // A third concurrent edit in the exact same UTC second must not collide with the existing same-second history item
+    QScopedPointer<Database> dbC(
+        createTestDatabaseStructureClone(baseDb.data(), Entry::CloneIncludeHistory, Group::CloneIncludeEntries));
+    applyEdit(dbC.data(), QStringLiteral("gamma-pass"), QStringLiteral("gamma-notes"));
+    Merger mergeCToB1(dbC.data(), dbB1.data());
+    QVERIFY(!mergeCToB1.merge().isEmpty());
+    const Entry* mergedWithThird = dbB1->rootGroup()->findEntryByUuid(entryUuid);
+    QVERIFY(mergedWithThird != nullptr);
+    QCOMPARE(mergedWithThird->historyItems().count(), 4);
+
+    // Statistics-only differences (lastAccessTime / usageCount) at the same second must NOT trigger a conflict
+    QScopedPointer<Database> dbStatsCopy(
+        createTestDatabaseStructureClone(dbA2.data(), Entry::CloneIncludeHistory, Group::CloneIncludeEntries));
+    for (Group* clonedGroup : dbStatsCopy->rootGroup()->groupsRecursive(true)) {
+        if (const Group* origGroup = dbA2->rootGroup()->findGroupByUuid(clonedGroup->uuid())) {
+            clonedGroup->setTimeInfo(origGroup->timeInfo());
+        }
+    }
+    Entry* statsEntry = dbStatsCopy->rootGroup()->findEntryByUuid(entryUuid);
+    QVERIFY(statsEntry != nullptr);
+    TimeInfo statsTi = statsEntry->timeInfo();
+    statsTi.setLastAccessTime(m_clock->advanceSecond(30));
+    statsTi.setUsageCount(statsTi.usageCount() + 5);
+    statsEntry->setTimeInfo(statsTi);
+    Merger statsMerge(dbStatsCopy.data(), dbA2.data());
+    const auto statsChanges = statsMerge.merge();
+    QVERIFY2(statsChanges.isEmpty(), qPrintable(statsChanges.isEmpty() ? QString() : statsChanges.first().toString()));
+    QCOMPARE(dbA2->rootGroup()->findEntryByUuid(entryUuid)->historyItems().count(), 3);
+}
+
+void TestMerge::testMergeHistoryMaxItemsLimits()
+{
+    auto makeBasePair = [this](int maxItems, QScopedPointer<Database>& targetDb, QScopedPointer<Database>& sourceDb) {
+        targetDb.reset(createTestDatabase());
+        targetDb->metadata()->setHistoryMaxItems(maxItems);
+        sourceDb.reset(
+            createTestDatabaseStructureClone(targetDb.data(), Entry::CloneIncludeHistory, Group::CloneIncludeEntries));
+        sourceDb->metadata()->setHistoryMaxItems(maxItems);
+        return targetDb->rootGroup()->findEntryByPath("entry1")->uuid();
+    };
+
+    // 1. historyMaxItems == -1 (unlimited): older source edit must be archived and reported as changed
+    {
+        QScopedPointer<Database> targetDb;
+        QScopedPointer<Database> sourceDb;
+        const QUuid uuid = makeBasePair(-1, targetDb, sourceDb);
+
+        m_clock->advanceSecond(30);
+        Entry* sourceEntry = sourceDb->rootGroup()->findEntryByUuid(uuid);
+        sourceEntry->beginUpdate();
+        sourceEntry->setPassword(QStringLiteral("older-desktop-edit"));
+        sourceEntry->endUpdate();
+
+        m_clock->advanceSecond(30);
+        Entry* targetEntry = targetDb->rootGroup()->findEntryByUuid(uuid);
+        targetEntry->beginUpdate();
+        targetEntry->setPassword(QStringLiteral("newer-server-edit"));
+        targetEntry->endUpdate();
+
+        QCOMPARE(targetEntry->historyItems().count(), 2);
+        Merger merger(sourceDb.data(), targetDb.data());
+        const auto changes = merger.merge();
+        QVERIFY(!changes.isEmpty());
+        QCOMPARE(targetEntry->password(), QStringLiteral("newer-server-edit"));
+        QCOMPARE(targetEntry->historyItems().count(), 3);
+        QCOMPARE(targetEntry->historyItems().last()->password(), QStringLiteral("older-desktop-edit"));
+
+        // Re-merging must be idempotent
+        Merger secondMerge(sourceDb.data(), targetDb.data());
+        QVERIFY(secondMerge.merge().isEmpty());
+    }
+
+    // 2. historyMaxItems == 1: older source edit replaces the single retained history slot and reports changed
+    {
+        QScopedPointer<Database> targetDb;
+        QScopedPointer<Database> sourceDb;
+        const QUuid uuid = makeBasePair(1, targetDb, sourceDb);
+
+        m_clock->advanceSecond(30);
+        Entry* sourceEntry = sourceDb->rootGroup()->findEntryByUuid(uuid);
+        sourceEntry->beginUpdate();
+        sourceEntry->setPassword(QStringLiteral("older-desktop-edit"));
+        sourceEntry->endUpdate();
+
+        m_clock->advanceSecond(30);
+        Entry* targetEntry = targetDb->rootGroup()->findEntryByUuid(uuid);
+        targetEntry->beginUpdate();
+        targetEntry->setPassword(QStringLiteral("newer-server-edit"));
+        targetEntry->endUpdate();
+
+        QCOMPARE(targetEntry->historyItems().count(), 1);
+        Merger merger(sourceDb.data(), targetDb.data());
+        const auto changes = merger.merge();
+        QVERIFY(!changes.isEmpty());
+        QCOMPARE(targetEntry->password(), QStringLiteral("newer-server-edit"));
+        QCOMPARE(targetEntry->historyItems().count(), 1);
+        QCOMPARE(targetEntry->historyItems().at(0)->password(), QStringLiteral("older-desktop-edit"));
+
+        Merger secondMerge(sourceDb.data(), targetDb.data());
+        QVERIFY(secondMerge.merge().isEmpty());
+    }
+
+    // 3. historyMaxItems == 10: verify off-by-one fix at the 10th (oldest retained) history item
+    {
+        QScopedPointer<Database> targetDb;
+        QScopedPointer<Database> sourceDb;
+        const QUuid uuid = makeBasePair(10, targetDb, sourceDb);
+
+        // Source gets an extra earliest edit before target's 9 history items
+        Entry* sourceEntry = sourceDb->rootGroup()->findEntryByUuid(uuid);
+        Entry* targetEntry = targetDb->rootGroup()->findEntryByUuid(uuid);
+        sourceEntry->removeHistoryItems(sourceEntry->historyItems());
+        targetEntry->removeHistoryItems(targetEntry->historyItems());
+
+        // Add 1 extra older edit on source only (becomes index 0 of a 10-item history)
+        m_clock->advanceSecond(5);
+        sourceEntry->beginUpdate();
+        sourceEntry->setNotes(QStringLiteral("source-extra-oldest"));
+        sourceEntry->endUpdate();
+        // Now source has 1 history item (pre-edit); make one more edit on both at identical timestamps (9 common items)
+        for (int i = 1; i <= 9; ++i) {
+            m_clock->advanceSecond(5);
+            const QString note = QStringLiteral("common-%1").arg(i);
+            sourceEntry->beginUpdate();
+            sourceEntry->setNotes(note);
+            sourceEntry->endUpdate();
+            targetEntry->beginUpdate();
+            targetEntry->setNotes(note);
+            targetEntry->endUpdate();
+        }
+        QCOMPARE(targetEntry->historyItems().count(), 9);
+        QCOMPARE(sourceEntry->historyItems().count(), 10);
+
+        Merger merger(sourceDb.data(), targetDb.data());
+        const auto changes = merger.merge();
+        QVERIFY(!changes.isEmpty());
+        QCOMPARE(targetEntry->historyItems().count(), 10);
+        QCOMPARE(targetEntry->historyItems().at(0)->notes(), QStringLiteral(""));
+        QCOMPARE(targetEntry->historyItems().at(1)->notes(), QStringLiteral("source-extra-oldest"));
+
+        Merger secondMerge(sourceDb.data(), targetDb.data());
+        QVERIFY(secondMerge.merge().isEmpty());
+    }
+
+    // 4. historyMaxItems == 0: history disabled, older source edit does not mark target modified
+    {
+        QScopedPointer<Database> targetDb;
+        QScopedPointer<Database> sourceDb;
+        const QUuid uuid = makeBasePair(0, targetDb, sourceDb);
+
+        m_clock->advanceSecond(30);
+        Entry* sourceEntry = sourceDb->rootGroup()->findEntryByUuid(uuid);
+        sourceEntry->beginUpdate();
+        sourceEntry->setPassword(QStringLiteral("older-desktop-edit"));
+        sourceEntry->endUpdate();
+
+        m_clock->advanceSecond(30);
+        Entry* targetEntry = targetDb->rootGroup()->findEntryByUuid(uuid);
+        targetEntry->beginUpdate();
+        targetEntry->setPassword(QStringLiteral("newer-server-edit"));
+        targetEntry->endUpdate();
+
+        QCOMPARE(targetEntry->historyItems().count(), 0);
+        Merger merger(sourceDb.data(), targetDb.data());
+        QVERIFY(merger.merge().isEmpty());
+        QCOMPARE(targetEntry->historyItems().count(), 0);
+    }
+}
+
 Database* TestMerge::createTestDatabase()
 {
     auto db = new Database();

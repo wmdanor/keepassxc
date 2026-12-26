@@ -56,6 +56,8 @@ private slots:
     void testDeletedGroup();
     void testDeletedRevertedEntry();
     void testDeletedRevertedGroup();
+    void testSameSecondConcurrentEditConvergesBothDirections();
+    void testMergeHistoryMaxItemsLimits();
 
 private:
     Database* createTestDatabase();
