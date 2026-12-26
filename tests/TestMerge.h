@@ -60,6 +60,7 @@ private slots:
     void testSpecSameSecondConvergenceAndHistoryBackups();
     void testSpecAlreadyDeadlockedVaultSelfHealsWithoutManualIntervention();
     void testSpecMergeHistoryMaxItemsAndDeletedObjectsConvergence();
+    void testSpecHistoryRevertAndMaxSizeAndIsoLastModified();
 
 private:
     Database* createTestDatabase();

@@ -177,7 +177,14 @@ void CustomData::copyDataFrom(const CustomData* other)
 QDateTime CustomData::lastModified() const
 {
     if (m_data.contains(LastModified)) {
-        return Clock::parse(m_data.value(LastModified).value);
+        const QString rawValue = m_data.value(LastModified).value;
+        QDateTime parsed = Clock::parse(rawValue);
+        if (!parsed.isValid()) {
+            parsed = Clock::parse(rawValue, Qt::ISODate);
+        }
+        if (parsed.isValid()) {
+            return parsed;
+        }
     }
 
     // Try to find the latest modification time in items as a fallback
