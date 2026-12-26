@@ -75,6 +75,7 @@ public:
     using ChangeList = QList<Change>;
 
     ChangeList merge(bool dryRun = false);
+    static QByteArray entryContentDigest(const Entry* entry);
 
 private:
     struct MergeContext

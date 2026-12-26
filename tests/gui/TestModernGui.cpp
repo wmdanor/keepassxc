@@ -24,9 +24,11 @@
 #include "gui/passkeys/PasskeyImportDialog.h"
 #endif
 #include "core/Config.h"
+#include "core/CustomData.h"
 #include "core/Database.h"
 #include "core/EntryAttributes.h"
 #include "core/Group.h"
+#include "core/Merger.h"
 #include "core/Metadata.h"
 #include "core/Tools.h"
 #include "core/Totp.h"
@@ -429,11 +431,12 @@ private slots:
     void testSyncDetailedStatusStates();
     void testSyncServerFileMissing();
     void testSyncChangeListPrivacyAndSafety();
-    void testSyncSameSecondConcurrentEditsConverge();
     void testSyncChangeListRecycledIsDeleted();
     void testSyncChangeListPersistsAcrossNoOpAutoSync();
     void testSyncChangeListDownloadOnlyTarget();
     void testSyncChangeListSanitizesFormatAndSurrogates();
+    void testSyncSameSecondConcurrentEditsConverge();
+    void testSpecModernSyncFixedPointNoPingPong();
 
 private:
     bool startSshServer();
@@ -10588,6 +10591,20 @@ void TestModernGui::testSyncDetailedStatusEvaluation()
     {
         TargetStatusInput input;
         input.record = syncedRec;
+        input.currentLocalSha256 = localV2;
+        input.observedServerSha256 = serverV2;
+        input.hasError = true;
+        input.concurrentChange = true;
+        const auto r = evaluateTargetStatus(input);
+        QCOMPARE(r.status, TargetStatus::ConcurrentChange);
+        QVERIFY(r.localChanged);
+        QVERIFY(r.serverChanged);
+        QCOMPARE(statusTitle(r.status), QStringLiteral("Server busy"));
+        QCOMPARE(statusStateProperty(r.status), QStringLiteral("pending"));
+    }
+    {
+        TargetStatusInput input;
+        input.record = syncedRec;
         input.currentLocalSha256 = localV1;
         input.needsApproval = true;
         const auto r = evaluateTargetStatus(input);
@@ -11534,6 +11551,150 @@ void TestModernGui::testSyncSameSecondConcurrentEditsConverge()
     QCOMPARE(serverUnlimited->password(), QStringLiteral("server-newer-edit"));
     QVERIFY(hasHistoryPassword(localUnlimited, QStringLiteral("desktop-older-edit")));
     QVERIFY(hasHistoryPassword(serverUnlimited, QStringLiteral("desktop-older-edit")));
+}
+
+void TestModernGui::testSpecModernSyncFixedPointNoPingPong()
+{
+    // Specification: Opening a KDBX with CustomData (including _LAST_MODIFIED and kp2a_order),
+    // reordered DeletedObjects, and an already-deadlocked same-second entry state, then syncing
+    // over real SSH/SFTP must self-heal in one pass and perform ZERO spurious re-uploads on
+    // subsequent syncs even as wall-clock time advances.
+    START_SSH_SERVER();
+
+    ClockResetGuard clockGuard;
+    auto* clock = new MockClock(QDateTime(QDate(2026, 7, 15), QTime(10, 0, 0), Qt::UTC));
+    MockClock::setup(clock);
+
+    const bool oldAutoSave = config()->get(Config::AutoSaveAfterEveryChange).toBool();
+    const auto cleanup = qScopeGuard([oldAutoSave] {
+        config()->set(Config::AutoSaveAfterEveryChange, oldAutoSave);
+        config()->remove(Config::GUI_RemoteSyncState);
+        config()->sync();
+    });
+    config()->set(Config::AutoSaveAfterEveryChange, false);
+    config()->remove(Config::GUI_RemoteSyncState);
+
+    const auto serverPath = m_dir.filePath(QStringLiteral("fixed-point-server.kdbx"));
+    const auto localPath = m_dir.filePath(QStringLiteral("fixed-point-local.kdbx"));
+    const QUuid entryUuid = QUuid::createUuid();
+    const QUuid delUuid1 = QUuid::createUuid();
+    const QUuid delUuid2 = QUuid::createUuid();
+    const QString originalMetaLastMod = QStringLiteral("2026-07-01T08:00:00Z");
+    const QString originalEntryLastMod = QStringLiteral("2026-07-01T08:05:00Z");
+
+    auto baseDb = QSharedPointer<Database>::create();
+    QVERIFY(baseDb->setKey(m_key));
+    baseDb->metadata()->customData()->setLoadedItem(CustomData::LastModified, {originalMetaLastMod, {}});
+    baseDb->metadata()->customData()->setLoadedItem(QStringLiteral("kp2a_meta"), {QStringLiteral("shared"), {}});
+    {
+        auto* entry = new Entry;
+        entry->setUuid(entryUuid);
+        entry->setTitle(QStringLiteral("Ping Pong Guard"));
+        entry->setPassword(QStringLiteral("base-pass"));
+        entry->customData()->setLoadedItem(CustomData::LastModified, {originalEntryLastMod, {}});
+        entry->customData()->setLoadedItem(QStringLiteral("kp2a_order"), {QStringLiteral("fieldA,fieldB"), {}});
+        entry->setGroup(baseDb->rootGroup());
+    }
+    addSyncTarget(baseDb, serverPath, /*direct=*/true);
+    // addSyncTarget modifies metadata custom data, so pin a deterministic _LAST_MODIFIED afterwards
+    baseDb->metadata()->customData()->setLoadedItem(CustomData::LastModified, {originalMetaLastMod, {}});
+
+    const QDateTime delTime1 = Clock::serialized(clock->currentDateTimeUtc().addSecs(-120));
+    const QDateTime delTime2 = Clock::serialized(clock->currentDateTimeUtc().addSecs(-60));
+    baseDb->setDeletedObjects({{delUuid1, delTime1}, {delUuid2, delTime1}});
+
+    QString err;
+    QVERIFY2(baseDb->saveAs(localPath, Database::Atomic, {}, &err), qPrintable(err));
+    QVERIFY(QFile::copy(localPath, serverPath));
+
+    // Create an already-diverged same-second state + reordered DeletedObjects + differing _LAST_MODIFIED
+    const QDateTime conflictTime = Clock::serialized(clock->advanceSecond(30));
+    {
+        Database serverDb;
+        QVERIFY2(serverDb.open(serverPath, m_key, &err), qPrintable(err));
+        auto* e = serverDb.rootGroup()->findEntryByUuid(entryUuid);
+        QVERIFY(e);
+        e->beginUpdate();
+        e->setPassword(QStringLiteral("phone-same-second"));
+        e->endUpdate();
+        e->customData()->setLoadedItem(CustomData::LastModified, {QStringLiteral("2026-07-15T10:00:30Z"), {}});
+        serverDb.setDeletedObjects({{delUuid2, delTime2}, {delUuid1, delTime1}});
+        QVERIFY2(serverDb.save(Database::Atomic, {}, &err), qPrintable(err));
+    }
+    {
+        Database localDb;
+        QVERIFY2(localDb.open(localPath, m_key, &err), qPrintable(err));
+        auto* e = localDb.rootGroup()->findEntryByUuid(entryUuid);
+        QVERIFY(e);
+        e->beginUpdate();
+        e->setPassword(QStringLiteral("desktop-same-second"));
+        e->endUpdate();
+        e->customData()->setLoadedItem(CustomData::LastModified, {QStringLiteral("2026-07-15T10:00:25Z"), {}});
+        QVERIFY2(localDb.save(Database::Atomic, {}, &err), qPrintable(err));
+    }
+
+    // Advance clock before opening & syncing so any wall-clock _LAST_MODIFIED pollution would immediately show up!
+    clock->advanceMinute(10);
+
+    auto db = QSharedPointer<Database>::create();
+    QVERIFY2(db->open(localPath, m_key, &err), qPrintable(err));
+    QCOMPARE(db->metadata()->customData()->value(CustomData::LastModified), originalMetaLastMod);
+
+    const auto runSftpSync = [&]() {
+        return ClassicBridge::syncWithRemote(m_window.get(), db, QStringLiteral("Server"), [&](QString* saveErr) {
+            return db->save(Database::Atomic, {}, saveErr);
+        });
+    };
+
+    // Sync #1: automatically heals the deadlocked same-second entry & DeletedObjects
+    auto res1 = runSftpSync();
+    QVERIFY2(res1.success, qPrintable(res1.errorMessage));
+    QVERIFY(res1.uploaded);
+    QCOMPARE(res1.problem, ClassicBridge::SyncProblem::None);
+
+    const QString settledServerHash = RemoteSyncState::computeFileSha256(serverPath);
+    QVERIFY(!settledServerHash.isEmpty());
+
+    // Advance clock and sync #2 (reopening local DB from disk to also exercise KdbxXmlReader on every sync!)
+    clock->advanceMinute(5);
+    db = QSharedPointer<Database>::create();
+    QVERIFY2(db->open(localPath, m_key, &err), qPrintable(err));
+    QCOMPARE(db->metadata()->customData()->value(CustomData::LastModified), originalMetaLastMod);
+
+    auto res2 = runSftpSync();
+    QVERIFY2(res2.success, qPrintable(res2.errorMessage));
+    QVERIFY(!res2.uploaded);
+    QVERIFY(!res2.remoteChanged);
+    QVERIFY(!res2.localChanged);
+    QCOMPARE(RemoteSyncState::computeFileSha256(serverPath), settledServerHash);
+
+    // Advance clock again and sync #3 via ModernWindow UI: must reach stable Synced state with zero uploads
+    clock->advanceMinute(5);
+    auto* syncButton = m_window->findChild<QPushButton*>(QStringLiteral("syncButton"));
+    auto* pages = m_window->findChild<QStackedWidget*>();
+    QVERIFY(syncButton && pages);
+    m_window->openDatabase(localPath, QStringLiteral("disposable"));
+    QTRY_COMPARE(pages->currentIndex(), 1);
+    syncButton->click();
+    QCOMPARE(RemoteSyncState::computeFileSha256(serverPath), settledServerHash);
+    QCOMPARE(syncButton->property("syncState").toString(), QStringLiteral("synced"));
+
+    // Verify winner converged and loser backup is preserved at conflictTime - 1s with zero duplicates
+    Database finalServer;
+    QVERIFY2(finalServer.open(serverPath, m_key, &err), qPrintable(err));
+    const Entry* finalEntry = finalServer.rootGroup()->findEntryByUuid(entryUuid);
+    QVERIFY(finalEntry);
+    const QString losingPwd = (finalEntry->password() == QStringLiteral("phone-same-second"))
+                                  ? QStringLiteral("desktop-same-second")
+                                  : QStringLiteral("phone-same-second");
+    int loserCount = 0;
+    for (const Entry* hist : finalEntry->historyItems()) {
+        if (hist->password() == losingPwd) {
+            ++loserCount;
+            QCOMPARE(Clock::serialized(hist->timeInfo().lastModificationTime()), conflictTime.addSecs(-1));
+        }
+    }
+    QCOMPARE(loserCount, 1);
 }
 
 #include "TestModernGui.moc"
